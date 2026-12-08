@@ -80,3 +80,27 @@ NetSwap، شناسه و بایت‌کد مستقر Router، Factory، استخر
 شواهد استقرار و کلید نیاز به راه‌اندازی دوباره دارند. Normal برای متیس
 پذیرفته نمی‌شود. گزارش‌ها در `logs/METIS/` هستند. تخمین L2 در ابزار تشخیص
 شامل هزینهٔ L1 نیست.
+
+## KuCoin Classic Spot
+
+بررسی عملی فقط پس از تکمیل همه مراحل و توسط مالک روی VPS انجام می‌شود.
+`tools.check_kucoin` یک بررسی فقط‌خواندنی عمق بازار برای HBAR-USDT و METIS-USDT
+انجام می‌دهد. اجرای آن بدون کلید امکان‌پذیر است. برای موجودی، فقط کلید با
+مجوز General/خواندن را به صورت محلی در `.env` قرار دهید.
+
+```sh
+.venv/bin/python -m tools.check_kucoin
+.venv/bin/python -m tools.check_kucoin --balances
+.venv/bin/python -m kucoin --hbar-settings hbar.json --metis-settings metis.json
+```
+
+فرمان سوم جریان عمومی Level 50 با REST fallback و چرخهٔ مستقل هر نماد را در
+Simulation اجرا می‌کند. فایل‌های JSON اختیاری‌اند و مقادیر `amount`، `interval`،
+`enabled`، `log_level` و `mode: "Simulation"` با `kill -HUP <pid>` اعمال
+می‌شوند. `KUCOIN_IPV4=1` فقط اتصال KuCoin را به IPv4 محدود می‌کند و نیاز به
+راه‌اندازی دوباره دارد. گزارش‌ها در `logs/HBAR/` و `logs/METIS/` هستند.
+
+برآورد ۰٫۱٪ با ارز کسر کارمزد فرضی در ابزار مشاهده به‌وضوح علامت‌گذاری می‌شود.
+تأیید نوع حساب، ارز و نحوهٔ گرد کردن کارمزد و وضعیت بازار روی VPS باقی است.
+هیچ فرمان Normal یا ارسال سفارش وجود ندارد.
+[گزارش تحویل KuCoin](project/evidence/kucoin/KUCOIN-IMPL-001.md)
