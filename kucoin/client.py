@@ -210,6 +210,10 @@ def bounded_side(book, metadata, side, quantity, policy, settings, clock):
     return selected, limit, bound, fee_bound, kcs_debit
 
 
+class UnverifiedFeeTax(Unavailable):
+    """A returned tax rate requires a separately verified debit policy."""
+
+
 class KuCoin:
     def __init__(self, settings=Settings(), rest=None, *, clock=monotonic, wall=time, ws=connect_ws):
         self.settings, self.clock, self.wall, self.ws = settings, clock, wall, ws
@@ -218,6 +222,7 @@ class KuCoin:
         self._books = {}
         self._high = {}
         self._symbols = {}
+        self._fee_rates = {}
         self._epoch = 0
         self._balances = None
         self._balance_lock = RLock()
@@ -234,6 +239,29 @@ class KuCoin:
         result = Symbol.parse(name, self.rest.request("symbol", name))
         with self._lock:
             return self._symbols.setdefault(name, result)
+
+    def taker_rate(self, symbol, side):
+        """Observe the account's symbol rate without inferring its debit currency."""
+        if symbol not in SYMBOLS or side not in {"buy", "sell"}:
+            raise Unavailable("invalid KuCoin account fee request")
+        with self._lock:
+            cached = self._fee_rates.get(symbol)
+        if cached is None or self.clock() >= cached[0]:
+            rows = self.rest.request("fees", symbol)
+            if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+                    or rows[0].get("symbol") != symbol):
+                raise Unavailable("unexpected KuCoin account fee response")
+            row = rows[0]
+            rate = number(row.get("takerFeeRate"), zero=True)
+            taxes = {side: number(row.get(f"{side}TaxRate", "0"), zero=True) for side in ("buy", "sell")}
+            if rate >= 1 or any(value >= 1 for value in taxes.values()):
+                raise Unavailable("invalid KuCoin account fee or tax rate")
+            cached = (self.clock() + self.settings.balance_interval, rate, taxes)
+            with self._lock:
+                self._fee_rates[symbol] = cached
+        if cached[2][side]:
+            raise UnverifiedFeeTax("KuCoin account tax requires a verified debit policy")
+        return cached[1]
 
     def _accept(self, symbol, data, source, epoch):
         if symbol not in SYMBOLS or not isinstance(data, dict) or data.get("symbol", symbol) != symbol:

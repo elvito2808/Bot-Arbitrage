@@ -15,9 +15,10 @@ from kucoin.transport import Unavailable
 class IntegratedMetisWorker(IntegratedSimulationWorker):
     base, venue, symbol = "METIS", "NetSwap", "METIS-USDT"
 
-    def __init__(self, dex, wallet, market, *, fee_observation=None, **kwargs):
+    def __init__(self, dex, wallet, market, *, fee_observation=None, public_observation=False, **kwargs):
         super().__init__(dex, wallet, market, **kwargs)
         self.fee_observation = fee_observation
+        self.public_observation = public_observation
 
     def _read_dex_balance(self):
         self.dex.connect()
@@ -28,6 +29,9 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
 
     def _amount(self, quote):
         return Decimal(quote.amount) / NATIVE_SCALE
+
+    def _read_quote(self):
+        return self.dex.observe_market() if self.public_observation else super()._read_quote()
 
     def _require_current(self, quote):
         self.dex.require_current(quote)
@@ -52,6 +56,23 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         except (RpcError, Unavailable, OSError, ValueError, TypeError):
             return None
 
+    def _network_estimate(self, quote, intent, approval, allowance_known):
+        if not self.public_observation or not allowance_known:
+            return None
+        try:
+            confirmed, pending = self.dex.observe_nonce(self.wallet, quote)
+            if confirmed != pending:
+                return None
+            steps = (approval, intent) if approval else (intent,)
+            estimates = [self.dex.estimate_network_fee(step, quote, self.wallet, confirmed + index)
+                         for index, step in enumerate(steps)]
+            if self.logger:
+                self.logger.debug("NetSwap %s fee estimates by operation (total wei, separate L1 wei): %s",
+                                  intent.operation, estimates)
+            return sum(total for total, _ in estimates)
+        except (RpcError, OSError):
+            return None
+
     def _dex_leg(self, quote, side):
         settings = self.dex.settings
         intent = self.dex.prepare(side.upper(), quote, self.wallet)
@@ -72,7 +93,15 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         fees = self._fees(quote, intent, approval, not buy or balance is not None)
         observed_cost = bounded_cost = ZERO
         maximum = 0
-        if fees is None:
+        bound_available = fees is not None or not self.public_observation
+        estimate = (self._network_estimate(quote, intent, approval, not buy or balance is not None)
+                    if fees is None else None)
+        if estimate is not None:
+            observed_cost = Decimal(quote.stable_fee(estimate)) / STABLE_SCALE
+            evidence = Evidence.INDICATIVE
+            notes = ("NetSwap read-only L1/L2 fee estimate; enforceable fee bound unavailable",)
+            unknown.append("complete METIS fee funding cannot be bounded")
+        elif fees is None:
             evidence = Evidence.PARTIAL
             notes = ("NetSwap complete L1/L2 swap and prerequisite fee bounds unavailable",)
             unknown.append("complete METIS fee funding unknown")
@@ -82,6 +111,9 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
             bounded_cost = Decimal(quote.stable_fee(maximum)) / STABLE_SCALE
             evidence = Evidence.INDICATIVE
             notes = ("NetSwap L1/L2 estimated and bounded fees include required approval",)
+        if self.public_observation and self.dex.deployment is None:
+            notes += ("NetSwap deployed bytecode lacks independent corroboration",)
+            unknown.append("independent deployment evidence unavailable")
         limit = Decimal(intent.limit) / STABLE_SCALE
         required = [("METIS", settings.reserve + Decimal(intent.value + maximum) / NATIVE_SCALE)]
         if buy:
@@ -91,4 +123,4 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
                    Decimal(quote.buy if buy else quote.sell) / STABLE_SCALE,
                    limit, observed_cost, bounded_cost, None, None, tuple(required), "Router",
                    quote.received, quote.expires, evidence, notes, ("pool fee and price impact",),
-                   tuple(unknown), tuple(blocks), quote.block)
+                   tuple(unknown), tuple(blocks), quote.block, bound_available)

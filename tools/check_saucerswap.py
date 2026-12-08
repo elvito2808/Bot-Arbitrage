@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from dex.saucerswap import SaucerSwap, Settings
 from dex.saucerswap.config import HBAR_SCALE, USDC_SCALE, address
 from dex.saucerswap.evidence import DeploymentEvidence
+from dex.saucerswap.mirror import PublicMirror
 from dex.saucerswap.rpc import ReadOnlyRpc, RpcError
 from logging_utils import worker_logging
 
@@ -32,7 +33,8 @@ def main():
         alias = args.verified_pool_alias or os.getenv("HEDERA_VERIFIED_POOL_ALIAS")
         if evidence and alias and address(alias) != address(evidence.pool.evm_address):
             raise ValueError("pool alias conflicts with deployment evidence")
-        dex = SaucerSwap(rpc, Settings(amount=args.amount), logger=log,
+        mirror = PublicMirror()
+        dex = SaucerSwap(rpc, Settings(amount=args.amount), logger=log, mirror=mirror,
                          verified_pool_alias=evidence.pool.evm_address if evidence else alias)
         dex.connect()
         log.info("Public wallet %s", wallet)
@@ -57,6 +59,18 @@ def main():
                 dex.estimate_relay_fee(dex.prepare(side, fresh, wallet), fresh)
             except RpcError as error:
                 log.error("%s fee estimate unavailable: %s", side, error)
+                complete = False
+        try:
+            log.info("USDC wallet relationship=%s", mirror.relationship(wallet, dex.deployment.usdc))
+        except RpcError as error:
+            log.warning("%s", error)
+            complete = False
+        for token in (dex.deployment.usdc, dex.deployment.whbar):
+            try:
+                present = mirror.token_fee_schedule_present(token)
+                log.info("Hedera token %s public custom-fee entries present=%s", token, present)
+            except RpcError as error:
+                log.warning("Hedera token %s: %s", token, error)
                 complete = False
         log.info("Quote cycle finished")
         return 0 if complete else 1

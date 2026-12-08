@@ -1,0 +1,10 @@
+{
+  "mode": "Simulation",
+  "enabled": true,
+  "amount": "50",
+  "profit_threshold": "0.15",
+  "interval": 10,
+  "log_level": "INFO",
+  "max_loss": "0.15",
+  "second_leg_retries": 3
+}

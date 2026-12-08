@@ -14,6 +14,7 @@ from dex.netswap import Deployment, NetSwap
 from dex.netswap.config import CHAIN_ID as METIS_CHAIN_ID
 from dex.netswap.worker import MetisWorker
 from dex.saucerswap import SaucerSwap
+from dex.saucerswap.mirror import PublicMirror
 from dex.saucerswap.rpc import ReadOnlyRpc
 from hbar_simulation import IntegratedHbarWorker
 from metis_simulation import IntegratedMetisWorker
@@ -25,14 +26,16 @@ from workers import HbarWorker, reload_values
 
 
 def _metis_worker(logger):
-    deployment = Deployment(**json.loads(Path(os.environ["METIS_DEPLOYMENT_FILE"]).read_text()))
+    manifest = os.getenv("METIS_DEPLOYMENT_FILE")
+    deployment = Deployment(**json.loads(Path(manifest).read_text())) if manifest else None
     dex = NetSwap(ReadOnlyRpc(os.getenv("METIS_RPC_URL", "")), deployment, logger=logger)
     return MetisWorker(dex, os.getenv("METIS_ACCOUNT_ADDRESS", ""), logger=logger)
 
 
 def _hbar_worker(logger):
     rpc = ReadOnlyRpc(os.getenv("HEDERA_RPC_URL", ""))
-    dex = SaucerSwap(rpc, verified_pool_alias=os.getenv("HEDERA_VERIFIED_POOL_ALIAS"), logger=logger)
+    dex = SaucerSwap(rpc, verified_pool_alias=os.getenv("HEDERA_VERIFIED_POOL_ALIAS"),
+                     mirror=PublicMirror(), logger=logger)
     return HbarWorker(dex, os.getenv("HEDERA_ACCOUNT_ADDRESS", ""), logger=logger)
 
 
@@ -137,17 +140,20 @@ def main(*, execution_factory=None):
         except (OSError, ValueError, RuntimeError):
             parser.error("invalid shared KuCoin configuration")
 
-        def build_integrated(build, cls, log):
+        def build_integrated(build, cls, log, **observation):
             standalone = build(log)
-            return cls(standalone.dex, standalone.wallet, market,
-                       private_balances=options.kucoin_balances, logger=log)
+            return cls(standalone.dex, standalone.wallet, market, **observation,
+                       private_balances=options.kucoin_balances,
+                       observe_account_fees=options.kucoin_balances, public_fee_estimates=True, logger=log)
 
         if not options.integrated_metis:
-            specs.append(("HBAR", 295, lambda log: build_integrated(_hbar_worker, IntegratedHbarWorker, log),
+            specs.append(("HBAR", 295, lambda log: build_integrated(
+                _hbar_worker, IntegratedHbarWorker, log, relay_fee_diagnostic=True
+            ),
                           options.settings))
         if not options.integrated_hbar:
             specs.append(("METIS", METIS_CHAIN_ID,
-                          lambda log: build_integrated(_metis_worker, IntegratedMetisWorker, log),
+                          lambda log: build_integrated(_metis_worker, IntegratedMetisWorker, log, public_observation=True),
                           options.metis_settings))
     else:
         if not options.metis_only:

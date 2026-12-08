@@ -12,16 +12,20 @@ def main():
     log, _ = worker_logging("METIS", level="DEBUG", chain_id=1088)
     try:
         worker = _metis_worker(log)
-        worker.tick()
+        worker.dex.connect()
+        worker.dex.balances(worker.wallet)
         estimates_complete = True
         for side in ("BUY", "SELL"):
             try:
-                quote = worker.dex.quote()
+                quote = worker.dex.observe_market()
                 intent = worker.dex.prepare(side, quote, worker.wallet)
-                gas, price = worker.dex.diagnostic_gas(intent, quote, worker.wallet)
-                log.info("%s L2 gas=%d gas_price_wei=%d L2_estimate_wei=%d", side, gas, price, gas * price)
+                confirmed, pending = worker.dex.observe_nonce(worker.wallet, quote)
+                if confirmed != pending:
+                    raise RpcError("pending transaction prevents a stable nonce estimate")
+                total, l1 = worker.dex.estimate_network_fee(intent, quote, worker.wallet, confirmed)
+                log.info("%s swap total_estimate_wei=%d separate_l1_estimate_wei=%s", side, total, l1)
             except RpcError as error:
-                log.error("%s L2 gas estimate unavailable: %s", side, error)
+                log.error("%s swap fee estimate unavailable: %s", side, error)
                 estimates_complete = False
     except RpcError as error:
         log.error("METIS diagnostic incomplete: %s", error)
@@ -29,7 +33,7 @@ def main():
     except (OSError, ValueError, KeyError, TypeError):
         log.error("METIS diagnostic incomplete; verify deployment evidence and read-only settings")
         return 1
-    log.info("Read-only verification complete; native L1 fee bounds require separate evidence")
+    log.info("Read-only diagnostics finished; fee bounds require separate evidence")
     return 0 if estimates_complete else 1
 
 

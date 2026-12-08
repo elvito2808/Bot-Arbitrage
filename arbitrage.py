@@ -40,6 +40,7 @@ class Leg:
     funding_unknown: tuple[str, ...] = ()
     funding_blocks: tuple[str, ...] = ()
     source_timestamp: str | int | None = None
+    bound_available: bool = True
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,8 @@ class Result:
     reasons: tuple[str, ...]
     expires: float | None = None
     evidence: Evidence | None = None
+    estimated_profit: Decimal | None = None
+    estimated_above_threshold: bool | None = None
 
 
 def _money(value, *, positive=False):
@@ -124,7 +127,8 @@ def evaluate(buy, sell, balances, threshold, *, clock):
     with localcontext() as precision:
         precision.prec = 100
         subtotal = sell.gross - buy.gross - buy.observed_cost - sell.observed_cost
-        bound = sell.limit - buy.limit - buy.bounded_cost - sell.bounded_cost
+        bound = (sell.limit - buy.limit - buy.bounded_cost - sell.bounded_cost
+                 if buy.bound_available and sell.bound_available else None)
         funding, reasons = _funding((buy, sell), balances, now)
     notes = buy.notes + sell.notes + reasons
     if clock() >= expiry:
@@ -134,6 +138,9 @@ def evaluate(buy, sell, balances, threshold, *, clock):
         return Result("partial", subtotal, bound, None, None, None, funding, notes, expiry, Evidence.PARTIAL)
     evidence = (Evidence.INDICATIVE if Evidence.INDICATIVE in (buy.evidence, sell.evidence)
                 else Evidence.VERIFIED)
+    if bound is None:
+        return Result("estimated", subtotal, None, None, None, None, funding, notes,
+                      expiry, Evidence.INDICATIVE, subtotal, subtotal > threshold)
     above = bound > threshold
     if not above:
         status = "below_threshold"
@@ -143,4 +150,6 @@ def evaluate(buy, sell, balances, threshold, *, clock):
         status = "indicative"
     else:
         status = "evidence_qualified_hypothetical"
-    return Result(status, subtotal, bound, subtotal, bound, above, funding, notes, expiry, evidence)
+    indicative = evidence == Evidence.INDICATIVE
+    return Result(status, subtotal, bound, subtotal, bound, above, funding, notes, expiry, evidence,
+                  subtotal if indicative else None, subtotal > threshold if indicative else None)

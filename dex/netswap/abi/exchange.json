@@ -1,4 +1,5 @@
 {
+  "getL1Fee": [["bytes"], ["uint256"]],
   "factory": [[], ["address"]],
   "Metis": [[], ["address"]],
   "getPair": [["address", "address"], ["address"]],

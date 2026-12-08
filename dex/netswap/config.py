@@ -13,6 +13,10 @@ ROUTER = "0x1e876cce41b7b844fde09e38fa1cf00f213bff56"
 FACTORY = "0x70f51d68d16e8f9e418441280342bd43ac9dff9f"
 METIS = "0xdeaddeaddeaddeaddeaddeaddeaddeaddead0000"
 M_USDT = "0xbb06dca3ae6887fabf931640f67cab3e3a16f4dc"
+# CREATE2 with the pair init-code hash published in NetSwapRouter.sol.
+PAIR = "0x3d60afecf67e6ba950b499137a72478b2ca7c5a1"
+GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000f"
+SHANGHAI_BLOCK = 18_118_000
 
 
 @dataclass(frozen=True)

@@ -82,14 +82,16 @@ class ClassicRest:
             "depth": ("GET", "/api/v1/market/orderbook/level2_100", {"symbol": symbol}),
             "token": ("POST", "/api/v1/bullet-public", {}),
             "balances": ("GET", "/api/v1/accounts", {"type": "trade"}),
+            "fees": ("GET", "/api/v1/trade-fees", {"symbols": symbol}),
         }
-        if route not in endpoints or (route in {"symbol", "depth"} and symbol not in {"HBAR-USDT", "METIS-USDT"}):
+        if route not in endpoints or (route in {"symbol", "depth", "fees"} and symbol not in {"HBAR-USDT", "METIS-USDT"}):
             raise Unavailable("unsupported Classic Spot read")
         method, path, query = endpoints[route]
         target = path + ("?" + urlencode(query) if query else "")
-        pool = "private" if route == "balances" else "public"
+        private = route in {"balances", "fees"}
+        pool = "private" if private else "public"
         headers = {"Accept": "application/json"}
-        if route == "balances":
+        if private:
             if self.credentials is None:
                 raise Unavailable("read-only account credentials unavailable")
             server = self.request("time")

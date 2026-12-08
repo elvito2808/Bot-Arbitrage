@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 from time import monotonic, time
 
+import rlp
 from Crypto.Hash import keccak
 from eth_abi import decode, encode
 from eth_abi.exceptions import DecodingError, EncodingError
@@ -16,7 +17,10 @@ from dex.saucerswap.config import address
 from dex.saucerswap.evidence import runtime_hash
 from dex.saucerswap.rpc import ReadOnlyRpc, RpcError, quantity
 
-from .config import CHAIN_ID, FACTORY, METIS, M_USDT, NATIVE_SCALE, ROUTER, STABLE_SCALE, Settings, native_units
+from .config import (
+    CHAIN_ID, FACTORY, GAS_PRICE_ORACLE, METIS, M_USDT, NATIVE_SCALE,
+    PAIR, ROUTER, SHANGHAI_BLOCK, STABLE_SCALE, Settings, native_units,
+)
 
 ABI = json.loads((Path(__file__).parent / "abi" / "exchange.json").read_text())
 
@@ -124,13 +128,24 @@ class NetSwap:
     def quote(self):
         if not self.settings.enabled or self.deployment is None:
             raise RpcError("Worker disabled or independent NetSwap deployment evidence missing")
+        return self._route_quote(self.deployment.pair, self.deployment.contracts())
+
+    def observe_market(self):
+        """Read the deterministic route for Simulation without certifying deployed bytecode."""
+        if self.deployment is not None:
+            return self.quote()
+        if not self.settings.enabled:
+            raise RpcError("Worker disabled")
+        return self._route_quote(PAIR, tuple((target, None) for target in (ROUTER, FACTORY, PAIR, METIS, M_USDT)))
+
+    def _route_quote(self, pair, contracts):
         expires = self.clock() + self.settings.quote_validity
         self._chain()
         block, block_hash = self._head()
-        for target, expected in self.deployment.contracts():
-            if runtime_hash(self.rpc("eth_getCode", target, block)) != expected:
+        for target, expected in contracts:
+            observed = runtime_hash(self.rpc("eth_getCode", target, block))
+            if expected is not None and observed != expected:
                 raise RpcError("NetSwap deployed code mismatch")
-        pair = self.deployment.pair
         if (self._call(ROUTER, block, "factory") != FACTORY
                 or self._call(ROUTER, block, "Metis") != METIS
                 or self._call(FACTORY, block, "getPair", METIS, M_USDT) != pair
@@ -169,8 +184,30 @@ class NetSwap:
                 or (intent is not None and self.wall_clock() >= intent.deadline)):
             raise RpcError("NetSwap quote expired or reorganized")
 
+    def observe_nonce(self, account, quote):
+        account = address(account)
+        confirmed = quantity(self.rpc("eth_getTransactionCount", account, quote.block))
+        pending = quantity(self.rpc("eth_getTransactionCount", account, "pending"))
+        self.require_current(quote)
+        if not 0 <= confirmed <= pending < 2**64 - 1:
+            raise RpcError("inconsistent Metis account nonce")
+        return confirmed, pending
+
+    def estimate_network_fee(self, intent, quote, account, nonce):
+        """Return observed fee estimates. Older blocks include L1 in the gas estimate."""
+        if type(nonce) is not int or not 0 <= nonce < 2**64 - 1:
+            raise RpcError("invalid Metis fee-estimation nonce")
+        units, price = self.diagnostic_gas(intent, quote, account)
+        if quantity(quote.block) < SHANGHAI_BLOCK:
+            return units * price, None
+        payload = rlp.encode([nonce, price, units, bytes.fromhex(address(intent.target)[2:]),
+                              intent.value, intent.data])
+        l1 = self._call(GAS_PRICE_ORACLE, quote.block, "getL1Fee", payload)
+        self.require_current(quote, intent)
+        return units * price + l1, l1
+
     def diagnostic_gas(self, intent, quote, account):
-        """Read-only L2 gas diagnostic. This does not establish a total fee bound."""
+        """Read-only gas diagnostic. Fee coverage depends on the Andromeda fork."""
         self.require_current(quote, intent)
         units = quantity(self.rpc("eth_estimateGas", {
             "from": address(account), "to": intent.target,

@@ -8,7 +8,7 @@ from dex.saucerswap.config import HBAR_SCALE, USDC_SCALE, atomic
 from dex.saucerswap.execution import Fee
 from dex.saucerswap.rpc import RpcError
 from execution_model import Policy
-from kucoin.client import FeePolicy, bounded_side
+from kucoin.client import FeePolicy, UnverifiedFeeTax, bounded_side
 from kucoin.transport import Unavailable
 from workers import HbarWorker, RELOADABLE
 
@@ -43,12 +43,15 @@ class SimulationCycle:
 
 class IntegratedSimulationWorker(HbarWorker):
     def __init__(self, dex, wallet, market, *, private_balances=False,
-                 fee_policies=None, verified_account_fees=False, logger=None):
+                 fee_policies=None, verified_account_fees=False, observe_account_fees=False,
+                 public_fee_estimates=False, logger=None):
         super().__init__(dex, wallet, clock=dex.clock, logger=logger)
         self.market = market
         self.private_balances = private_balances
         self.fee_policies = dict(fee_policies or {})
         self.verified_account_fees = verified_account_fees
+        self.observe_account_fees = observe_account_fees
+        self.public_fee_estimates = public_fee_estimates
         self._snapshots = {}
         self._balance_due = float("-inf")
         self._legacy_due = float("-inf")
@@ -165,6 +168,9 @@ class IntegratedSimulationWorker(HbarWorker):
     def _amount(self, quote):
         return quote.amount
 
+    def _read_quote(self):
+        return self.dex.quote()
+
     def _require_current(self, quote):
         self.dex.require_canonical(quote)
 
@@ -172,16 +178,32 @@ class IntegratedSimulationWorker(HbarWorker):
         policy = self.fee_policies.get(side)
         known_policy = policy is not None and self.verified_account_fees
         selected_policy = policy or FeePolicy("quote")
+        settings = self.market.settings
+        account_rate = False
+        unknown_tax = False
+        if self.observe_account_fees and not known_policy:
+            try:
+                settings = replace(settings, fee=self.market.taker_rate(self.symbol, side))
+                account_rate = True
+            except UnverifiedFeeTax:
+                unknown_tax = True
+            except Unavailable:
+                if self.logger:
+                    self.logger.warning("KuCoin %s %s account fee observation unavailable", self.symbol, side)
         quote, price, bound, fee_bound, kcs = bounded_side(
-            book, meta, side, amount, selected_policy, self.market.settings, self.clock
+            book, meta, side, amount, selected_policy, settings, self.clock
         )
         required = [("USDT", bound + (fee_bound if selected_policy.currency == "quote" else ZERO))
                     if side == "buy" else (self.base, quote.net_size)]
         kind = Evidence.VERIFIED if known_policy else Evidence.INDICATIVE
         notes, unknown = [], []
         if not known_policy:
-            notes.append("KuCoin fixed-rate fee estimate; account deduction, rounding, tax or discount unverified")
+            source = "account taker-rate" if account_rate else "fixed-rate"
+            notes.append(f"KuCoin {source} fee estimate; account deduction, rounding, tax or discount unverified")
             unknown.append("account fee debit policy unverified")
+        if unknown_tax:
+            kind = Evidence.PARTIAL
+            notes.append("KuCoin reported a tax rate with unverified debit policy")
         if selected_policy.currency == "KCS":
             if side == "sell":
                 kind = Evidence.PARTIAL
@@ -199,7 +221,7 @@ class IntegratedSimulationWorker(HbarWorker):
                    quote.gross, bound, quote.fee_usdt, fee_bound, quote.fee_currency, quote.fee,
                    tuple(required), book.source, book.received, quote.expires, kind,
                    tuple(notes), ("base-denominated fee reflected in gross size",)
-                   if selected_policy.currency == "base" else (), tuple(unknown), (), book.exchange_ms)
+                   if selected_policy.currency == "base" else (), tuple(unknown), (), book.exchange_ms, known_policy or not self.public_fee_estimates)
 
     def _cycle(self):
         if self.mode != "Simulation":
@@ -215,7 +237,7 @@ class IntegratedSimulationWorker(HbarWorker):
                 if not self._connected:
                     self.dex.connect()
                     self._connected = True
-                quote = self.dex.quote()
+                quote = self._read_quote()
             except (RpcError, OSError, ValueError):
                 self._connected = False
                 reasons.append(f"{self.venue} quote unavailable")
@@ -261,12 +283,14 @@ class IntegratedSimulationWorker(HbarWorker):
                     result = Result("unknown", None, None, None, None, None, "unknown",
                                     ("quote expired before reporting",))
                 if self.logger:
-                    self.logger.info("%s status=%s evidence=%s profit=%s bounded_profit=%s partial_subtotal=%s "
-                                     "bounded_subtotal=%s threshold=%s independent_funding=%s reasons=%s",
-                                     label, result.status, result.evidence, result.profit, result.bounded_profit,
-                                     result.subtotal if result.profit is None else None,
-                                     result.bounded_subtotal if result.profit is None else None,
-                                     self.dex.settings.profit_threshold, result.funding, "; ".join(result.reasons))
+                    self.logger.info("%s status=%s evidence=%s profit=%s estimated_profit=%s bounded_profit=%s partial_subtotal=%s "
+                                     "bounded_subtotal=%s threshold=%s estimate_above_threshold=%s "
+                                     "independent_funding=%s reasons=%s",
+                                     label, result.status, result.evidence, result.profit, result.estimated_profit, result.bounded_profit,
+                                     result.subtotal if result.status == "partial" else None,
+                                     result.bounded_subtotal if result.status == "partial" else None,
+                                     self.dex.settings.profit_threshold, result.estimated_above_threshold,
+                                     result.funding, "; ".join(result.reasons))
                 assessments.append((label, result))
             return SimulationCycle(quote, tuple(assessments))
         finally:
@@ -281,8 +305,19 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
         super().__init__(dex, wallet, market, **kwargs)
         self.native_costs = native_costs
         self.relay_fee_diagnostic = relay_fee_diagnostic
+        self._relationship = None
 
     def _read_dex_balance(self):
+        self._relationship = None
+        if getattr(self.dex, "mirror", None) is not None:
+            try:
+                self._relationship = self.dex.mirror.relationship(self.wallet, self.dex.deployment.usdc)
+            except RpcError:
+                if self.logger:
+                    self.logger.warning("Hedera USDC relationship observation unavailable")
+            else:
+                if self.logger:
+                    self.logger.info("Hedera USDC wallet relationship=%s", self._relationship)
         # Revalidate the network before accepting a periodic balance snapshot.
         self.dex.connect()
         self._connected = True
@@ -328,6 +363,8 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
         balance = self._dex_balance if snapshot and self.clock() < snapshot.expires else None
         allowance_cap = atomic(self.dex.settings.allowance_cap, USDC_SCALE)
         blocks, funding_unknown = [], []
+        if balance is not None and self._relationship in {"unassociated", "restricted"}:
+            blocks.append(f"USDC wallet relationship is {self._relationship}")
         if buy and (swap.usdc_limit > allowance_cap or (balance and balance.usdc_allowance > allowance_cap)):
             blocks.append("bounded USDC allowance policy exceeded")
         need_approval = buy and balance is not None and balance.usdc_allowance < swap.usdc_limit
