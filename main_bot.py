@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import signal
 from threading import Event, Thread
+from time import monotonic
 
 from dotenv import load_dotenv
 
@@ -14,7 +15,8 @@ from dex.netswap.config import CHAIN_ID as METIS_CHAIN_ID
 from dex.netswap.worker import MetisWorker
 from dex.saucerswap import SaucerSwap
 from dex.saucerswap.rpc import ReadOnlyRpc
-from hbar_simulation import IntegratedHbarWorker, SYMBOL
+from hbar_simulation import IntegratedHbarWorker
+from metis_simulation import IntegratedMetisWorker
 from kucoin.client import KuCoin
 from kucoin.config import Settings as KuCoinSettings
 from kucoin.transport import ClassicRest, Credentials
@@ -34,36 +36,78 @@ def _hbar_worker(logger):
     return HbarWorker(dex, os.getenv("HEDERA_ACCOUNT_ADDRESS", ""), logger=logger)
 
 
-def _integrated_worker(logger, private_balances=False):
-    standalone = _hbar_worker(logger)
+def _market(private_balances):
     settings = KuCoinSettings.from_env()
-    credentials = Credentials.from_env() if private_balances else None
-    market = KuCoin(settings, ClassicRest(settings, credentials))
-    return IntegratedHbarWorker(standalone.dex, standalone.wallet, market,
-                                private_balances=private_balances, logger=logger)
+    credentials = None
+    if private_balances:
+        try:
+            credentials = Credentials.from_env()
+        except ValueError:
+            # Public market data remains usable; private observations stay unknown.
+            pass
+    return KuCoin(settings, ClassicRest(settings, credentials))
 
 
-def _reload(worker, path, logger):
+def _reload(worker, path, logger, *, initial=False):
     try:
         if path:
-            worker.control("RELOAD", reload_values(json.loads(path.read_text())))
-    except (OSError, ValueError, RuntimeError):
+            changes = reload_values(json.loads(path.read_text()))
+            if initial:
+                worker.control("RELOAD", changes)
+            else:
+                worker.request_reload(changes)
+    except (OSError, ValueError, RuntimeError, TypeError):
         logger.error("Invalid Worker RELOAD configuration")
         return False
     return True
 
 
-def run_workers(workers, stop):
-    threads = [Thread(target=worker.run, args=(stop,)) for worker in workers]
+def _join(threads, timeout):
+    deadline = monotonic() + timeout
     for thread in threads:
-        thread.start()
+        thread.join(max(0, deadline - monotonic()))
+    return all(not thread.is_alive() for thread in threads)
+
+
+def run_workers(workers, stop, *, auxiliaries=(), wake_reload=(), shutdown_timeout=15):
+    def run(worker):
+        try:
+            worker.run(stop)
+        except Exception:
+            if getattr(worker, "logger", None):
+                worker.logger.error("Worker stopped after an unexpected failure")
+
+    threads = [Thread(target=run, args=(worker,), daemon=True) for worker in workers]
+    running = []
     try:
-        while any(thread.is_alive() for thread in threads) and not stop.wait(0.5):
+        for thread in (*auxiliaries, *threads):
+            thread.start()
+            running.append(thread)
+        while any(thread.is_alive() for thread in threads) and not stop.wait(0.1):
             pass
     finally:
         stop.set()
-        for thread in threads:
-            thread.join()
+        for event in wake_reload:
+            event.set()
+        joined = _join(running, shutdown_timeout)
+    return joined
+
+
+class _FeedLog:
+    def __init__(self, logs):
+        self.logs = logs
+
+    def info(self, message):
+        for log in self.logs:
+            log.info(message)
+
+    def warning(self, message):
+        for log in self.logs:
+            log.warning(message)
+
+    def debug(self, message):
+        for log in self.logs:
+            log.debug(message)
 
 
 def main():
@@ -72,18 +116,39 @@ def main():
     parser.add_argument("--metis-settings", type=Path, help="METIS JSON settings")
     parser.add_argument("--metis-only", action="store_true")
     parser.add_argument("--integrated-hbar", action="store_true", help="read-only SaucerSwap and KuCoin HBAR")
+    parser.add_argument("--integrated", action="store_true", help="run both read-only DEX/KuCoin workers")
+    parser.add_argument("--integrated-metis", action="store_true", help="read-only NetSwap and KuCoin METIS")
     parser.add_argument("--kucoin-balances", action="store_true", help="enable Classic read-only balances")
 
     options = parser.parse_args()
-    if options.integrated_hbar and (options.metis_only or options.metis_settings):
-        parser.error("integrated HBAR runs independently")
-    if options.kucoin_balances and not options.integrated_hbar:
-        parser.error("--kucoin-balances requires --integrated-hbar")
+    integrated = options.integrated or options.integrated_hbar or options.integrated_metis
+    if sum((options.integrated, options.integrated_hbar, options.integrated_metis, options.metis_only)) > 1:
+        parser.error("choose one worker selection switch")
+    if options.integrated_hbar and options.metis_settings:
+        parser.error("use --integrated for both settings files")
+    if options.kucoin_balances and not integrated:
+        parser.error("--kucoin-balances requires an integrated worker")
     load_dotenv()
 
     specs = []
-    if options.integrated_hbar:
-        specs.append(("HBAR", 295, lambda log: _integrated_worker(log, options.kucoin_balances), options.settings))
+    if integrated:
+        try:
+            market = _market(options.kucoin_balances)
+        except (OSError, ValueError, RuntimeError):
+            parser.error("invalid shared KuCoin configuration")
+
+        def build_integrated(build, cls, log):
+            standalone = build(log)
+            return cls(standalone.dex, standalone.wallet, market,
+                       private_balances=options.kucoin_balances, logger=log)
+
+        if not options.integrated_metis:
+            specs.append(("HBAR", 295, lambda log: build_integrated(_hbar_worker, IntegratedHbarWorker, log),
+                          options.settings))
+        if not options.integrated_hbar:
+            specs.append(("METIS", METIS_CHAIN_ID,
+                          lambda log: build_integrated(_metis_worker, IntegratedMetisWorker, log),
+                          options.metis_settings))
     else:
         if not options.metis_only:
             specs.append(("HBAR", 295, _hbar_worker, options.settings))
@@ -94,42 +159,42 @@ def main():
         log, _ = worker_logging(name, chain_id=chain_id)
         try:
             worker = build(log)
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
             log.error("Invalid Worker wallet, RPC URL or deployment settings")
             continue
-        if _reload(worker, path, log):
+        if _reload(worker, path, log, initial=True):
             active.append((worker, path, log))
     if not active:
         return 2
 
-    stop, reload_requested = Event(), Event()
+    stop = Event()
+    reload_events = [Event() for _ in active]
 
-    def process_requests():
+    def request_reload(*_):
+        for event in reload_events:
+            event.set()
+
+    def process_requests(worker, path, logger, requested):
         while not stop.is_set():
-            reload_requested.wait()
-            reload_requested.clear()
+            requested.wait()
+            requested.clear()
             if not stop.is_set():
-                for worker, path, logger in active:
-                    _reload(worker, path, logger)
+                _reload(worker, path, logger)
 
-    signal.signal(signal.SIGHUP, lambda *_: reload_requested.set())
+    signal.signal(signal.SIGHUP, request_reload)
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
-    reload_thread = Thread(target=process_requests, daemon=True)
-    reload_thread.start()
-    feed = None
-    if options.integrated_hbar:
-        worker, _, log = active[0]
-        feed = Thread(target=worker.market.run, args=(stop, log), kwargs={"symbols": (SYMBOL,)})
-        feed.start()
-    try:
-        run_workers([worker for worker, _, _ in active], stop)
-    finally:
-        stop.set()
-        reload_requested.set()
-        reload_thread.join()
-        if feed is not None:
-            feed.join()
+    auxiliary = [Thread(target=process_requests, args=(*spec, event), daemon=True)
+                 for spec, event in zip(active, reload_events)]
+    if integrated:
+        auxiliary.append(Thread(target=market.run, args=(stop, _FeedLog([log for _, _, log in active])),
+                                kwargs={"symbols": tuple(worker.symbol for worker, _, _ in active)},
+                                daemon=True))
+    if not run_workers([worker for worker, _, _ in active], stop, auxiliaries=auxiliary,
+                       wake_reload=reload_events):
+        for _, _, log in active:
+            log.error("Shutdown deadline reached with an unfinished read-only task")
+        return 1
     return 0
 
 

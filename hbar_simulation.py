@@ -40,25 +40,188 @@ class SimulationCycle:
     directions: tuple[tuple[str, Result], ...]
 
 
-class IntegratedHbarWorker(HbarWorker):
+class IntegratedSimulationWorker(HbarWorker):
     def __init__(self, dex, wallet, market, *, private_balances=False,
-                 fee_policies=None, verified_account_fees=False, native_costs=None,
-                 relay_fee_diagnostic=False, logger=None):
+                 fee_policies=None, verified_account_fees=False, logger=None):
         super().__init__(dex, wallet, clock=dex.clock, logger=logger)
         self.market = market
         self.private_balances = private_balances
         self.fee_policies = dict(fee_policies or {})
         self.verified_account_fees = verified_account_fees
-        self.native_costs = native_costs
-        self.relay_fee_diagnostic = relay_fee_diagnostic
         self._snapshots = {}
-        self._balance_due = {}
+        self._balance_due = float("-inf")
+        self._legacy_due = float("-inf")
+        self._legacy_snapshot = None
         self._dex_balance = None
 
     def _candidate(self, changes):
         if changes.get("mode", "Simulation") != "Simulation":
-            raise ValueError("integrated HBAR supports Simulation only")
+            raise ValueError("integrated workers support Simulation only")
         return super()._candidate(changes)
+
+    def _refresh_periodic(self):
+        start = self.clock()
+        if start >= self._balance_due:
+            self._balance_due = start + self.dex.settings.balance_interval
+            self._dex_balance = None
+            self._connected = False
+            self._snapshots.pop(self.venue, None)
+            try:
+                values = self._read_dex_balance()
+                self._snapshots[self.venue] = BalanceSnapshot(values, self.clock(), self._balance_due)
+            except (RpcError, Unavailable, OSError, ValueError):
+                if self.logger:
+                    self.logger.warning("%s available balance refresh failed", self.venue)
+        if self.private_balances:
+            self._snapshots.pop(CEX, None)
+            try:
+                if hasattr(self.market, "available_snapshot"):
+                    frame = self.market.available_snapshot()
+                else:
+                    frame = self._legacy_balance_snapshot()
+                if frame is not None:
+                    self._snapshots[CEX] = frame
+            except (RpcError, Unavailable, OSError, ValueError):
+                if self.logger:
+                    self.logger.warning("KuCoin available balance refresh failed")
+        if self.logger:
+            for venue in (self.venue, CEX):
+                frame = self._snapshots.get(venue)
+                if frame is None or not frame.received <= self.clock() < frame.expires:
+                    self.logger.info("%s available balances unknown or expired", venue)
+                else:
+                    self.logger.info("%s available balances %s age=%.3fs",
+                                     venue, frame.available, self.clock() - frame.received)
+
+    def _legacy_balance_snapshot(self):
+        # Compatibility with injected Stage 6 market providers.
+        start = self.clock()
+        if start >= self._legacy_due:
+            self._legacy_due = start + self.dex.settings.balance_interval
+            self._legacy_snapshot = None
+            values = {asset: item.available for asset, item in self.market.balances(refresh=True).items()}
+            self._legacy_snapshot = BalanceSnapshot(values, self.clock(), self._legacy_due)
+        return self._legacy_snapshot
+
+    def _amount(self, quote):
+        return quote.amount
+
+    def _require_current(self, quote):
+        self.dex.require_canonical(quote)
+
+    def _market_leg(self, meta, book, side, amount):
+        policy = self.fee_policies.get(side)
+        known_policy = policy is not None and self.verified_account_fees
+        selected_policy = policy or FeePolicy("quote")
+        quote, price, bound, fee_bound, kcs = bounded_side(
+            book, meta, side, amount, selected_policy, self.market.settings, self.clock
+        )
+        required = [("USDT", bound + (fee_bound if selected_policy.currency == "quote" else ZERO))
+                    if side == "buy" else (self.base, quote.net_size)]
+        kind = Evidence.VERIFIED if known_policy else Evidence.INDICATIVE
+        notes, unknown = [], []
+        if not known_policy:
+            notes.append("KuCoin fixed-rate fee estimate; account deduction, rounding, tax or discount unverified")
+            unknown.append("account fee debit policy unverified")
+        if selected_policy.currency == "KCS":
+            if side == "sell":
+                kind = Evidence.PARTIAL
+                fee_bound = ZERO
+                notes.append("KuCoin KCS FOK sell fee has no enforceable upper bound")
+                unknown.append("KCS sell fee funding cannot be bounded")
+            else:
+                required.append(("KCS", kcs))
+        if self.logger:
+            self.logger.debug("KuCoin %s depth=%s gross_base=%s net_base=%s worst=%s FOK_limit=%s "
+                              "fee=%s %s source_timestamp=%s received=%s expires=%s",
+                              side, quote.available, quote.gross_size, quote.net_size, quote.worst, price,
+                              quote.fee, quote.fee_currency, book.exchange_ms, book.received, quote.expires)
+        return Leg(CEX, self.base, "USDT", side, quote.net_size, quote.gross_size,
+                   quote.gross, bound, quote.fee_usdt, fee_bound, quote.fee_currency, quote.fee,
+                   tuple(required), book.source, book.received, quote.expires, kind,
+                   tuple(notes), ("base-denominated fee reflected in gross size",)
+                   if selected_policy.currency == "base" else (), tuple(unknown), (), book.exchange_ms)
+
+    def _cycle(self):
+        if self.mode != "Simulation":
+            raise ValueError("integrated workers support Simulation only")
+        if self.logger:
+            self.logger.info("%s Simulation cycle started; wallet=%s threshold=%s USDT",
+                             self.base, self.wallet, self.dex.settings.profit_threshold)
+        quote, dex, market = None, {}, {}
+        reasons = []
+        try:
+            self._refresh_periodic()
+            try:
+                if not self._connected:
+                    self.dex.connect()
+                    self._connected = True
+                quote = self.dex.quote()
+            except (RpcError, OSError, ValueError):
+                self._connected = False
+                reasons.append(f"{self.venue} quote unavailable")
+            if quote is not None:
+                try:
+                    metadata = self.market.symbol(self.symbol)
+                    book = self.market.snapshot(self.symbol)
+                    if self.logger:
+                        self.logger.info("KuCoin %s depth available via %s", self.symbol, book.source)
+                except (Unavailable, OSError, ValueError):
+                    reasons.append("KuCoin full-depth snapshot unavailable")
+                else:
+                    for side in ("buy", "sell"):
+                        try:
+                            market[side] = self._market_leg(metadata, book, side, self._amount(quote))
+                        except (Unavailable, ValueError, ArithmeticError):
+                            reasons.append(f"KuCoin {side} depth, fee valuation or FOK bounds unavailable")
+                for side in ("buy", "sell"):
+                    try:
+                        dex[side] = self._dex_leg(quote, side)
+                    except (RpcError, ValueError, ArithmeticError):
+                        reasons.append(f"{self.venue} {side} quote or bounds unavailable")
+                try:
+                    self._require_current(quote)
+                except (RpcError, OSError):
+                    dex.clear()
+                    reasons.append(f"{self.venue} quote expired or block changed")
+            assessments = []
+            for label, buy, sell in (
+                (f"{self.venue} buy / KuCoin sell", dex.get("buy"), market.get("sell")),
+                (f"KuCoin buy / {self.venue} sell", market.get("buy"), dex.get("sell")),
+            ):
+                result = evaluate(buy, sell, self._snapshots, self.dex.settings.profit_threshold, clock=self.clock)
+                if result.status == "unknown" and reasons:
+                    result = Result("unknown", None, None, None, None, None, "unknown", tuple(reasons) + result.reasons)
+                if self.logger:
+                    for leg in (buy, sell):
+                        if leg and self.clock() < leg.expires:
+                            self.logger.info("%s %s %s net_volume=%s gross_total=%s %s gross_unit_price=%s source=%s",
+                                             leg.venue, leg.side, leg.base, leg.target, leg.gross, leg.stable,
+                                             leg.gross / leg.gross_base, leg.source)
+                if result.expires is not None and self.clock() >= result.expires:
+                    result = Result("unknown", None, None, None, None, None, "unknown",
+                                    ("quote expired before reporting",))
+                if self.logger:
+                    self.logger.info("%s status=%s evidence=%s profit=%s bounded_profit=%s partial_subtotal=%s "
+                                     "bounded_subtotal=%s threshold=%s independent_funding=%s reasons=%s",
+                                     label, result.status, result.evidence, result.profit, result.bounded_profit,
+                                     result.subtotal if result.profit is None else None,
+                                     result.bounded_subtotal if result.profit is None else None,
+                                     self.dex.settings.profit_threshold, result.funding, "; ".join(result.reasons))
+                assessments.append((label, result))
+            return SimulationCycle(quote, tuple(assessments))
+        finally:
+            if self.logger:
+                self.logger.info("%s Simulation cycle ended; no trade", self.base)
+
+
+class IntegratedHbarWorker(IntegratedSimulationWorker):
+    base, venue, symbol = "HBAR", DEX, SYMBOL
+
+    def __init__(self, dex, wallet, market, *, native_costs=None, relay_fee_diagnostic=False, **kwargs):
+        super().__init__(dex, wallet, market, **kwargs)
+        self.native_costs = native_costs
+        self.relay_fee_diagnostic = relay_fee_diagnostic
 
     def _read_dex_balance(self):
         # Revalidate the network before accepting a periodic balance snapshot.
@@ -68,36 +231,6 @@ class IntegratedHbarWorker(HbarWorker):
         self._dex_balance = balance
         return {"HBAR": Decimal(balance.hbar_units) / HBAR_SCALE,
                 "USDC": Decimal(balance.usdc_units) / USDC_SCALE}
-
-    def _refresh_periodic(self):
-        sources = [(DEX, self._read_dex_balance)]
-        if self.private_balances:
-            sources.append((CEX, lambda: {asset: item.available for asset, item in
-                                         self.market.balances(refresh=True).items()}))
-        for venue, read in sources:
-            start = self.clock()
-            if start < self._balance_due.get(venue, start):
-                continue
-            self._balance_due[venue] = start + self.dex.settings.balance_interval
-            if venue == DEX:
-                self._dex_balance = None
-                self._connected = False
-            try:
-                values = read()
-                received = self.clock()
-                self._snapshots[venue] = BalanceSnapshot(values, received, self._balance_due[venue])
-            except (RpcError, Unavailable, OSError, ValueError):
-                self._snapshots.pop(venue, None)
-                if self.logger:
-                    self.logger.warning("%s available balance refresh failed", venue)
-        if self.logger:
-            for venue in (DEX, CEX):
-                frame = self._snapshots.get(venue)
-                if frame is None or self.clock() >= frame.expires:
-                    self.logger.info("%s available balances unknown or expired", venue)
-                else:
-                    self.logger.info("%s available balances %s age=%.3fs",
-                                     venue, frame.available, self.clock() - frame.received)
 
     def _full_native(self, quote, swap, need_approval, balance_known):
         if self.native_costs is None or not balance_known:
@@ -183,108 +316,3 @@ class IntegratedHbarWorker(HbarWorker):
                               side, quote.block, quote.liquidity.hbar, quote.liquidity.usdc, bound,
                               known, bounded, estimated, quote.expires)
         return leg
-
-    def _market_leg(self, meta, book, side, amount):
-        policy = self.fee_policies.get(side)
-        known_policy = policy is not None and self.verified_account_fees
-        selected_policy = policy or FeePolicy("quote")
-        quote, price, bound, fee_bound, kcs = bounded_side(
-            book, meta, side, amount, selected_policy, self.market.settings, self.clock
-        )
-        required = [("USDT", bound + (fee_bound if selected_policy.currency == "quote" else ZERO))
-                    if side == "buy" else ("HBAR", quote.net_size)]
-        kind = Evidence.VERIFIED if known_policy else Evidence.INDICATIVE
-        notes, unknown = [], []
-        if not known_policy:
-            notes.append("KuCoin fixed-rate fee estimate; account deduction, rounding, tax or discount unverified")
-            unknown.append("account fee debit policy unverified")
-        if selected_policy.currency == "KCS":
-            if side == "sell":
-                kind = Evidence.PARTIAL
-                fee_bound = ZERO
-                notes.append("KuCoin KCS FOK sell fee has no enforceable upper bound")
-                unknown.append("KCS sell fee funding cannot be bounded")
-            else:
-                required.append(("KCS", kcs))
-        if self.logger:
-            self.logger.debug("KuCoin %s depth=%s gross_base=%s net_base=%s worst=%s FOK_limit=%s "
-                              "fee=%s %s source_timestamp=%s received=%s expires=%s",
-                              side, quote.available, quote.gross_size, quote.net_size, quote.worst, price,
-                              quote.fee, quote.fee_currency, book.exchange_ms, book.received, quote.expires)
-        return Leg(CEX, "HBAR", "USDT", side, quote.net_size, quote.gross_size,
-                   quote.gross, bound, quote.fee_usdt, fee_bound, quote.fee_currency, quote.fee,
-                   tuple(required), book.source, book.received, quote.expires, kind,
-                   tuple(notes), ("base-denominated fee reflected in gross size",)
-                   if selected_policy.currency == "base" else (), tuple(unknown), (), book.exchange_ms)
-
-    def _cycle(self):
-        if self.mode != "Simulation":
-            raise ValueError("integrated HBAR supports Simulation only")
-        if self.logger:
-            self.logger.info("HBAR Simulation cycle started; wallet=%s threshold=%s USDT",
-                             self.wallet, self.dex.settings.profit_threshold)
-        quote, dex, market = None, {}, {}
-        reasons = []
-        try:
-            self._refresh_periodic()
-            try:
-                if not self._connected:
-                    self.dex.connect()
-                    self._connected = True
-                quote = self.dex.quote()
-            except (RpcError, OSError, ValueError):
-                self._connected = False
-                reasons.append("SaucerSwap quote unavailable")
-            if quote is not None:
-                try:
-                    metadata = self.market.symbol(SYMBOL)
-                    book = self.market.snapshot(SYMBOL)
-                    if self.logger:
-                        self.logger.info("KuCoin %s depth available via %s", SYMBOL, book.source)
-                except (Unavailable, OSError, ValueError):
-                    reasons.append("KuCoin full-depth snapshot unavailable")
-                else:
-                    for side in ("buy", "sell"):
-                        try:
-                            market[side] = self._market_leg(metadata, book, side, quote.amount)
-                        except (Unavailable, ValueError, ArithmeticError):
-                            reasons.append(f"KuCoin {side} depth, fee valuation or FOK bounds unavailable")
-                for side in ("buy", "sell"):
-                    try:
-                        dex[side] = self._dex_leg(quote, side)
-                    except (RpcError, ValueError, ArithmeticError):
-                        reasons.append(f"SaucerSwap {side} quote or bounds unavailable")
-                try:
-                    self.dex.require_canonical(quote)
-                except (RpcError, OSError):
-                    dex.clear()
-                    reasons.append("SaucerSwap quote expired or block changed")
-            assessments = []
-            for label, buy, sell in (
-                ("SaucerSwap buy / KuCoin sell", dex.get("buy"), market.get("sell")),
-                ("KuCoin buy / SaucerSwap sell", market.get("buy"), dex.get("sell")),
-            ):
-                result = evaluate(buy, sell, self._snapshots, self.dex.settings.profit_threshold, clock=self.clock)
-                if result.status == "unknown" and reasons:
-                    result = Result("unknown", None, None, None, None, None, "unknown", tuple(reasons) + result.reasons)
-                if self.logger:
-                    for leg in (buy, sell):
-                        if leg and self.clock() < leg.expires:
-                            self.logger.info("%s %s %s net_volume=%s gross_total=%s %s gross_unit_price=%s source=%s",
-                                             leg.venue, leg.side, leg.base, leg.target, leg.gross, leg.stable,
-                                             leg.gross / leg.gross_base, leg.source)
-                if result.expires is not None and self.clock() >= result.expires:
-                    result = Result("unknown", None, None, None, None, None, "unknown",
-                                    ("quote expired before reporting",))
-                if self.logger:
-                    self.logger.info("%s status=%s evidence=%s profit=%s bounded_profit=%s partial_subtotal=%s "
-                                     "bounded_subtotal=%s threshold=%s funding=%s reasons=%s",
-                                     label, result.status, result.evidence, result.profit, result.bounded_profit,
-                                     result.subtotal if result.profit is None else None,
-                                     result.bounded_subtotal if result.profit is None else None,
-                                     self.dex.settings.profit_threshold, result.funding, "; ".join(result.reasons))
-                assessments.append((label, result))
-            return SimulationCycle(quote, tuple(assessments))
-        finally:
-            if self.logger:
-                self.logger.info("HBAR Simulation cycle ended; no trade")

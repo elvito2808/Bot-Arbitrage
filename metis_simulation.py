@@ -1,0 +1,94 @@
+"""Read-only exact-volume NetSwap and KuCoin Simulation."""
+
+from decimal import Decimal
+
+from arbitrage import Evidence, Leg, ZERO
+from dex.netswap.client import Intent, calldata
+from dex.netswap.config import M_USDT, NATIVE_SCALE, ROUTER, STABLE_SCALE, native_units
+from dex.netswap.execution import require_bounded_fee
+from dex.saucerswap.config import atomic
+from dex.saucerswap.rpc import RpcError
+from hbar_simulation import IntegratedSimulationWorker
+from kucoin.transport import Unavailable
+
+
+class IntegratedMetisWorker(IntegratedSimulationWorker):
+    base, venue, symbol = "METIS", "NetSwap", "METIS-USDT"
+
+    def __init__(self, dex, wallet, market, *, fee_observation=None, **kwargs):
+        super().__init__(dex, wallet, market, **kwargs)
+        self.fee_observation = fee_observation
+
+    def _read_dex_balance(self):
+        self.dex.connect()
+        self._connected = True
+        self._dex_balance = balance = self.dex.balances(self.wallet)
+        return {"METIS": Decimal(balance.native) / NATIVE_SCALE,
+                "m.USDT": Decimal(balance.stable) / STABLE_SCALE}
+
+    def _amount(self, quote):
+        return Decimal(quote.amount) / NATIVE_SCALE
+
+    def _require_current(self, quote):
+        self.dex.require_current(quote)
+
+    def _fees(self, quote, intent, approval, allowance_known):
+        if self.fee_observation is None or not allowance_known:
+            return None
+        provider = self.fee_observation
+        try:
+            nonce = provider.nonce(self.wallet, quote)
+            if type(nonce) is not int or not 0 <= nonce < 2**64 - 2:
+                return None
+            steps = (approval, intent) if approval else (intent,)
+            observed = maximum = 0
+            for index, step in enumerate(steps):
+                fee = provider.estimate(step, self.wallet, nonce + index, quote)
+                require_bounded_fee(fee, step, self.wallet, nonce + index, quote,
+                                    native_units(self.dex.settings.fee_cap))
+                observed += fee.gas * fee.gas_price + fee.l1_estimate
+                maximum += fee.maximum
+            return observed, maximum
+        except (RpcError, Unavailable, OSError, ValueError, TypeError):
+            return None
+
+    def _dex_leg(self, quote, side):
+        settings = self.dex.settings
+        intent = self.dex.prepare(side.upper(), quote, self.wallet)
+        buy = side == "buy"
+        frame = self._snapshots.get(self.venue)
+        balance = self._dex_balance if frame and self.clock() < frame.expires else None
+        cap = atomic(settings.allowance_cap, STABLE_SCALE)
+        unknown, blocks = [], []
+        approval = None
+        if buy:
+            if intent.limit > cap or (balance and balance.allowance > cap):
+                blocks.append("bounded m.USDT allowance policy exceeded")
+            if balance is None:
+                unknown.append("m.USDT allowance unavailable")
+            elif balance.allowance < intent.limit:
+                approval = Intent("APPROVE", M_USDT, calldata("approve", ROUTER, intent.limit),
+                                  0, intent.limit, intent.deadline)
+        fees = self._fees(quote, intent, approval, not buy or balance is not None)
+        observed_cost = bounded_cost = ZERO
+        maximum = 0
+        if fees is None:
+            evidence = Evidence.PARTIAL
+            notes = ("NetSwap complete L1/L2 swap and prerequisite fee bounds unavailable",)
+            unknown.append("complete METIS fee funding unknown")
+        else:
+            observed, maximum = fees
+            observed_cost = Decimal(quote.stable_fee(observed)) / STABLE_SCALE
+            bounded_cost = Decimal(quote.stable_fee(maximum)) / STABLE_SCALE
+            evidence = Evidence.INDICATIVE
+            notes = ("NetSwap L1/L2 estimated and bounded fees include required approval",)
+        limit = Decimal(intent.limit) / STABLE_SCALE
+        required = [("METIS", settings.reserve + Decimal(intent.value + maximum) / NATIVE_SCALE)]
+        if buy:
+            required.append(("m.USDT", limit))
+        volume = self._amount(quote)
+        return Leg(self.venue, self.base, "m.USDT", side, volume, volume,
+                   Decimal(quote.buy if buy else quote.sell) / STABLE_SCALE,
+                   limit, observed_cost, bounded_cost, None, None, tuple(required), "Router",
+                   quote.received, quote.expires, evidence, notes, ("pool fee and price impact",),
+                   tuple(unknown), tuple(blocks), quote.block)

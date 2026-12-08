@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from threading import RLock
+from threading import Lock, RLock
 from time import monotonic
 
 from dex.saucerswap.config import address
@@ -37,6 +37,8 @@ class HbarWorker:
         self._balance_at = None
         self._queued = None
         self._lock = RLock()
+        self._reload_lock = Lock()
+        self._requested_reload = None
 
     def _pending(self):
         return self.native and self.native.pending()
@@ -53,6 +55,21 @@ class HbarWorker:
             self._apply(candidate, mode)
             self._queued = None
             return "APPLIED"
+
+    def request_reload(self, changes):
+        """Queue controls for validation and application by this Worker's thread."""
+        with self._reload_lock:
+            self._requested_reload = dict(changes)
+
+    def _apply_requested_reload(self):
+        with self._reload_lock:
+            changes, self._requested_reload = self._requested_reload, None
+        if changes is not None:
+            try:
+                self.control("RELOAD", changes)
+            except (ValueError, RuntimeError, TypeError):
+                if self.logger:
+                    self.logger.error("Invalid Worker RELOAD configuration")
 
     def _candidate(self, changes):
         mode = changes.get("mode", self.mode)
@@ -147,10 +164,11 @@ class HbarWorker:
     def run(self, stop):
         """Start-to-start pacing without back-to-back catch-up cycles."""
         while not stop.is_set():
+            self._apply_requested_reload()
             started = self.clock()
             try:
                 self.tick()
-            except (RpcError, TimeoutError, ValueError):
+            except (RpcError, OSError, ValueError):
                 if self.logger:
                     self.logger.warning("Worker cycle unavailable; retrying on the next interval")
             elapsed = self.clock() - started

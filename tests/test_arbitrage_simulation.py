@@ -273,7 +273,7 @@ class HbarSimulationTest(unittest.TestCase):
 class LifecycleTest(unittest.TestCase):
     def test_cli_joins_public_feed_and_builds_no_metis_worker(self):
         started, stopped = Event(), Event()
-        worker = Mock()
+        worker = Mock(symbol=HBAR)
 
         def feed(stop, logger, *, symbols):
             self.assertEqual(symbols, (HBAR,))
@@ -283,16 +283,17 @@ class LifecycleTest(unittest.TestCase):
 
         worker.market.run.side_effect = feed
 
-        def run(active, stop):
-            self.assertEqual(active, [worker])
+        def run(stop):
             self.assertTrue(started.wait(2))
             stop.set()
 
+        worker.run.side_effect = run
         with patch("sys.argv", ["main_bot", "--integrated-hbar"]), patch("main_bot.load_dotenv"), patch(
             "main_bot.worker_logging", return_value=(Mock(), Mock())
-        ), patch("main_bot._integrated_worker", return_value=worker), patch("main_bot._metis_worker") as metis, patch(
-            "main_bot.run_workers", side_effect=run
-        ), patch("main_bot.signal.signal"):
+        ), patch("main_bot._market", return_value=worker.market), patch("main_bot._hbar_worker"), patch(
+            "main_bot.IntegratedHbarWorker", return_value=worker
+        ), patch("main_bot._metis_worker") as metis, patch("main_bot.signal.signal"):
             self.assertEqual(main(), 0)
+        worker.run.assert_called_once()
         metis.assert_not_called()
         self.assertTrue(stopped.is_set())

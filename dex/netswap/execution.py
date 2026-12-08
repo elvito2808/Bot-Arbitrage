@@ -53,6 +53,15 @@ def intent_hash(intent, wallet, nonce):
     return sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
+def require_bounded_fee(fee, intent, wallet, nonce, quote, fee_cap):
+    if (not isinstance(fee, Fee) or fee.intent_hash != intent_hash(intent, wallet, nonce)
+            or fee.block_hash != quote.block_hash
+            or any(type(value) is not int for value in (fee.gas, fee.gas_price, fee.l1_estimate, fee.l1_maximum))
+            or fee.gas < 21000 or fee.gas_price <= 0 or not 0 <= fee.l1_estimate <= fee.l1_maximum
+            or not 0 < fee.maximum <= fee_cap):
+        raise RpcError("complete bounded L2 and L1 fees unavailable or above cap")
+
+
 def plan_trade(dex, side, quote, wallet, balances, market, estimate, nonce, *, prior_fees=0):
     intent = dex.prepare(side, quote, wallet)
     if type(nonce) is not int or not 0 <= nonce < 2**64 - 2:
@@ -73,12 +82,7 @@ def plan_trade(dex, side, quote, wallet, balances, market, estimate, nonce, *, p
     for index, step in enumerate(intents):
         step_nonce = nonce + index
         fee = estimate(step, wallet, step_nonce, quote)
-        if (not isinstance(fee, Fee) or fee.intent_hash != intent_hash(step, wallet, step_nonce)
-                or fee.block_hash != quote.block_hash
-                or any(type(value) is not int for value in (fee.gas, fee.gas_price, fee.l1_estimate, fee.l1_maximum))
-                or fee.gas < 21000 or fee.gas_price <= 0 or not 0 <= fee.l1_estimate <= fee.l1_maximum
-                or not 0 < fee.maximum <= fee_cap):
-            raise RpcError("complete bounded L2 and L1 fees unavailable or above cap")
+        require_bounded_fee(fee, step, wallet, step_nonce, quote, fee_cap)
         fees.append(fee)
     maximum = sum(fee.maximum for fee in fees)
     if balances.native < intent.value + native_units(dex.settings.reserve) + maximum:

@@ -3,12 +3,14 @@
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 import json
-from threading import RLock
+from threading import Lock, RLock
+from types import MappingProxyType
 from time import monotonic, time
 from uuid import uuid4
 
 import websocket
 
+from arbitrage import BalanceSnapshot
 from dex.saucerswap.opportunity import MarketQuote
 from dex.saucerswap.rpc import RpcError
 
@@ -219,6 +221,11 @@ class KuCoin:
         self._epoch = 0
         self._balances = None
         self._balance_lock = RLock()
+        self._snapshot_lock = Lock()
+        self._snapshot_due = float("-inf")
+        self._refreshing = False
+        self._available = None
+        self._feed_lock = Lock()
 
     def symbol(self, name):
         with self._lock:
@@ -287,6 +294,7 @@ class KuCoin:
         with self._balance_lock:
             if not refresh and self._balances and self.clock() < self._balances[0]:
                 return self._balances[1].copy()
+            self._balances = None
             rows = self.rest.request("balances")
             if not isinstance(rows, list):
                 raise Unavailable("invalid Classic Spot balances")
@@ -305,6 +313,29 @@ class KuCoin:
                     result[name] = Balance(available, held)
             self._balances = (self.clock() + self.settings.balance_interval, result)
             return result.copy()
+
+    def available_snapshot(self):
+        """Share one account observation. A concurrent refresh never waits for I/O."""
+        with self._snapshot_lock:
+            start = self.clock()
+            if self._refreshing:
+                return None
+            if start < self._snapshot_due:
+                return self._available
+            self._refreshing = True
+            self._available = None
+            self._snapshot_due = start + self.settings.balance_interval
+        frame = None
+        try:
+            values = {asset: row.available for asset, row in self.balances(refresh=True).items()}
+            received = self.clock()
+            if received < self._snapshot_due:
+                frame = BalanceSnapshot(MappingProxyType(values), received, self._snapshot_due)
+            return frame
+        finally:
+            with self._snapshot_lock:
+                self._available = frame
+                self._refreshing = False
 
     def quotes(self, symbol, target, buy_policy, sell_policy):
         meta = self.symbol(symbol)
@@ -329,6 +360,14 @@ class KuCoin:
     def run(self, stop, logger=None, *, symbols=None):
         if symbols is not None and (not symbols or set(symbols) - SYMBOLS.keys()):
             raise ValueError("unsupported KuCoin subscription symbols")
+        if not self._feed_lock.acquire(blocking=False):
+            raise RuntimeError("KuCoin public feed already running")
+        try:
+            self._run_feed(stop, logger, symbols)
+        finally:
+            self._feed_lock.release()
+
+    def _run_feed(self, stop, logger, symbols):
         delay = 1
         while not stop.is_set():
             started = self.clock()
