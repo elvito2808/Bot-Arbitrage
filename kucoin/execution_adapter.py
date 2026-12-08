@@ -91,7 +91,7 @@ class KuCoinExecution:
                      "minimum_quote": str(gross - fee_bound if not buy else ZERO),
                      "kcs_price": str(policy.kcs_price) if policy.currency == "KCS" else None, "account": self.account,
                      "valuation": valuation.record() if valuation else None,
-                     "rate": str(evidence.rate), "increment": str(meta.quote_step if policy.currency == "quote"
+                     "tax_free": True, "rate": str(evidence.rate), "increment": str(meta.quote_step if policy.currency == "quote"
                                                                   else policy.increment)}
             return PreparedAction(client_oid, proof, lambda: self.port.submit(payload.copy()))
 

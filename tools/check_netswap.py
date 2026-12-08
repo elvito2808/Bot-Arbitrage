@@ -1,5 +1,7 @@
 """Owner-only read-only NetSwap diagnostic after all development stages."""
 
+import argparse
+
 from dotenv import load_dotenv
 
 from dex.saucerswap.rpc import RpcError
@@ -8,10 +10,22 @@ from logging_utils import worker_logging
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Read-only NetSwap VPS diagnostic")
+    parser.add_argument("--transaction", help="read the canonical finalized record for an existing transaction")
+    args = parser.parse_args()
     load_dotenv()
     log, _ = worker_logging("METIS", level="DEBUG", chain_id=1088)
     try:
         worker = _metis_worker(log)
+        if args.transaction:
+            record = worker.dex.finalized_transaction(args.transaction)
+            if record is None:
+                log.warning("Metis receipt missing or not finalized")
+                return 1
+            log.info("Finalized %s success=%s nonce=%d fee_wei=%d separate_l1_fee_wei=%s",
+                     record.transaction_hash, record.succeeded, record.nonce, record.network_fee,
+                     record.separate_l1_fee)
+            return 0
         worker.dex.connect()
         worker.dex.balances(worker.wallet)
         estimates_complete = True

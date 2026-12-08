@@ -174,6 +174,7 @@ def settle(row, fills, intent, *, allow_terminal_partial=False):
     size = funds = Decimal(0)
     fees = {}
     seen = set()
+    missing_tax = "0" if intent.get("tax_free") is True else None
     with localcontext() as ctx:
         ctx.prec = 100
         if not isinstance(fills, list):
@@ -193,7 +194,7 @@ def settle(row, fills, intent, *, allow_terminal_partial=False):
             currency = fill.get("feeCurrency")
             if not isinstance(currency, str) or currency not in {"USDT", "KCS", payload["symbol"].split("-")[0]}:
                 return Outcome("ANOMALOUS", order_id)
-            if number(fill.get("tax"), zero=True):
+            if number(fill.get("tax", missing_tax), zero=True) or number(fill.get("taxRate", "0"), zero=True):
                 return Outcome("ANOMALOUS", order_id)
             bound = Decimal(payload["price"])
             outside_limit = price > bound if payload["side"] == "buy" else price < bound
@@ -206,7 +207,7 @@ def settle(row, fills, intent, *, allow_terminal_partial=False):
                 or funds != number(row.get("dealFunds"), zero=True)):
             return Outcome("UNKNOWN")
         if size == 0:
-            if number(row.get("fee"), zero=True) or number(row.get("tax"), zero=True):
+            if number(row.get("fee"), zero=True) or number(row.get("tax", missing_tax), zero=True):
                 return Outcome("ANOMALOUS", order_id, size, funds)
             return Outcome("ZERO_FILL", order_id, size, funds)
         currency = intent["fee_currency"]
@@ -220,7 +221,7 @@ def settle(row, fills, intent, *, allow_terminal_partial=False):
                         else funds - actual_quote_fee >= Decimal(intent["minimum_quote"]))
         policy_matches = (set(fees) == {currency} and row.get("feeCurrency") == currency
                           and number(row.get("fee"), zero=True) == fees[currency]
-                          and number(row.get("tax"), zero=True) == 0)
+                          and number(row.get("tax", missing_tax), zero=True) == 0)
         requested, target = Decimal(payload["size"]), Decimal(intent["net"])
         complete = size == requested and net == target and within_bound and policy_matches
         if complete:

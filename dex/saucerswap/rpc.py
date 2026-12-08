@@ -34,6 +34,7 @@ class ReadOnlyRpc:
     METHODS = frozenset({
         "eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_getCode",
         "eth_getBalance", "eth_call", "eth_estimateGas", "eth_gasPrice", "eth_getTransactionCount",
+        "eth_getTransactionByHash", "eth_getTransactionReceipt",
     })
 
     def __init__(self, url, timeout=5):

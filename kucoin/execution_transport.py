@@ -57,8 +57,9 @@ class ClassicOrderPort:
             raise Unavailable("unsupported Classic symbol")
         order_id = self._identity(order_id)
         deadline = self.clock() + timeout
-        query = {"orderId": order_id, "limit": 100}
-        fills, cursor_seen, fills_seen = [], set(), set()
+        query = {"orderId": order_id}
+        fills, fills_seen = [], set()
+        previous_cursor = None
         for _ in range(100):
             page = self._request("GET", "/api/v1/hf/fills?" + urlencode(query), deadline)
             if not isinstance(page, dict) or not isinstance(page.get("items"), list):
@@ -66,15 +67,15 @@ class ClassicOrderPort:
             items, cursor = page["items"], page.get("lastId")
             if not items:
                 return fills, True
-            if type(cursor) is not int or cursor <= 0 or cursor in cursor_seen or len(items) > 100:
+            if type(cursor) is not int or cursor <= 0 or (previous_cursor is not None and cursor >= previous_cursor) or len(items) > 100:
                 return [], False
             for item in items:
                 if (not isinstance(item, dict) or type(item.get("id")) is not int
-                        or item["id"] in fills_seen or item.get("orderId") != order_id
+                        or item["id"] <= 0 or item["id"] in fills_seen or item.get("orderId") != order_id
                         or item.get("symbol") != symbol):
                     return [], False
                 fills_seen.add(item["id"])
             fills.extend(items)
-            cursor_seen.add(cursor)
+            previous_cursor = cursor
             query["lastId"] = cursor
         return [], False

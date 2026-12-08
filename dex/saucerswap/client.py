@@ -221,7 +221,7 @@ class SaucerSwap:
         return Swap(side, {"from": account, "to": self.router, "data": data, "value": hex(value)},
                     limit, expiry)
 
-    def estimate_relay_fee(self, swap, quote):
+    def estimate_relay_fee(self, swap, quote, *, enforce_policy=True):
         """Estimate unsigned EVM gas in tinybars for owner diagnostics."""
         if self.clock() >= quote.expires or self.wall_clock() >= swap.deadline:
             raise RpcError("cannot estimate an expired swap")
@@ -230,7 +230,7 @@ class SaucerSwap:
         if self.clock() >= quote.expires or self.wall_clock() >= swap.deadline:
             raise RpcError("swap expired during estimation")
         estimate = ceil_div(gas * price, WEIBARS_PER_TINYBAR)
-        if not 0 < estimate <= atomic(self.settings.fee_cap, HBAR_SCALE):
+        if estimate <= 0 or (enforce_policy and estimate > atomic(self.settings.fee_cap, HBAR_SCALE)):
             raise RpcError("relay fee estimate missing or above cap")
         if self.logger:
             self.logger.info("%s relay gas estimate %s HBAR (%s USDC at reserve ratio)",

@@ -64,6 +64,18 @@ class Quote:
 
 
 @dataclass(frozen=True)
+class FinalizedTransaction:
+    transaction_hash: str
+    block_hash: str
+    sender: str
+    target: str
+    nonce: int
+    succeeded: bool
+    network_fee: int
+    separate_l1_fee: int | None
+
+
+@dataclass(frozen=True)
 class Intent:
     operation: str
     target: str
@@ -183,6 +195,48 @@ class NetSwap:
         if (self._hash(quote.block) != quote.block_hash or self.clock() >= quote.expires
                 or (intent is not None and self.wall_clock() >= intent.deadline)):
             raise RpcError("NetSwap quote expired or reorganized")
+
+    def finalized_transaction(self, tx_hash):
+        """Read a finalized, canonical receipt without inferring asset movements."""
+        if not isinstance(tx_hash, str) or not re.fullmatch(r"0x[0-9a-f]{64}", tx_hash):
+            raise ValueError("invalid Metis transaction hash")
+        self._chain()
+        receipt = self.rpc("eth_getTransactionReceipt", tx_hash)
+        if receipt is None:
+            return None
+        tx = self.rpc("eth_getTransactionByHash", tx_hash)
+        final = self.rpc("eth_getBlockByNumber", "finalized", False)
+        if not all(isinstance(item, dict) for item in (receipt, tx, final)):
+            raise RpcError("Metis receipt, transaction or finality evidence unavailable")
+        block = receipt.get("blockNumber")
+        height = quantity(block)
+        final_block = final.get("number")
+        if height > quantity(final_block):
+            return None
+        block_hash = self._hash(block)
+        if (self._hash(final_block) != final.get("hash")
+                or receipt.get("transactionHash") != tx_hash or tx.get("hash") != tx_hash
+                or receipt.get("blockHash") != block_hash or tx.get("blockHash") != block_hash
+                or tx.get("blockNumber") != block
+                or quantity(receipt.get("transactionIndex")) != quantity(tx.get("transactionIndex"))):
+            raise RpcError("Metis receipt identity or finalized block mismatch")
+        try:
+            sender, target = address(tx.get("from")), address(tx.get("to"))
+            if sender != address(receipt.get("from")) or target != address(receipt.get("to")):
+                raise ValueError
+        except ValueError:
+            raise RpcError("Metis receipt address mismatch") from None
+        status = quantity(receipt.get("status"))
+        nonce = quantity(tx.get("nonce"))
+        gas = quantity(receipt.get("gasUsed"))
+        price = quantity(receipt.get("effectiveGasPrice"))
+        if (status not in (0, 1) or nonce >= 2**64 or quantity(tx.get("v")) not in {2 * CHAIN_ID + 35, 2 * CHAIN_ID + 36}
+                or not 0 < gas <= quantity(tx.get("gas"))
+                or price != quantity(tx.get("gasPrice")) or not price):
+            raise RpcError("invalid Metis legacy receipt fee or status")
+        l1 = quantity(receipt.get("l1Fee")) if height >= SHANGHAI_BLOCK else None
+        return FinalizedTransaction(tx_hash, block_hash, sender, target, nonce, status == 1,
+                                    gas * price + (l1 or 0), l1)
 
     def observe_nonce(self, account, quote):
         account = address(account)

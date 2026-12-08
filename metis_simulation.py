@@ -58,20 +58,28 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
 
     def _network_estimate(self, quote, intent, approval, allowance_known):
         if not self.public_observation or not allowance_known:
-            return None
+            return None, False
         try:
             confirmed, pending = self.dex.observe_nonce(self.wallet, quote)
-            if confirmed != pending:
-                return None
-            steps = (approval, intent) if approval else (intent,)
-            estimates = [self.dex.estimate_network_fee(step, quote, self.wallet, confirmed + index)
-                         for index, step in enumerate(steps)]
-            if self.logger:
-                self.logger.debug("NetSwap %s fee estimates by operation (total wei, separate L1 wei): %s",
-                                  intent.operation, estimates)
-            return sum(total for total, _ in estimates)
         except (RpcError, OSError):
-            return None
+            return None, False
+        if confirmed != pending:
+            return None, False
+        steps = (approval, intent) if approval else (intent,)
+        estimates = []
+        for index, step in enumerate(steps):
+            try:
+                estimate = self.dex.estimate_network_fee(step, quote, self.wallet, confirmed + index)
+            except (RpcError, OSError):
+                if self.logger:
+                    self.logger.warning("NetSwap %s fee estimate unavailable", step.operation)
+            else:
+                estimates.append(estimate)
+                if self.logger:
+                    self.logger.debug("NetSwap %s total_estimate_wei=%d separate_l1_estimate_wei=%s",
+                                      step.operation, *estimate)
+        known = sum(total for total, _ in estimates) if estimates else None
+        return known, len(estimates) == len(steps)
 
     def _dex_leg(self, quote, side):
         settings = self.dex.settings
@@ -94,9 +102,9 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         observed_cost = bounded_cost = ZERO
         maximum = 0
         bound_available = fees is not None or not self.public_observation
-        estimate = (self._network_estimate(quote, intent, approval, not buy or balance is not None)
-                    if fees is None else None)
-        if estimate is not None:
+        estimate, complete = (self._network_estimate(quote, intent, approval, not buy or balance is not None)
+                              if fees is None else (None, False))
+        if complete:
             observed_cost = Decimal(quote.stable_fee(estimate)) / STABLE_SCALE
             evidence = Evidence.INDICATIVE
             notes = ("NetSwap read-only L1/L2 fee estimate; enforceable fee bound unavailable",)
@@ -104,6 +112,9 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         elif fees is None:
             evidence = Evidence.PARTIAL
             notes = ("NetSwap complete L1/L2 swap and prerequisite fee bounds unavailable",)
+            if estimate is not None:
+                observed_cost = Decimal(quote.stable_fee(estimate)) / STABLE_SCALE
+                notes += ("Partial subtotal includes the available Metis operation fee estimates",)
             unknown.append("complete METIS fee funding unknown")
         else:
             observed, maximum = fees

@@ -6,6 +6,7 @@ from decimal import Decimal
 from arbitrage import BalanceSnapshot, Evidence, Leg, Result, ZERO, evaluate
 from dex.saucerswap.config import HBAR_SCALE, USDC_SCALE, atomic
 from dex.saucerswap.execution import Fee
+from dex.saucerswap.native import prerequisite_fee_estimate
 from dex.saucerswap.rpc import RpcError
 from execution_model import Policy
 from kucoin.client import FeePolicy, UnverifiedFeeTax, bounded_side
@@ -306,9 +307,11 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
         self.native_costs = native_costs
         self.relay_fee_diagnostic = relay_fee_diagnostic
         self._relationship = None
+        self._hts_empty = False
 
     def _read_dex_balance(self):
         self._relationship = None
+        self._hts_empty = False
         if getattr(self.dex, "mirror", None) is not None:
             try:
                 self._relationship = self.dex.mirror.relationship(self.wallet, self.dex.deployment.usdc)
@@ -318,6 +321,14 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
             else:
                 if self.logger:
                     self.logger.info("Hedera USDC wallet relationship=%s", self._relationship)
+            if self.public_fee_estimates:
+                try:
+                    schedules = [self.dex.mirror.token_fee_schedule_present(token)
+                                 for token in (self.dex.deployment.usdc, self.dex.deployment.whbar)]
+                    self._hts_empty = all(present is False for present in schedules)
+                except RpcError:
+                    if self.logger:
+                        self.logger.warning("Hedera HTS schedule observation unavailable")
         # Revalidate the network before accepting a periodic balance snapshot.
         self.dex.connect()
         self._connected = True
@@ -354,6 +365,36 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
             x.enforced_maximum_tinybars for x in fees.values()
         )
 
+    def _estimate_prerequisites(self, swap, need_approval, balance):
+        if (not self.public_fee_estimates or balance is None
+                or self._relationship not in {"associated", "unassociated"}):
+            return 0, False
+        operations = []
+        if self._relationship == "unassociated":
+            operations.append("associate_usdc")
+        if need_approval:
+            operations.append("approve_usdc")
+        if not operations:
+            return 0, True
+        try:
+            profile = self.dex.mirror.public_account_profile(self.wallet)
+        except (RpcError, OSError):
+            return 0, False
+        total = 0
+        complete = True
+        for operation in operations:
+            try:
+                estimate = prerequisite_fee_estimate(operation, self.dex, swap, self.dex.mirror, profile)
+            except (RpcError, OSError, ValueError):
+                complete = False
+                if self.logger:
+                    self.logger.warning("Hedera %s fee estimate unavailable", operation)
+            else:
+                total += estimate
+                if self.logger:
+                    self.logger.info("Hedera %s estimated fee=%d tinybars", operation, estimate)
+        return total, complete
+
     def _dex_leg(self, quote, side):
         swap = self.dex.prepare(side.upper(), quote, self.wallet)
         buy = side == "buy"
@@ -375,6 +416,7 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
         except (RpcError, Unavailable, OSError, ValueError, TypeError):
             full = None
         hts = ZERO
+        estimated_total = None
         if full:
             evidence, estimated, maximum = full
             hts = evidence.hts_usdc
@@ -384,7 +426,9 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
             estimated = None
             if self.relay_fee_diagnostic:
                 try:
-                    estimated = self.dex.estimate_relay_fee(swap, quote)
+                    estimated = self.dex.estimate_relay_fee(
+                        swap, quote, enforce_policy=not self.public_fee_estimates
+                    )
                 except (RpcError, OSError):
                     pass
             maximum = None
@@ -394,9 +438,18 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
             funding_unknown.append("association or complete native fee funding unknown")
             if need_approval:
                 funding_unknown.append("bounded approval required; cost unknown")
-        # Relay gas is a diagnostic estimate. The partial subtotal excludes it
-        # because it does not establish the native fee for this transaction.
-        known = quote.liquidity.usdc_fee(estimated) + hts if full else ZERO
+            if self.public_fee_estimates:
+                prerequisites, prerequisites_complete = self._estimate_prerequisites(swap, need_approval, balance)
+                estimated_total = (estimated or 0) + prerequisites
+                if estimated is not None and estimated > atomic(self.dex.settings.fee_cap, HBAR_SCALE):
+                    blocks.append("relay gas estimate exceeds the native fee cap")
+                if estimated is not None and prerequisites_complete and self._hts_empty:
+                    kind = Evidence.INDICATIVE
+                    notes = ("SaucerSwap relay gas proxy and HAPI prerequisite estimates; native swap fee unbounded",)
+                else:
+                    notes += ("Partial subtotal includes only available relay gas and HAPI fee estimates",)
+        known = (quote.liquidity.usdc_fee(estimated) + hts if full
+                 else quote.liquidity.usdc_fee(estimated_total) if estimated_total else ZERO)
         bounded = quote.liquidity.usdc_fee(maximum) + hts if full else ZERO
         required = [("HBAR", self.dex.settings.reserve + (ZERO if buy else quote.amount)
                      + (Decimal(maximum) / HBAR_SCALE if full else ZERO))]
@@ -405,7 +458,7 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
         leg = Leg(DEX, "HBAR", "USDC", side, quote.amount, quote.amount, observed, bound,
                   known, bounded, None, None, tuple(required), "Router", quote.received, quote.expires,
                   kind, notes, ("pool fee and price impact",), tuple(funding_unknown), tuple(blocks),
-                  quote.block)
+                  quote.block, bool(full) or not self.public_fee_estimates)
         if self.logger:
             self.logger.debug("SaucerSwap %s block=%s reserve_hbar=%s reserve_usdc=%s bound=%s "
                               "known_cost=%s bounded_cost=%s relay_or_native_tinybars=%s expiry=%s",

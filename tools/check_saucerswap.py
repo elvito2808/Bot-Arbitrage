@@ -22,10 +22,17 @@ def main():
     parser.add_argument("--verified-pool-alias", type=address)
     parser.add_argument("--deployment-evidence", type=Path)
     parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--transaction", help="read an existing root consensus transaction")
     args = parser.parse_args()
     load_dotenv()
     log, _ = worker_logging("HBAR", level="DEBUG" if args.debug else "INFO")
     try:
+        mirror = PublicMirror()
+        if args.transaction:
+            fingerprint, stamp, outcome, fee = mirror.consensus_transaction(args.transaction)
+            log.info("Hedera record hash=%s consensus=%s result=%s fee_tinybars=%d",
+                     fingerprint, stamp, outcome, fee)
+            return 0
         rpc = ReadOnlyRpc(os.getenv("HEDERA_RPC_URL", ""))
         wallet = address(os.getenv("HEDERA_ACCOUNT_ADDRESS", ""))
         evidence = (DeploymentEvidence.from_document(json.loads(args.deployment_evidence.read_text()))
@@ -33,7 +40,6 @@ def main():
         alias = args.verified_pool_alias or os.getenv("HEDERA_VERIFIED_POOL_ALIAS")
         if evidence and alias and address(alias) != address(evidence.pool.evm_address):
             raise ValueError("pool alias conflicts with deployment evidence")
-        mirror = PublicMirror()
         dex = SaucerSwap(rpc, Settings(amount=args.amount), logger=log, mirror=mirror,
                          verified_pool_alias=evidence.pool.evm_address if evidence else alias)
         dex.connect()
@@ -45,7 +51,11 @@ def main():
             dex.require_canonical(quote)
             log.info("Router, Factory and pool runtime hashes match the supplied independent records")
         else:
-            log.warning("Independent deployed runtime hashes were not supplied")
+            try:
+                mirror.deployment_evidence(dex, quote.block)
+                log.info("Router, Factory and pool runtime hashes match the public Mirror Node")
+            except RpcError:
+                log.warning("Independent Mirror Node runtime corroboration unavailable")
         balances = dex.balances(wallet, quote.block)
         log.info("Wallet balances %s HBAR / %s USDC",
                  Decimal(balances.hbar_units) / HBAR_SCALE,

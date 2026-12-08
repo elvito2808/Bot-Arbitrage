@@ -1,3 +1,4 @@
+from base64 import b64encode
 from decimal import Decimal
 import os
 from threading import Barrier
@@ -6,16 +7,20 @@ from unittest.mock import Mock, patch
 
 from Crypto.Hash import keccak
 from eth_abi import decode, encode
+from hiero_sdk_python.hapi.services import transaction_pb2
 import rlp
 
 from dex.netswap import NetSwap
-from dex.netswap.client import calldata
-from dex.netswap.config import FACTORY, GAS_PRICE_ORACLE, METIS, M_USDT, PAIR, SHANGHAI_BLOCK
+from dex.netswap.client import Intent, calldata
+from dex.netswap.config import FACTORY, GAS_PRICE_ORACLE, METIS, M_USDT, PAIR, ROUTER, SHANGHAI_BLOCK
+from dex.saucerswap import SaucerSwap
 from dex.saucerswap import SaucerSwap
 from dex.saucerswap.mirror import PublicMirror
+from dex.saucerswap.native import prerequisite_fee_estimate
 from dex.saucerswap.rpc import RpcError
 from hbar_simulation import IntegratedHbarWorker
 from kucoin.client import KuCoin, UnverifiedFeeTax
+from kucoin.orders import settle
 from main_bot import main
 from metis_simulation import IntegratedMetisWorker
 from test_kucoin import Rest
@@ -143,6 +148,89 @@ class FinalIntegrationTest(unittest.TestCase):
         with self.assertRaises(UnverifiedFeeTax):
             market.taker_rate("METIS-USDT", "sell")
         rest.request.assert_called_once_with("fees", "METIS-USDT")
+
+    def test_finalized_metis_receipt_requires_chain_binding_and_counts_l1_once(self):
+        identity = "0x" + "78" * 32
+        for height, expected in ((SHANGHAI_BLOCK - 1, 21_000), (SHANGHAI_BLOCK, 21_015)):
+            block = hex(height)
+            common = {"blockHash": "0x" + "ab" * 32, "blockNumber": block, "from": WALLET,
+                      "to": FACTORY, "transactionIndex": "0x0"}
+            receipt = common | {"transactionHash": identity, "gasUsed": hex(21_000),
+                                "effectiveGasPrice": "0x1", "status": "0x1", "l1Fee": "0xf"}
+            tx = common | {"hash": identity, "nonce": "0x1", "gas": hex(21_000), "gasPrice": "0x1",
+                           "v": hex(2 * 1088 + 35)}
+            finalized = {"number": block, "hash": common["blockHash"]}
+            rpc = Mock(side_effect=lambda method, *_: {
+                "eth_chainId": hex(1088), "eth_getTransactionReceipt": receipt,
+                "eth_getTransactionByHash": tx, "eth_getBlockByNumber": finalized,
+            }[method])
+            dex = NetSwap(rpc, None)
+            self.assertEqual(dex.finalized_transaction(identity).network_fee, expected)
+            finalized["number"] = hex(height - 1)
+            self.assertIsNone(dex.finalized_transaction(identity))
+            finalized["number"] = block
+            tx["v"] = "0x1b"
+            with self.assertRaises(RpcError):
+                dex.finalized_transaction(identity)
+
+    def test_metis_preserves_available_approval_fee_when_swap_cost_is_unknown(self):
+        dex = NetSwap(MarketRelay(), None)
+        quote = dex.observe_market()
+        swap = dex.prepare("BUY", quote, WALLET)
+        approval = Intent("APPROVE", M_USDT, calldata("approve", ROUTER, swap.limit), 0, swap.limit, swap.deadline)
+        worker = IntegratedMetisWorker(dex, WALLET, Mock(), public_observation=True)
+        with patch.object(dex, "estimate_network_fee", side_effect=[(10, 1), RpcError("state unavailable")]):
+            self.assertEqual(worker._network_estimate(quote, swap, approval, True), (10, False))
+
+    def test_hbar_prerequisite_packet_and_tinycent_conversion(self):
+        mirror = PublicMirror()
+        mirror._get = Mock(return_value={"current_rate": {
+            "cent_equivalent": 31, "hbar_equivalent": 5, "expiration_time": 2000,
+        }})
+        mirror._json = Mock(return_value={"total": 300})
+        dex = SaucerSwap(HederaRelay(), wall_clock=lambda: 1000)
+        swap = dex.prepare("BUY", dex.quote(), ACCOUNT)
+        profile = ("0.0.1001", "ED25519", bytes(range(32)))
+        self.assertEqual(prerequisite_fee_estimate("approve_usdc", dex, swap, mirror, profile), 49)
+        request = mirror._json.call_args
+        self.assertEqual(request.args, ("network/fees?mode=STATE",))
+        packet = transaction_pb2.Transaction.FromString(request.kwargs["data"])
+        self.assertEqual(packet.sigMap.sigPair[0].ed25519, bytes(64))
+        self.assertTrue(transaction_pb2.TransactionBody.FromString(packet.bodyBytes)
+                        .HasField("cryptoApproveAllowance"))
+        mirror._json.return_value = {"total": 0}
+        with self.assertRaises(RpcError):
+            prerequisite_fee_estimate("associate_usdc", dex, swap, mirror, profile)
+
+    def test_hbar_mirror_consensus_and_runtime_mismatch(self):
+        mirror = PublicMirror()
+        nonce = "0.0.1001-1234567890-000000006"
+        record = {"transaction_id": nonce, "transaction_hash": b64encode(bytes(48)).decode(),
+                  "consensus_timestamp": "1234567890.000000007", "charged_tx_fee": 12,
+                  "result": "SUCCESS", "nonce": 0, "scheduled": False}
+        mirror._get = Mock(return_value={"transactions": [record]})
+        self.assertEqual(mirror.consensus_transaction(nonce)[2:], ("SUCCESS", 12))
+        mirror._get.return_value["transactions"].append(record)
+        with self.assertRaises(RpcError):
+            mirror.consensus_transaction(nonce)
+        dex = SaucerSwap(Mock(return_value="0x6001"))
+        mirror._get.side_effect = lambda path: {
+            "contract_id": path.split("/")[1], "evm_address": WALLET, "deleted": False,
+            "runtime_bytecode": "0x6001",
+        }
+        self.assertEqual(mirror.deployment_evidence(dex, "0x9").pool.evm_address, dex.pool)
+        dex.rpc.return_value = "0x6002"
+        with self.assertRaises(RpcError):
+            mirror.deployment_evidence(dex, "0x9")
+
+    def test_kucoin_optional_regional_tax_only_omitted_under_verified_policy(self):
+        payload = {"symbol": "METIS-USDT", "side": "buy", "type": "limit", "size": "1", "price": "10"}
+        intent = {"payload": payload, "fee_currency": "USDT", "maximum_quote": "10.1",
+                  "minimum_quote": "0", "net": "1"}
+        fill = dict(payload, orderId="a", id=1, funds="10", fee="0.1", feeCurrency="USDT")
+        row = {"id": "a", "dealSize": "1", "dealFunds": "10", "fee": "0.1", "feeCurrency": "USDT"}
+        self.assertEqual(settle(row, [fill], intent | {"tax_free": True}).status, "FULL_FILL")
+        self.assertEqual(settle(row, [fill | {"taxRate": "0.1"}], intent | {"tax_free": True}).status, "ANOMALOUS")
 
     def test_real_cli_workers_run_four_directions_with_public_synthetic_routes(self):
         def now():
