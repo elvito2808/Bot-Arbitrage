@@ -1,0 +1,218 @@
+"""Fixed-route SaucerSwap V1 observations and unsigned swap diagnostics."""
+
+from dataclasses import dataclass
+from decimal import Decimal
+from time import monotonic, time
+
+from .config import (
+    CHAIN_ID, HBAR_SCALE, USDC_SCALE, WEIBARS_PER_TINYBAR, Deployment, Settings,
+    address, atomic, long_zero,
+)
+from .rpc import ABI, RpcError, calldata, contract_call, quantity
+
+
+@dataclass(frozen=True)
+class Liquidity:
+    hbar_units: int
+    usdc_units: int
+
+    @property
+    def hbar(self):
+        return Decimal(self.hbar_units) / HBAR_SCALE
+
+    @property
+    def usdc(self):
+        return Decimal(self.usdc_units) / USDC_SCALE
+
+    def usdc_fee(self, tinybars):
+        # The reserve ratio converts the native fee and rounds the cost upward.
+        return Decimal(ceil_div(tinybars * self.usdc_units, self.hbar_units)) / USDC_SCALE
+
+
+@dataclass(frozen=True)
+class Balances:
+    hbar_units: int
+    usdc_units: int
+    usdc_allowance: int
+
+
+@dataclass(frozen=True)
+class Quote:
+    hbar_units: int
+    buy_usdc_units: int
+    sell_usdc_units: int
+    received: float
+    expires: float
+    liquidity: Liquidity
+    block: str
+
+    @property
+    def amount(self):
+        return Decimal(self.hbar_units) / HBAR_SCALE
+
+    @property
+    def buy_total(self):
+        return Decimal(self.buy_usdc_units) / USDC_SCALE
+
+    @property
+    def sell_total(self):
+        return Decimal(self.sell_usdc_units) / USDC_SCALE
+
+    @property
+    def buy_price(self):
+        return self.buy_total / self.amount
+
+    @property
+    def sell_price(self):
+        return self.sell_total / self.amount
+
+
+@dataclass(frozen=True)
+class Swap:
+    side: str
+    transaction: dict
+    usdc_limit: int
+    deadline: int
+
+
+def ceil_div(numerator, denominator):
+    return -(-numerator // denominator)
+
+
+class SaucerSwap:
+    def __init__(self, rpc, settings=Settings(), deployment=Deployment(), *,
+                 verified_pool_alias=None, clock=monotonic, wall_clock=time, logger=None):
+        self.rpc = rpc
+        self.settings = settings
+        self.router = long_zero(deployment.router)
+        self.factory = long_zero(deployment.factory)
+        self.whbar = long_zero(deployment.whbar)
+        self.usdc = long_zero(deployment.usdc)
+        self.pool = address(verified_pool_alias) if verified_pool_alias else long_zero(deployment.pool)
+        self.clock = clock
+        self.wall_clock = wall_clock
+        self.logger = logger
+
+    def connect(self):
+        if quantity(self.rpc("eth_chainId")) != CHAIN_ID:
+            raise RpcError("unexpected Hedera chain")
+        if self.logger:
+            self.logger.info("Hedera Mainnet RPC connected, chain %d, router %s, pool %s, ABI entries %d",
+                             CHAIN_ID, self.router, self.pool, len(ABI))
+
+    def _call(self, block, target, method, *args):
+        return contract_call(self.rpc, block, target, method, *args)
+
+    def liquidity(self, block):
+        factory = self._call(block, self.router, "factory")
+        pair = self._call(block, self.factory, "getPair", self.whbar, self.usdc)
+        if factory != self.factory or pair != self.pool:
+            raise RpcError("router factory or fixed pool identity mismatch")
+        if self._call(block, self.pool, "factory") != self.factory:
+            raise RpcError("pair factory identity mismatch")
+        token0 = self._call(block, self.pool, "token0")
+        token1 = self._call(block, self.pool, "token1")
+        if {token0, token1} != {self.whbar, self.usdc}:
+            raise RpcError("unexpected pool token ordering or identity")
+        if (self._call(block, self.whbar, "decimals"), self._call(block, self.usdc, "decimals")) != (8, 6):
+            raise RpcError("unexpected token decimals")
+        reserve0, reserve1, _ = self._call(block, self.pool, "getReserves")
+        if min(reserve0, reserve1) <= 0:
+            raise RpcError("fixed pool has no liquidity")
+        reserves = (reserve0, reserve1) if token0 == self.whbar else (reserve1, reserve0)
+        return Liquidity(*reserves)
+
+    def balances(self, account, block="latest"):
+        account = address(account)
+        amount = quantity(self.rpc("eth_getBalance", account, block))
+        native, remainder = divmod(amount, WEIBARS_PER_TINYBAR)
+        if remainder:
+            raise RpcError("native balance has fractional tinybars")
+        return Balances(
+            native,
+            self._call(block, self.usdc, "balanceOf", account),
+            self._call(block, self.usdc, "allowance", account, self.router),
+        )
+
+    def quote(self):
+        if not self.settings.enabled:
+            raise RpcError("Worker is disabled")
+        started = self.clock()
+        if quantity(self.rpc("eth_chainId")) != CHAIN_ID:
+            raise RpcError("unexpected Hedera chain")
+        block = self.rpc("eth_blockNumber")
+        quantity(block)
+        before = self._block_hash(block)
+        liquidity = self.liquidity(block)
+        amount = atomic(self.settings.amount, HBAR_SCALE)
+        if amount >= liquidity.hbar_units:
+            raise RpcError("fixed pool cannot fill configured HBAR buy volume")
+        buy = self._call(block, self.router, "getAmountsIn", amount, [self.usdc, self.whbar])
+        sell = self._call(block, self.router, "getAmountsOut", amount, [self.whbar, self.usdc])
+        if (len(buy) != 2 or len(sell) != 2 or buy[1] != amount or sell[0] != amount
+                or buy[0] <= 0 or not 0 < sell[1] < liquidity.usdc_units):
+            raise RpcError("Router response does not match the fixed-volume quote")
+        if before != self._block_hash(block):
+            raise RpcError("quote block changed during snapshot")
+        received = self.clock()
+        expires = started + self.settings.quote_validity
+        if received >= expires:
+            raise RpcError("quote expired during collection")
+        quote = Quote(amount, buy[0], sell[1], received, expires, liquidity, block)
+        if self.logger:
+            self.logger.info("HBAR volume %s, buy %s, sell %s USDC/HBAR, reserves %s HBAR / %s USDC",
+                             quote.amount, quote.buy_price, quote.sell_price, liquidity.hbar, liquidity.usdc)
+            self.logger.debug("block=%s raw_buy=%s raw_sell=%s raw_reserves=%s",
+                              block, buy, sell, liquidity)
+        return quote
+
+    def _block_hash(self, block):
+        result = self.rpc("eth_getBlockByNumber", block, False)
+        if not isinstance(result, dict) or result.get("number") != block:
+            raise RpcError("invalid quote block")
+        block_hash = result.get("hash")
+        if not isinstance(block_hash, str) or len(block_hash) != 66 or not block_hash.startswith("0x"):
+            raise RpcError("missing quote block hash")
+        return block_hash
+
+    def prepare(self, side, quote, account):
+        if (not self.settings.enabled or self.clock() >= quote.expires
+                or quote.hbar_units != atomic(self.settings.amount, HBAR_SCALE)):
+            raise RpcError("quote expired, disabled, or inconsistent with Worker settings")
+        account = address(account)
+        expiry = int(self.wall_clock()) + self.settings.deadline
+        bps = self.settings.slippage_bps
+        if side == "BUY":
+            # Round toward the quoted amount so quantization never widens the limit.
+            limit = quote.buy_usdc_units * (10000 + bps) // 10000
+            data = calldata("swapTokensForExactETH", quote.hbar_units, limit,
+                            [self.usdc, self.whbar], account, expiry)
+            value = 0
+        elif side == "SELL":
+            limit = ceil_div(quote.sell_usdc_units * (10000 - bps), 10000)
+            data = calldata("swapExactETHForTokens", limit, [self.whbar, self.usdc], account, expiry)
+            value = quote.hbar_units * WEIBARS_PER_TINYBAR
+        else:
+            raise ValueError("invalid swap direction")
+        if self.logger:
+            self.logger.debug("side=%s slippage_bps=%d USDC_limit=%d deadline=%d",
+                              side, bps, limit, expiry)
+        return Swap(side, {"from": account, "to": self.router, "data": data, "value": hex(value)},
+                    limit, expiry)
+
+    def estimate_relay_fee(self, swap, quote):
+        """Estimate unsigned EVM gas in tinybars for owner diagnostics."""
+        if self.clock() >= quote.expires or self.wall_clock() >= swap.deadline:
+            raise RpcError("cannot estimate an expired swap")
+        gas = quantity(self.rpc("eth_estimateGas", swap.transaction))
+        price = quantity(self.rpc("eth_gasPrice"))
+        if self.clock() >= quote.expires or self.wall_clock() >= swap.deadline:
+            raise RpcError("swap expired during estimation")
+        estimate = ceil_div(gas * price, WEIBARS_PER_TINYBAR)
+        if not 0 < estimate <= atomic(self.settings.fee_cap, HBAR_SCALE):
+            raise RpcError("relay fee estimate missing or above cap")
+        if self.logger:
+            self.logger.info("%s relay gas estimate %s HBAR (%s USDC at reserve ratio)",
+                             swap.side, Decimal(estimate) / HBAR_SCALE, quote.liquidity.usdc_fee(estimate))
+            self.logger.debug("gas=%d weibars_per_gas=%d tinybars=%d", gas, price, estimate)
+        return estimate

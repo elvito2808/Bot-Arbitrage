@@ -1,0 +1,14 @@
+{
+  "factory": [[], ["address"]],
+  "getPair": [["address", "address"], ["address"]],
+  "token0": [[], ["address"]],
+  "token1": [[], ["address"]],
+  "getReserves": [[], ["uint112", "uint112", "uint32"]],
+  "decimals": [[], ["uint8"]],
+  "balanceOf": [["address"], ["uint256"]],
+  "allowance": [["address", "address"], ["uint256"]],
+  "getAmountsIn": [["uint256", "address[]"], ["uint256[]"]],
+  "getAmountsOut": [["uint256", "address[]"], ["uint256[]"]],
+  "swapTokensForExactETH": [["uint256", "uint256", "address[]", "address", "uint256"], ["uint256[]"]],
+  "swapExactETHForTokens": [["uint256", "address[]", "address", "uint256"], ["uint256[]"]]
+}

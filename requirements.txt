@@ -1,0 +1,4 @@
+eth-abi==5.2.0
+hiero-sdk-python==0.3.0
+pycryptodome==3.24.1
+python-dotenv==1.2.4
