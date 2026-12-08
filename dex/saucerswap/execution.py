@@ -34,12 +34,18 @@ class Fee:
     enforced_maximum_tinybars: int
 
 
-def check_preflight(settings, swap, balances, associated, fees):
-    """Check all prerequisite operations and retain the worst-case native fees."""
+def required_operations(settings, swap, balances, associated):
+    """Determine the required ledger operations from observed Balances."""
     if swap.side not in ("BUY", "SELL"):
         raise ValueError("invalid swap direction")
+    if any(type(value) is not int or value < 0 for value in (
+        balances.hbar_units, balances.usdc_units, balances.usdc_allowance, swap.usdc_limit
+    )) or not swap.usdc_limit:
+        raise RpcError("invalid native preflight amounts")
     allowance_cap = atomic(settings.allowance_cap, USDC_SCALE)
     prerequisites = []
+    if type(associated) is not bool:
+        raise RpcError("USDC association evidence is unavailable")
     if not associated:
         prerequisites.append("associate_usdc")
     if swap.side == "BUY":
@@ -49,7 +55,12 @@ def check_preflight(settings, swap, balances, associated, fees):
             raise RpcError("insufficient USDC for buy limit")
         if balances.usdc_allowance < swap.usdc_limit:
             prerequisites.append("approve_usdc")
-    operations = (*prerequisites, "swap")
+    return (*prerequisites, "swap")
+
+
+def check_preflight(settings, swap, balances, associated, fees):
+    """Check all prerequisite operations and retain the worst-case native fees."""
+    operations = required_operations(settings, swap, balances, associated)
     if set(fees) != set(operations):
         raise RpcError("missing native fees or fees for unexpected operations")
     cap = atomic(settings.fee_cap, HBAR_SCALE)
@@ -78,11 +89,18 @@ class TransactionJournal:
     def __init__(self, path):
         self.path = path
         with closing(sqlite3.connect(path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS transactions (
                     id TEXT PRIMARY KEY, worker TEXT NOT NULL, status TEXT NOT NULL
                 )
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(transactions)")}
+            for name, sql_type in (("fingerprint", "TEXT"), ("operation", "TEXT"),
+                                   ("max_fee", "INTEGER"), ("hbar_units", "INTEGER"),
+                                   ("usdc_limit", "TEXT")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE transactions ADD COLUMN {name} {sql_type}")
             db.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS pending_worker
                 ON transactions(worker) WHERE status = 'UNKNOWN'
@@ -95,13 +113,27 @@ class TransactionJournal:
             ).fetchone()
         return row[0] if row else None
 
-    def begin(self, worker, transaction_id):
+    def identity(self, transaction_id):
+        with closing(sqlite3.connect(self.path)) as db:
+            fingerprint, operation, max_fee, hbar_units, usdc_limit = db.execute(
+                "SELECT fingerprint, operation, max_fee, hbar_units, usdc_limit "
+                "FROM transactions WHERE id = ?", (transaction_id,)
+            ).fetchone()
+        return fingerprint, operation, max_fee, hbar_units, int(usdc_limit) if usdc_limit else None
+
+    def begin(self, worker, transaction_id, *, fingerprint=None, operation=None, max_fee=None,
+              hbar_units=None, usdc_limit=None):
         if not worker or not transaction_id:
             raise ValueError("Worker and native transaction ID are required")
         try:
             with closing(sqlite3.connect(self.path)) as db, db:
-                db.execute("INSERT INTO transactions VALUES (?, ?, 'UNKNOWN')",
-                           (transaction_id, worker))
+                db.execute(
+                    "INSERT INTO transactions "
+                    "(id, worker, status, fingerprint, operation, max_fee, hbar_units, usdc_limit) "
+                    "VALUES (?, ?, 'UNKNOWN', ?, ?, ?, ?, ?)",
+                    (transaction_id, worker, fingerprint, operation, max_fee, hbar_units,
+                     str(usdc_limit) if usdc_limit is not None else None)
+                )
         except sqlite3.IntegrityError:
             raise RpcError("unresolved or previously used transaction ID") from None
 

@@ -43,3 +43,41 @@ def unsigned_transaction(operation, dex, deployment, account_id, swap, *, gas=No
         raise ValueError("unrecognized native operation")
     transaction.transaction_fee = atomic(dex.settings.fee_cap, HBAR_SCALE)
     return transaction
+
+
+def transaction_body(transaction, payer, node, transaction_id, valid_seconds):
+    """Build the exact single-node HAPI body before requesting a fee estimate."""
+    from hiero_sdk_python.transaction.transaction_id import TransactionId
+
+    long_zero(payer)
+    long_zero(node)
+    tx_id = TransactionId.from_string(transaction_id)
+    if (str(tx_id.account_id) != payer or tx_id.scheduled
+            or tx_id.to_string() != transaction_id or not 1 <= valid_seconds <= 180):
+        raise RpcError("native transaction identity or validity is invalid")
+    body = transaction.build_transaction_body()
+    body.transactionID.CopyFrom(tx_id._to_proto())
+    body.nodeAccountID.CopyFrom(AccountId.from_string(node)._to_proto())
+    body.transactionValidDuration.seconds = valid_seconds
+    return body
+
+
+def sign_body(body_bytes, public_key, local_key_export):
+    """Sign an exact prepared HAPI body using one independently matched key."""
+    from hashlib import sha384
+
+    from hiero_sdk_python.hapi.services import basic_types_pb2, transaction_contents_pb2, transaction_pb2
+
+    from .wallet import match_account_key
+
+    kind, key = match_account_key(local_key_export, public_key)
+    signature = key.sign(body_bytes)
+    signature_pair = basic_types_pb2.SignaturePair(pubKeyPrefix=public_key.to_bytes_raw())
+    if kind == "ED25519":
+        signature_pair.ed25519 = signature
+    else:
+        signature_pair.ECDSA_secp256k1 = signature
+    signed = transaction_contents_pb2.SignedTransaction(
+        bodyBytes=body_bytes, sigMap=basic_types_pb2.SignatureMap(sigPair=[signature_pair])
+    ).SerializeToString()
+    return transaction_pb2.Transaction(signedTransactionBytes=signed), sha384(signed).hexdigest(), kind

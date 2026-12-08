@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from decimal import Decimal
+import re
 from time import monotonic, time
 
 from .config import (
@@ -45,6 +46,7 @@ class Quote:
     expires: float
     liquidity: Liquidity
     block: str
+    block_hash: str = ""
 
     @property
     def amount(self):
@@ -84,6 +86,7 @@ class SaucerSwap:
                  verified_pool_alias=None, clock=monotonic, wall_clock=time, logger=None):
         self.rpc = rpc
         self.settings = settings
+        self.deployment = deployment
         self.router = long_zero(deployment.router)
         self.factory = long_zero(deployment.factory)
         self.whbar = long_zero(deployment.whbar)
@@ -158,7 +161,7 @@ class SaucerSwap:
         expires = started + self.settings.quote_validity
         if received >= expires:
             raise RpcError("quote expired during collection")
-        quote = Quote(amount, buy[0], sell[1], received, expires, liquidity, block)
+        quote = Quote(amount, buy[0], sell[1], received, expires, liquidity, block, before)
         if self.logger:
             self.logger.info("HBAR volume %s, buy %s, sell %s USDC/HBAR, reserves %s HBAR / %s USDC",
                              quote.amount, quote.buy_price, quote.sell_price, liquidity.hbar, liquidity.usdc)
@@ -171,9 +174,18 @@ class SaucerSwap:
         if not isinstance(result, dict) or result.get("number") != block:
             raise RpcError("invalid quote block")
         block_hash = result.get("hash")
-        if not isinstance(block_hash, str) or len(block_hash) != 66 or not block_hash.startswith("0x"):
+        if not isinstance(block_hash, str) or not re.fullmatch(r"0x[0-9a-f]{64}", block_hash):
             raise RpcError("missing quote block hash")
         return block_hash
+
+    def require_current(self, quote, swap=None):
+        if self.clock() >= quote.expires or (swap and self.wall_clock() >= swap.deadline):
+            raise RpcError("quote or swap expired")
+
+    def require_canonical(self, quote):
+        if not quote.block_hash or self._block_hash(quote.block) != quote.block_hash:
+            raise RpcError("quote block is no longer canonical")
+        self.require_current(quote)
 
     def prepare(self, side, quote, account):
         if (not self.settings.enabled or self.clock() >= quote.expires

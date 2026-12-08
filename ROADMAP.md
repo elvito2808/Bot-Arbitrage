@@ -298,3 +298,10 @@ Bot-Arbitrage/
 - 17 offline passing tests are Codex-recorded results; not independently re-executed by Project Agent 0. No external operational test or real transaction executed.
 - **Decision:** offline foundation reviewed; full module is **NOT** accepted as final. Outstanding deployed ABI/pool alias corroboration, complete native/HTS costs, signing/submission/receipt adapter, Worker scheduling, manual RELOAD, shared interface and expanded offline integration evidence. Normal remains disabled.
 - Independent review: [SAUCERSWAP-REVIEW-001](project/evidence/saucerswap/SAUCERSWAP-REVIEW-001.md). Authorized continuation command: [SAUCERSWAP-CORR-001](project/missions/SAUCERSWAP-CORR-001.md). Owner's existing development authorization is sufficient for technical corrections, but not live transactions or agent network tests.
+
+### 2026-12-08 — SAUCERSWAP-CORR-001 — اصلاح چرخه Worker و اجرای بومی آزمایشی
+
+- قرارداد باریک مقایسهٔ فرصت، Worker با زمان‌بندی ۱۰ ثانیه و تازه‌سازی موجودی ۳۰۰ ثانیه، فرمان دستی RELOAD و Simulation فقط‌خواندنی اضافه شدند. اجرای مستقیم Worker فاقد اتصال معاملاتی است.
+- مسیر اجرایی قابل تزریق Hedera شامل تطبیق کلید با کلید عمومی مستقل، امضای مصنوعی ED25519 و ECDSA، پیش‌نیازهای USDC، کنترل هزینه و ذخیره HBAR، ثبت پایدار شناسه و هش قبل از ارسال و تأیید نتیجه تنها با رکورد اجماع سازگار است. UNKNOWN ارسال جدید را مسدود می‌کند.
+- مسیر اجرایی به شواهد مستقل ABI و بایت‌کد، تطبیق شناسه‌ها و هزینه کامل عملیات بومی و HTS وابسته است. هزینه سفارشی نامعلوم یا غیرخالی، شواهد ناقص و نبود مجوز، مسیر را مسدود می‌کنند.
+- آزمون داخلی آفلاین با منع ساخت socket اجرا شد. هیچ بررسی اتصال عملی، امضای واقعی، ارسال واقعی یا فعال‌سازی Normal انجام نشد. منابع، نتایج و گام‌های VPS در [گزارش اصلاح](project/evidence/saucerswap/SAUCERSWAP-CORR-001.md) ثبت شده‌اند.
