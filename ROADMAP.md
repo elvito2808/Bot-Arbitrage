@@ -425,3 +425,8 @@ Bot-Arbitrage/
 - تحویل 5aaf2498a5dfd5e6129ba3c1ee37a9e2996264ff؛ بررسی مستقل 9d0b9b6c8704f41129362faee81227067e78e938. ۱۰۵ تست طبق گزارش Codex، بدون اجرای مجدد مستقل.
 - Normal غیرفعال؛ رزرو حافظه‌ای تک‌فرایندی، اتصال واقعی journal و بازیابی و تسویه چندبازاری و تمامی شواهد باز قبلی محفوظ. VPS فقط مالک پس از پایان همه مراحل؛ هیچ عملیات واقعی مجاز نیست.
 - اقدام بعد: انتقال به گفتگوی مستقل طراحی مرحله هشتم، تصمیمات جدید از ۶۸. مرحله هشتم در این پذیرش آغاز یا آزاد نشده است. [ثبت پذیرش مالک](project/evidence/coordination/WORKER-COORD-ACCEPT-001.md).
+
+
+## Stage 8 — ARB-EXEC-DESIGN-001 / ARB-EXEC-IMPL-001
+
+Owner decisions 68–85 approved; binding detailed policy and W01–W15 in [Codex mission](project/missions/ARB-EXEC-IMPL-001.md). Targeted design reviews: [01](project/evidence/execution/ARB-EXEC-REVIEW-01.md), [02](project/evidence/execution/ARB-EXEC-REVIEW-02.md), [03](project/evidence/execution/ARB-EXEC-REVIEW-03.md). CP-ARB-EXEC-REL-001 authorizes offline implementation only. Remaining relevant source/test-body inspection is W01 before editing; no exhaustive audit claimed. Preserve all prior decisions and open evidence. Normal disabled; no live or VPS tests, real signing, orders, approvals, transactions or transfers. Owner VPS read-only checks after development; explicit separate activation approval required. Delivery and independent acceptance pending.
