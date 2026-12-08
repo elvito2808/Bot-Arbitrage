@@ -1,12 +1,20 @@
 """Read-only JSON-RPC transport and source-derived ABI encoding."""
 
 import json
+import logging
 from pathlib import Path
 from http.client import HTTPException, HTTPSConnection
 import socket
 import ssl
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, build_opener
+
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPSConnection as PoolHTTPSConnection
+from urllib3.connectionpool import HTTPSConnectionPool
+from urllib3.exceptions import NameResolutionError
+from web3 import Web3
 
 from network_read import ReadRequests, dial
 
@@ -62,6 +70,12 @@ def failure_reason(error):
         return "shutdown requested"
     if isinstance(error, TimeoutError):
         return "timeout or read budget exhausted"
+    for nested in (getattr(error, "__cause__", None), getattr(error, "__context__", None),
+                   *(error.args[:1] if isinstance(error, requests.ConnectionError) else ())):
+        if isinstance(nested, (NameResolutionError, socket.gaierror)) or isinstance(
+            getattr(nested, "reason", None), NameResolutionError
+        ):
+            return "DNS resolution failed"
     if isinstance(error, socket.gaierror):
         return "DNS resolution failed"
     if isinstance(error, ssl.SSLError):
@@ -69,6 +83,69 @@ def failure_reason(error):
     if isinstance(error, (OSError, HTTPException)):
         return "connection or HTTP response failed"
     return "invalid response"
+
+
+class IPv4PoolConnection(PoolHTTPSConnection):
+    def _new_conn(self):
+        sock = dial(self.host, self.port, self.timeout, ipv4=True)
+        try:
+            for option in self.socket_options or ():
+                sock.setsockopt(*option)
+        except OSError:
+            sock.close()
+            raise
+        return sock
+
+
+class IPv4Pool(HTTPSConnectionPool):
+    ConnectionCls = IPv4PoolConnection
+
+
+class IPv4Adapter(HTTPAdapter):
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = self.poolmanager.pool_classes_by_scheme | {"https": IPv4Pool}
+
+    def proxy_manager_for(self, *args, **kwargs):
+        manager = super().proxy_manager_for(*args, **kwargs)
+        manager.pool_classes_by_scheme = manager.pool_classes_by_scheme | {"https": IPv4Pool}
+        return manager
+
+
+class RpcSession(requests.Session):
+    def __init__(self, ipv4):
+        super().__init__()
+        if ipv4:
+            self.mount("https://", IPv4Adapter())
+        self.timeout = 5
+        self.request_ids = ()
+
+    def get_redirect_target(self, response):
+        return None
+
+    def request(self, method, url, **kwargs):
+        body = json.loads(kwargs["data"])
+        self.request_ids = tuple(item["id"] for item in body) if isinstance(body, list) else (body["id"],)
+        kwargs.update(timeout=self.timeout, allow_redirects=False, stream=True)
+        response = super().request(method, url, **kwargs)
+        try:
+            if not 200 <= response.status_code < 300:
+                raise requests.HTTPError(response=response)
+            data = bytearray()
+            for chunk in response.iter_content(65536):
+                data.extend(chunk)
+                if len(data) > 2**20:
+                    raise ValueError("oversized RPC response")
+            response._content = bytes(data)
+            return response
+        finally:
+            response.close()
+
+
+class ReadOnlyHTTPProvider(Web3.HTTPProvider):
+    # The SDK's debug messages include the full RPC URL and decoded response.
+    logger = logging.Logger("arbitrage.rpc.provider", logging.CRITICAL)
+    logger.addHandler(logging.NullHandler())
 
 
 class ReadOnlyRpc:
@@ -79,25 +156,28 @@ class ReadOnlyRpc:
     })
 
     def __init__(self, url, timeout=5, *, ipv4=False):
-        self._url = https_rpc(url)
         self._timeout = timeout
-        self._opener = https_opener(ipv4)
+        self._session = RpcSession(ipv4)
+        self._provider = ReadOnlyHTTPProvider(https_rpc(url), session=self._session,
+                                              exception_retry_configuration=None)
         self._requests = ReadRequests()
+        self._single_only = False
 
     def __call__(self, method, *params):
-        return self._result(self._exchange(method, self._payload(1, method, params)), 1, method)
+        self._validate(method)
+        result, ids = self._exchange(method, self._provider.make_request, method, params)
+        return self._result(result, ids[0], method)
 
     def read_many(self, calls):
         calls = tuple(calls)
-        payload = [self._payload(index, method, params)
-                   for index, (method, *params) in enumerate(calls, 1)]
-        if not calls:
-            return ()
-        if len(calls) == 1 or getattr(self, "_single_only", False):
+        for method, *_ in calls:
+            self._validate(method)
+        if len(calls) <= 1 or self._single_only:
             return tuple(self(method, *params) for method, *params in calls)
         try:
-            result = self._exchange("RPC batch", payload)
-        except RpcError as error:
+            result, ids = self._exchange("RPC batch", self._provider.make_batch_request,
+                                         [(method, params) for method, *params in calls])
+        except TransportError as error:
             if str(error) not in {"RPC batch: HTTP 400", "RPC batch: HTTP 415", "RPC batch: HTTP 422"}:
                 raise
             result = None
@@ -112,28 +192,31 @@ class ReadOnlyRpc:
             if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] in by_id:
                 raise RpcError("RPC batch: invalid or duplicate response ID")
             by_id[row["id"]] = row
-        return tuple(self._result(by_id.get(index), index, call[0])
-                     for index, call in enumerate(calls, 1))
+        return tuple(self._result(by_id.get(identity), identity, call[0])
+                     for identity, call in zip(ids, calls, strict=True))
 
-    def _payload(self, identity, method, params):
+    def _validate(self, method):
         if method not in self.METHODS:
             raise RpcError("RPC method is outside the read-only interface")
-        return {"jsonrpc": "2.0", "id": identity, "method": method, "params": params}
 
-    def _exchange(self, label, payload):
-        request = Request(self._url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
-
+    def _exchange(self, label, operation, *args):
         def exchange(timeout):
-            with self._opener.open(request, timeout=timeout) as response:
-                payload = response.read(2**20 + 1)
-            if len(payload) > 2**20:
-                raise ValueError
-            return json.loads(payload)
+            self._session.timeout = timeout
+            result = operation(*args)
+            return result, self._session.request_ids
 
         try:
             return self._requests.call(exchange, self._timeout)
-        except (OSError, HTTPException, ValueError, TypeError) as error:
-            raise TransportError(f"{label}: {failure_reason(error)}") from None
+        except requests.HTTPError as error:
+            status = error.response.status_code if error.response is not None else None
+            detail = f"HTTP {status}" if status is not None else "HTTP request failed"
+        except requests.Timeout:
+            detail = "timeout or read budget exhausted"
+        except requests.exceptions.SSLError:
+            detail = "TLS verification or handshake failed"
+        except (OSError, HTTPException, AttributeError, ValueError, TypeError) as error:
+            detail = failure_reason(error)
+        raise TransportError(f"{label}: {detail}") from None
 
     @staticmethod
     def _result(result, identity, method):

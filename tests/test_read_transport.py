@@ -4,7 +4,10 @@ import socket
 from threading import Event, Thread
 import unittest
 from unittest.mock import Mock
-from urllib.error import URLError
+import requests
+from web3 import Web3
+
+from dex.netswap import NetSwap
 
 from dex.saucerswap import SaucerSwap
 from dex.saucerswap.config import long_zero
@@ -17,48 +20,80 @@ from network_read import ReadRequests, read_budget
 class ReadTransportTest(unittest.TestCase):
     def setUp(self):
         self.rpc = ReadOnlyRpc("https://example.invalid/private-token")
-        self.rpc._opener = Mock()
+        adapter = self.rpc._session.get_adapter("https://example.invalid")
+        adapter.send = self.send = Mock()
+
+    @staticmethod
+    def response(payload, status=200):
+        response = requests.Response()
+        response.status_code = status
+        response.raw = BytesIO(json.dumps(payload).encode())
+        return response
 
     @staticmethod
     def reply(identity, result):
         return {"jsonrpc": "2.0", "id": identity, "result": result}
 
     def test_batch_correlates_reordered_results_and_rejects_duplicate_ids(self):
-        self.rpc._opener.open.side_effect = [
-            BytesIO(json.dumps([self.reply(2, "second"), self.reply(1, "first")]).encode()),
-            BytesIO(json.dumps([self.reply(2, "duplicate"), self.reply(2, "second")]).encode()),
-        ]
+        def exchange(request, **kwargs):
+            first, second = json.loads(request.body)
+            if self.send.call_count == 1:
+                return self.response([self.reply(second["id"], "second"), self.reply(first["id"], "first")])
+            return self.response([self.reply(second["id"], "duplicate"), self.reply(second["id"], "second")])
+
+        self.send.side_effect = exchange
         reads = [("eth_chainId",), ("eth_blockNumber",)]
         self.assertEqual(self.rpc.read_many(reads), ("first", "second"))
         with self.assertRaisesRegex(RpcError, "duplicate response ID"):
             self.rpc.read_many(reads)
         with self.assertRaisesRegex(RpcError, "read-only"):
             self.rpc.read_many([("eth_chainId",), ("eth_sendRawTransaction", "0x")])
-        self.assertEqual(self.rpc._opener.open.call_count, 2)
+        self.assertEqual(self.send.call_count, 2)
 
     def test_batch_rejection_falls_back_once_and_only_for_reads(self):
         messages = []
 
         def exchange(request, **kwargs):
-            data = json.loads(request.data)
+            data = json.loads(request.body)
             messages.append(data)
             result = ({"jsonrpc": "2.0", "id": None, "error": {"code": -32600}}
                       if isinstance(data, list) else self.reply(data["id"], data["method"]))
-            return BytesIO(json.dumps(result).encode())
+            return self.response(result)
 
-        self.rpc._opener.open.side_effect = exchange
+        self.send.side_effect = exchange
         reads = [("eth_chainId",), ("eth_blockNumber",)]
         for _ in range(2):
             self.assertEqual(self.rpc.read_many(reads), ("eth_chainId", "eth_blockNumber"))
         self.assertEqual(sum(isinstance(item, list) for item in messages), 1)
 
     def test_transport_error_classifies_dns_and_hides_sensitive_details(self):
-        self.rpc._opener.open.side_effect = URLError(socket.gaierror("provider-private-token"))
+        self.send.side_effect = requests.ConnectionError(socket.gaierror("provider-private-token"))
         with self.assertRaisesRegex(RpcError, "^eth_chainId: DNS resolution failed$"):
             self.rpc("eth_chainId")
         with read_budget(0), self.assertRaisesRegex(RpcError, "budget exhausted"):
             self.rpc("eth_chainId")
-        self.rpc._opener.open.assert_called_once()
+        self.send.assert_called_once()
+
+    def test_both_chain_clients_use_web3_transport(self):
+        self.assertIsInstance(self.rpc._provider, Web3.HTTPProvider)
+        for client, chain in ((SaucerSwap(self.rpc), 295), (NetSwap(self.rpc, None), 1088)):
+            def exchange(request, **kwargs):
+                body = json.loads(request.body)
+                self.assertEqual(body["method"], "eth_chainId")
+                self.assertGreater(kwargs["timeout"], 0)
+                return self.response(self.reply(body["id"], hex(chain)))
+
+            self.send.side_effect = exchange
+            client.connect()
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_http_redirect_stops_without_second_request(self):
+        response = self.response({}, status=302)
+        response.headers["Location"] = "https://other.invalid/private"
+        self.send.return_value = response
+        with self.assertRaisesRegex(RpcError, "^eth_chainId: HTTP 302$"):
+            self.rpc("eth_chainId")
+        self.send.assert_called_once()
 
     def test_stop_detaches_stalled_read_and_discards_late_connection(self):
         requests = ReadRequests()
@@ -97,12 +132,12 @@ class ReadTransportTest(unittest.TestCase):
         stop, entered, release = Event(), Event(), Event()
         outcome = []
 
-        def open_stalled(*args, **kwargs):
+        def open_stalled(request, **kwargs):
             entered.set()
             release.wait(2)
-            return BytesIO(json.dumps(self.reply(1, "0x127")).encode())
+            return self.response(self.reply(json.loads(request.body)["id"], "0x127"))
 
-        self.rpc._opener.open.side_effect = open_stalled
+        self.send.side_effect = open_stalled
         worker = HbarWorker(SaucerSwap(self.rpc), long_zero("0.0.7"))
         runner = Thread(target=lambda: outcome.append(run_workers((worker,), stop, shutdown_timeout=0.5)))
         runner.start()
@@ -111,7 +146,7 @@ class ReadTransportTest(unittest.TestCase):
             stop.set()
             runner.join(1)
             self.assertEqual(outcome, [True])
-            self.rpc._opener.open.assert_called_once()
+            self.send.assert_called_once()
         finally:
             release.set()
             stop.set()

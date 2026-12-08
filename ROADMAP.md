@@ -495,3 +495,10 @@ Owner decisions 68–85 approved; binding detailed policy and W01–W15 in [Code
 - کد مرجع Zilliqa از Web3 با timeout ثابت و کلاینت KuCoin در این مخزن از اتصال IPv4 محلی با TLS استفاده می‌کند. الگوی IPv4 به خواندن RPC هر شبکه و Mirror جداگانه اعمال شد. HTTP، DNS، TLS، timeout و کد JSON-RPC به شکل پالایش‌شده گزارش می‌شوند. [RPC Manager مرجع](https://github.com/elvito2808/arbitragebot/blob/HEAD/rpc_manager.py)
 - بودجهٔ جمعی برای خواندن‌های Simulation، توقف قابل لغو انتظار برای DNS/HTTP، و batch با کنترل هویت پاسخ و بازگشت به خواندن تکی پس از رد صریح پیاده شدند. بررسی RPC Hedera پیش از Mirror و زمان خواندن اطلاعات HTS محدود است. کنترل freshness و تطبیق بلوک حفظ شد. ابزارهای مالک مسیر جداگانهٔ `--rpc-only` دارند و ابزار Metis پیشرفت مراحل را گزارش می‌کند.
 - ۱۷۰ آزمون با منع ساخت socket و socketpair موفق شدند. بررسی عملی VPS به اجرای فقط‌خواندنی مالک وابسته است. Normal غیرفعال است.
+
+
+### 2026-12-08 — FINAL-INTEGRATION-001 — انتقال RPC به Web3.HTTPProvider
+
+- به درخواست مالک، JSON-RPC هر دو شبکه از `Web3.HTTPProvider` استفاده می‌کند. مسیر قبلی HTTP برای JSON-RPC حذف شد. Mirror Node همچنان یک سرویس REST جداگانه است.
+- مهلت‌ها، خواندن گروهی و تطبیق شناسهٔ پاسخ، IPv4 اختیاری، کنترل عملیات فقط‌خواندنی و لغو انتظار هنگام توقف حفظ شدند. Normal غیرفعال است.
+- تمام ۱۷۲ آزمون با منع ساخت socket و socketpair موفق شدند. بررسی شناسهٔ هر دو شبکه، لغو انتظار، و جلوگیری از redirect با پاسخ‌های مصنوعی از مسیر Provider انجام شد. اتصال سرویس‌های انتخابی روی VPS نیازمند آزمون فقط‌خواندنی مالک است.

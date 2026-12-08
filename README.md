@@ -33,7 +33,12 @@ cp -n examples/metis.json metis.json
 و حساب هنگام راه‌اندازی خوانده می‌شوند. لاگ‌های هر Worker در پوشهٔ جداگانهٔ
 `logs/HBAR/` و `logs/METIS/` قرار دارند. حالت عمومی فقط Simulation است.
 
-## بررسی اتصال VPS پس از اصلاح مهلت‌ها
+## بررسی اتصال RPC روی VPS
+
+ارتباط JSON-RPC هر دو شبکه از طریق `Web3.HTTPProvider` انجام می‌شود.
+پس از دریافت نسخهٔ جدید، وابستگی‌های محیط موجود را با
+`.venv/bin/python -m pip install -r requirements.txt` نصب کنید.
+نشانی‌های RPC همچنان از `HEDERA_RPC_URL` و `METIS_RPC_URL` خوانده می‌شوند.
 
 از نسخهٔ جاری `main` و همان `.env`، ابتدا فقط شناسهٔ زنجیره را بررسی کنید.
 این دو فرمان به نشانی کیف، کلید API یا Mirror Node وابسته نیستند.
