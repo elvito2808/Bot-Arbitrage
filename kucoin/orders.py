@@ -2,13 +2,13 @@
 
 from contextlib import closing
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
+from decimal import Decimal, localcontext
 import json
 import re
 import sqlite3
 from typing import Protocol
 
-from .client import Book, number, price_side, rounded
+from .client import Book, bounded_side, number, rounded
 from .transport import Unavailable
 
 
@@ -28,38 +28,20 @@ def prepare(client, symbol, side, quantity, policy, client_oid, *, profit_check)
         raise Unavailable("invalid clientOid")
     meta = client.symbol(symbol)
     book = client.snapshot(symbol)
-    first = price_side(book, meta, side, quantity, policy, client.settings.fee, client.clock())
+    selected, limit, bound, fee_bound, _ = bounded_side(
+        book, meta, side, quantity, policy, client.settings, client.clock
+    )
     buy = side == "buy"
-    with localcontext() as ctx:
-        ctx.prec = 100
-        slip = client.settings.slippage
-        limit = rounded(first.worst * (1 + slip if buy else 1 - slip), meta.price_step,
-                        ROUND_FLOOR if buy else ROUND_CEILING)
-        selected = price_side(book, meta, side, quantity, policy, client.settings.fee, client.clock(), limit)
-        bound = limit * selected.gross_size
-        rate = client.settings.fee
-        if policy.currency == "quote":
-            fee_bound = rounded(bound * rate, meta.quote_step)
-            if not buy and rate:
-                # The round-up can jump as proceeds improve across a fee tick.
-                fee_bound += meta.quote_step
-        elif policy.currency == "KCS":
-            fee_bound = rounded(max(bound, selected.gross) * rate / policy.kcs_price,
-                                policy.increment) * policy.kcs_price
-        else:
-            fee_bound = Decimal(0)
-        maximum = bound + fee_bound if buy else Decimal(0)
-        minimum = bound - fee_bound if not buy else Decimal(0)
-        if minimum < 0:
-            raise Unavailable("invalid fee-adjusted FOK bound")
-        if profit_check(side, maximum if buy else minimum, selected.expires) is not True:
-            raise Unavailable("fresh FOK profit bounds unavailable")
-        if client.clock() >= selected.expires or client.snapshot(symbol) is not book:
-            raise Unavailable("FOK depth changed or expired during preflight")
-        return Fok({"clientOid": client_oid, "symbol": symbol, "side": side, "type": "limit",
-                    "timeInForce": "FOK", "price": format(limit, "f"),
-                    "size": format(selected.gross_size, "f")}, selected.net_size,
-                   maximum, minimum, selected.expires, selected.fee_currency, book)
+    maximum = bound + fee_bound if buy else Decimal(0)
+    minimum = bound - fee_bound if not buy else Decimal(0)
+    if profit_check(side, maximum if buy else minimum, selected.expires) is not True:
+        raise Unavailable("fresh FOK profit bounds unavailable")
+    if client.clock() >= selected.expires or client.snapshot(symbol) is not book:
+        raise Unavailable("FOK depth changed or expired during preflight")
+    return Fok({"clientOid": client_oid, "symbol": symbol, "side": side, "type": "limit",
+                "timeInForce": "FOK", "price": format(limit, "f"),
+                "size": format(selected.gross_size, "f")}, selected.net_size,
+               maximum, minimum, selected.expires, selected.fee_currency, book)
 
 
 class OrderPort(Protocol):

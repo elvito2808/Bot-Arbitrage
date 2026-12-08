@@ -104,3 +104,36 @@ Simulation اجرا می‌کند. فایل‌های JSON اختیاری‌ان�
 تأیید نوع حساب، ارز و نحوهٔ گرد کردن کارمزد و وضعیت بازار روی VPS باقی است.
 هیچ فرمان Normal یا ارسال سفارش وجود ندارد.
 [گزارش تحویل KuCoin](project/evidence/kucoin/KUCOIN-IMPL-001.md)
+
+## HBAR یکپارچه در حالت Simulation
+
+پس از پایان تمام مراحل توسعه، مالک می‌تواند روی VPS از ریشهٔ مخزن Worker
+فقط‌خواندنی SaucerSwap و KuCoin را راه‌اندازی کند. ابتدا وابستگی‌ها و تست آفلاین
+را طبق بخش بالا اجرا کند. `HEDERA_RPC_URL` و `HEDERA_ACCOUNT_ADDRESS` (نشانی
+عمومی EVM) را در `.env` تنظیم کند. برای استخر دارای alias، ابتدا تطبیق مستقل
+با قرارداد `0.0.1462797` لازم است و سپس `HEDERA_VERIFIED_POOL_ALIAS` تنظیم می‌شود.
+حالت عمومی KuCoin کلید نمی‌خواهد. برای مشاهدهٔ موجودی KuCoin، از کلید مجاز
+General فقط‌خواندنی و گزینهٔ `--kucoin-balances` استفاده شود.
+
+```sh
+.venv/bin/python -m main_bot --integrated-hbar --settings hbar.json
+```
+
+فایل نمونهٔ `hbar.json`:
+
+```json
+{"amount":"10000","profit_threshold":"0.15","interval":10,"enabled":true,"log_level":"INFO","mode":"Simulation"}
+```
+
+با `kill -HUP <pid>` تغییرات معتبر در مرز چرخه برای هر دو سمت اعمال می‌شوند.
+RPC، والت، alias و کلیدها نیاز به راه‌اندازی مجدد دارند. با Ctrl-C یا
+`kill -TERM <pid>` جریان عمومی و Worker متوقف می‌شوند. لاگ INFO/DEBUG در
+`logs/HBAR/arbitrage_bot.log` است. `errors.log` برای خطاها و `trades.log`
+برای اجرای تجاری است و Simulation در فایل معاملات چیزی ثبت نمی‌کند.
+
+در نسخهٔ عملیاتی موجود، هزینهٔ کامل بومی و HTS و سیاست واقعی کارمزد حساب KuCoin
+تأیید نشده‌اند. `partial_subtotal` مبلغ جزئی و `profit` در صورت هزینهٔ
+ناکامل خالی است. نتیجهٔ کمبود موجودی جداگانه گزارش می‌شود. هیچ کلید والت،
+امضا یا سفارش در این مسیر استفاده نمی‌شود. بررسی عملی و ارسال خروجی بدون
+اطلاعات محرمانه فقط پس از تمام مراحل بر عهدهٔ مالک است.
+[گزارش مرحلهٔ ۶](project/evidence/arbitrage/ARB-SIM-IMPL-001.md)

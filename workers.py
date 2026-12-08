@@ -88,7 +88,7 @@ class HbarWorker:
                 check_preflight(self.dex.settings, swap, balances, associated, fees)
                 maximum = sum(fee.enforced_maximum_tinybars for fee in fees.values())
                 outcome = compare(quote, swap, market, maximum, self.dex.clock())
-                if outcome.profit >= self.dex.settings.profit_threshold:
+                if outcome.profit > self.dex.settings.profit_threshold:
                     opportunities.append(outcome)
             except RpcError:
                 if self.logger:

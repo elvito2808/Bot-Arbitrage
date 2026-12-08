@@ -218,7 +218,7 @@ class NativeExecutor:
             future_cost = sum(fee.enforced_maximum_tinybars for fee in fees.values())
             opportunity = compare(quote, swap, market_quote(quote.hbar_units),
                                   spent_bound + future_cost, self.dex.clock())
-            if opportunity.profit < self.dex.settings.profit_threshold:
+            if opportunity.profit <= self.dex.settings.profit_threshold:
                 raise RpcError("fee-aware opportunity is below the Worker threshold")
 
             operation = operations[0]

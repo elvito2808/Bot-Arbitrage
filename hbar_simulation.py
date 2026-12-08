@@ -1,0 +1,290 @@
+"""Read-only SaucerSwap/KuCoin integration for the first HBAR Worker."""
+
+from dataclasses import dataclass
+from decimal import Decimal
+
+from arbitrage import BalanceSnapshot, Evidence, Leg, Result, ZERO, evaluate
+from dex.saucerswap.config import HBAR_SCALE, USDC_SCALE, atomic
+from dex.saucerswap.execution import Fee
+from dex.saucerswap.rpc import RpcError
+from kucoin.client import FeePolicy, bounded_side
+from kucoin.transport import Unavailable
+from workers import HbarWorker
+
+DEX = "SaucerSwap"
+CEX = "KuCoin"
+SYMBOL = "HBAR-USDT"
+
+
+@dataclass(frozen=True)
+class NativeCosts:
+    """Injected full fee evidence for the exact unsigned request and quote block.
+
+    The provider attests exact HBAR delivery and supplies any separate USDC
+    costs. Unsupported HTS behavior must not be represented by this record.
+    """
+
+    block_hash: str
+    side: str
+    amount: int
+    limit: int
+    associated: bool
+    operations: tuple[tuple[str, Fee], ...]
+    hts_usdc: Decimal
+    evidence: Evidence
+
+
+@dataclass(frozen=True)
+class SimulationCycle:
+    dex_quote: object | None
+    directions: tuple[tuple[str, Result], ...]
+
+
+class IntegratedHbarWorker(HbarWorker):
+    def __init__(self, dex, wallet, market, *, private_balances=False,
+                 fee_policies=None, verified_account_fees=False, native_costs=None,
+                 relay_fee_diagnostic=False, logger=None):
+        super().__init__(dex, wallet, clock=dex.clock, logger=logger)
+        self.market = market
+        self.private_balances = private_balances
+        self.fee_policies = dict(fee_policies or {})
+        self.verified_account_fees = verified_account_fees
+        self.native_costs = native_costs
+        self.relay_fee_diagnostic = relay_fee_diagnostic
+        self._snapshots = {}
+        self._balance_due = {}
+        self._dex_balance = None
+
+    def _candidate(self, changes):
+        if changes.get("mode", "Simulation") != "Simulation":
+            raise ValueError("integrated HBAR supports Simulation only")
+        return super()._candidate(changes)
+
+    def _read_dex_balance(self):
+        # Revalidate the network before accepting a periodic balance snapshot.
+        self.dex.connect()
+        self._connected = True
+        balance = self.dex.balances(self.wallet)
+        self._dex_balance = balance
+        return {"HBAR": Decimal(balance.hbar_units) / HBAR_SCALE,
+                "USDC": Decimal(balance.usdc_units) / USDC_SCALE}
+
+    def _refresh_periodic(self):
+        sources = [(DEX, self._read_dex_balance)]
+        if self.private_balances:
+            sources.append((CEX, lambda: {asset: item.available for asset, item in
+                                         self.market.balances(refresh=True).items()}))
+        for venue, read in sources:
+            start = self.clock()
+            if start < self._balance_due.get(venue, start):
+                continue
+            self._balance_due[venue] = start + self.dex.settings.balance_interval
+            if venue == DEX:
+                self._dex_balance = None
+                self._connected = False
+            try:
+                values = read()
+                received = self.clock()
+                self._snapshots[venue] = BalanceSnapshot(values, received, self._balance_due[venue])
+            except (RpcError, Unavailable, OSError, ValueError):
+                self._snapshots.pop(venue, None)
+                if self.logger:
+                    self.logger.warning("%s available balance refresh failed", venue)
+        if self.logger:
+            for venue in (DEX, CEX):
+                frame = self._snapshots.get(venue)
+                if frame is None or self.clock() >= frame.expires:
+                    self.logger.info("%s available balances unknown or expired", venue)
+                else:
+                    self.logger.info("%s available balances %s age=%.3fs",
+                                     venue, frame.available, self.clock() - frame.received)
+
+    def _full_native(self, quote, swap, need_approval, balance_known):
+        if self.native_costs is None or not balance_known:
+            return None
+        item = self.native_costs(quote, swap)
+        if (not isinstance(item, NativeCosts) or item.block_hash != quote.block_hash or item.side != swap.side
+                or item.amount != quote.hbar_units or item.limit != swap.usdc_limit
+                or not isinstance(item.evidence, Evidence) or item.evidence not in (Evidence.VERIFIED, Evidence.INDICATIVE)
+                or type(item.associated) is not bool or not isinstance(item.hts_usdc, Decimal)
+                or not item.hts_usdc.is_finite() or item.hts_usdc < 0):
+            return None
+        fees = dict(item.operations)
+        expected = {"swap"}
+        if not item.associated:
+            expected.add("associate_usdc")
+        if need_approval:
+            expected.add("approve_usdc")
+        cap = atomic(self.dex.settings.fee_cap, HBAR_SCALE)
+        if set(fees) != expected or len(fees) != len(item.operations) or any(
+            not isinstance(fee, Fee) or type(fee.estimated_tinybars) is not int
+            or type(fee.enforced_maximum_tinybars) is not int
+            or not 0 < fee.estimated_tinybars <= fee.enforced_maximum_tinybars <= cap
+            for fee in fees.values()
+        ):
+            return None
+        return item, sum(x.estimated_tinybars for x in fees.values()), sum(
+            x.enforced_maximum_tinybars for x in fees.values()
+        )
+
+    def _dex_leg(self, quote, side):
+        swap = self.dex.prepare(side.upper(), quote, self.wallet)
+        buy = side == "buy"
+        bound = Decimal(swap.usdc_limit) / USDC_SCALE
+        observed = quote.buy_total if buy else quote.sell_total
+        snapshot = self._snapshots.get(DEX)
+        balance = self._dex_balance if snapshot and self.clock() < snapshot.expires else None
+        allowance_cap = atomic(self.dex.settings.allowance_cap, USDC_SCALE)
+        blocks, funding_unknown = [], []
+        if buy and (swap.usdc_limit > allowance_cap or (balance and balance.usdc_allowance > allowance_cap)):
+            blocks.append("bounded USDC allowance policy exceeded")
+        need_approval = buy and balance is not None and balance.usdc_allowance < swap.usdc_limit
+        if buy and balance is None:
+            funding_unknown.append("USDC allowance unavailable")
+        try:
+            full = self._full_native(quote, swap, need_approval, not buy or balance is not None)
+        except (RpcError, Unavailable, OSError, ValueError, TypeError):
+            full = None
+        hts = ZERO
+        if full:
+            evidence, estimated, maximum = full
+            hts = evidence.hts_usdc
+            kind = evidence.evidence
+            notes = ("SaucerSwap fee operations: " + ", ".join(name for name, _ in evidence.operations),)
+        else:
+            estimated = None
+            if self.relay_fee_diagnostic:
+                try:
+                    estimated = self.dex.estimate_relay_fee(swap, quote)
+                except (RpcError, OSError):
+                    pass
+            maximum = None
+            kind = Evidence.PARTIAL
+            notes = ("SaucerSwap native/HTS and prerequisite costs unknown"
+                     + ("; relay gas estimate shown separately" if estimated is not None else ""),)
+            funding_unknown.append("association or complete native fee funding unknown")
+            if need_approval:
+                funding_unknown.append("bounded approval required; cost unknown")
+        # Relay gas is a diagnostic estimate. The partial subtotal excludes it
+        # because it does not establish the native fee for this transaction.
+        known = quote.liquidity.usdc_fee(estimated) + hts if full else ZERO
+        bounded = quote.liquidity.usdc_fee(maximum) + hts if full else ZERO
+        required = [("HBAR", self.dex.settings.reserve + (ZERO if buy else quote.amount)
+                     + (Decimal(maximum) / HBAR_SCALE if full else ZERO))]
+        if buy:
+            required.append(("USDC", bound + hts))
+        leg = Leg(DEX, "HBAR", "USDC", side, quote.amount, quote.amount, observed, bound,
+                  known, bounded, None, None, tuple(required), "Router", quote.received, quote.expires,
+                  kind, notes, ("pool fee and price impact",), tuple(funding_unknown), tuple(blocks),
+                  quote.block)
+        if self.logger:
+            self.logger.debug("SaucerSwap %s block=%s reserve_hbar=%s reserve_usdc=%s bound=%s "
+                              "known_cost=%s bounded_cost=%s relay_or_native_tinybars=%s expiry=%s",
+                              side, quote.block, quote.liquidity.hbar, quote.liquidity.usdc, bound,
+                              known, bounded, estimated, quote.expires)
+        return leg
+
+    def _market_leg(self, meta, book, side, amount):
+        policy = self.fee_policies.get(side)
+        known_policy = policy is not None and self.verified_account_fees
+        selected_policy = policy or FeePolicy("quote")
+        quote, price, bound, fee_bound, kcs = bounded_side(
+            book, meta, side, amount, selected_policy, self.market.settings, self.clock
+        )
+        required = [("USDT", bound + (fee_bound if selected_policy.currency == "quote" else ZERO))
+                    if side == "buy" else ("HBAR", quote.net_size)]
+        kind = Evidence.VERIFIED if known_policy else Evidence.INDICATIVE
+        notes, unknown = [], []
+        if not known_policy:
+            notes.append("KuCoin fixed-rate fee estimate; account deduction, rounding, tax or discount unverified")
+            unknown.append("account fee debit policy unverified")
+        if selected_policy.currency == "KCS":
+            if side == "sell":
+                kind = Evidence.PARTIAL
+                fee_bound = ZERO
+                notes.append("KuCoin KCS FOK sell fee has no enforceable upper bound")
+                unknown.append("KCS sell fee funding cannot be bounded")
+            else:
+                required.append(("KCS", kcs))
+        if self.logger:
+            self.logger.debug("KuCoin %s depth=%s gross_base=%s net_base=%s worst=%s FOK_limit=%s "
+                              "fee=%s %s source_timestamp=%s received=%s expires=%s",
+                              side, quote.available, quote.gross_size, quote.net_size, quote.worst, price,
+                              quote.fee, quote.fee_currency, book.exchange_ms, book.received, quote.expires)
+        return Leg(CEX, "HBAR", "USDT", side, quote.net_size, quote.gross_size,
+                   quote.gross, bound, quote.fee_usdt, fee_bound, quote.fee_currency, quote.fee,
+                   tuple(required), book.source, book.received, quote.expires, kind,
+                   tuple(notes), ("base-denominated fee reflected in gross size",)
+                   if selected_policy.currency == "base" else (), tuple(unknown), (), book.exchange_ms)
+
+    def _cycle(self):
+        if self.mode != "Simulation":
+            raise ValueError("integrated HBAR supports Simulation only")
+        if self.logger:
+            self.logger.info("HBAR Simulation cycle started; wallet=%s threshold=%s USDT",
+                             self.wallet, self.dex.settings.profit_threshold)
+        quote, dex, market = None, {}, {}
+        reasons = []
+        try:
+            self._refresh_periodic()
+            try:
+                if not self._connected:
+                    self.dex.connect()
+                    self._connected = True
+                quote = self.dex.quote()
+            except (RpcError, OSError, ValueError):
+                self._connected = False
+                reasons.append("SaucerSwap quote unavailable")
+            if quote is not None:
+                try:
+                    metadata = self.market.symbol(SYMBOL)
+                    book = self.market.snapshot(SYMBOL)
+                    if self.logger:
+                        self.logger.info("KuCoin %s depth available via %s", SYMBOL, book.source)
+                except (Unavailable, OSError, ValueError):
+                    reasons.append("KuCoin full-depth snapshot unavailable")
+                else:
+                    for side in ("buy", "sell"):
+                        try:
+                            market[side] = self._market_leg(metadata, book, side, quote.amount)
+                        except (Unavailable, ValueError, ArithmeticError):
+                            reasons.append(f"KuCoin {side} depth, fee valuation or FOK bounds unavailable")
+                for side in ("buy", "sell"):
+                    try:
+                        dex[side] = self._dex_leg(quote, side)
+                    except (RpcError, ValueError, ArithmeticError):
+                        reasons.append(f"SaucerSwap {side} quote or bounds unavailable")
+                try:
+                    self.dex.require_canonical(quote)
+                except (RpcError, OSError):
+                    dex.clear()
+                    reasons.append("SaucerSwap quote expired or block changed")
+            assessments = []
+            for label, buy, sell in (
+                ("SaucerSwap buy / KuCoin sell", dex.get("buy"), market.get("sell")),
+                ("KuCoin buy / SaucerSwap sell", market.get("buy"), dex.get("sell")),
+            ):
+                result = evaluate(buy, sell, self._snapshots, self.dex.settings.profit_threshold, clock=self.clock)
+                if result.status == "unknown" and reasons:
+                    result = Result("unknown", None, None, None, None, None, "unknown", tuple(reasons) + result.reasons)
+                if self.logger:
+                    for leg in (buy, sell):
+                        if leg and self.clock() < leg.expires:
+                            self.logger.info("%s %s %s net_volume=%s gross_total=%s %s gross_unit_price=%s source=%s",
+                                             leg.venue, leg.side, leg.base, leg.target, leg.gross, leg.stable,
+                                             leg.gross / leg.gross_base, leg.source)
+                if result.expires is not None and self.clock() >= result.expires:
+                    result = Result("unknown", None, None, None, None, None, "unknown",
+                                    ("quote expired before reporting",))
+                if self.logger:
+                    self.logger.info("%s status=%s evidence=%s profit=%s bounded_profit=%s partial_subtotal=%s "
+                                     "bounded_subtotal=%s threshold=%s funding=%s reasons=%s",
+                                     label, result.status, result.evidence, result.profit, result.bounded_profit,
+                                     result.subtotal if result.profit is None else None,
+                                     result.bounded_subtotal if result.profit is None else None,
+                                     self.dex.settings.profit_threshold, result.funding, "; ".join(result.reasons))
+                assessments.append((label, result))
+            return SimulationCycle(quote, tuple(assessments))
+        finally:
+            if self.logger:
+                self.logger.info("HBAR Simulation cycle ended; no trade")

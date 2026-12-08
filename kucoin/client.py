@@ -183,6 +183,31 @@ def price_side(book, metadata, side, target, policy, rate, now, limit=None):
                          net, gross / gross_size, available, price, book, expires)
 
 
+def bounded_side(book, metadata, side, quantity, policy, settings, clock):
+    """Read-only FOK economics shared with the standalone offline planner."""
+    first = price_side(book, metadata, side, quantity, policy, settings.fee, clock())
+    buy = side == "buy"
+    with localcontext() as ctx:
+        ctx.prec = 100
+        slip = settings.slippage
+        limit = rounded(first.worst * (1 + slip if buy else 1 - slip), metadata.price_step,
+                        ROUND_FLOOR if buy else ROUND_CEILING)
+        selected = price_side(book, metadata, side, quantity, policy, settings.fee, clock(), limit)
+        bound = limit * selected.gross_size
+        fee_bound = kcs_debit = Decimal(0)
+        if policy.currency == "quote":
+            fee_bound = rounded(bound * settings.fee, metadata.quote_step)
+            if not buy and settings.fee:
+                fee_bound += metadata.quote_step
+        elif policy.currency == "KCS":
+            kcs_debit = rounded(max(bound, selected.gross) * settings.fee / policy.kcs_price,
+                                policy.increment)
+            fee_bound = kcs_debit * policy.kcs_price
+        if not buy and bound < fee_bound:
+            raise Unavailable("invalid fee-adjusted FOK bound")
+    return selected, limit, bound, fee_bound, kcs_debit
+
+
 class KuCoin:
     def __init__(self, settings=Settings(), rest=None, *, clock=monotonic, wall=time, ws=connect_ws):
         self.settings, self.clock, self.wall, self.ws = settings, clock, wall, ws
@@ -301,12 +326,14 @@ class KuCoin:
 
         return quote
 
-    def run(self, stop, logger=None):
+    def run(self, stop, logger=None, *, symbols=None):
+        if symbols is not None and (not symbols or set(symbols) - SYMBOLS.keys()):
+            raise ValueError("unsupported KuCoin subscription symbols")
         delay = 1
         while not stop.is_set():
             started = self.clock()
             try:
-                self._session(stop, logger)
+                self._session(stop, logger, symbols=symbols)
             except Exception:
                 if logger:
                     logger.warning("KuCoin public feed unavailable; REST fallback remains eligible")
@@ -317,7 +344,7 @@ class KuCoin:
             stop.wait(delay)
             delay = min(delay * 2, 60)
 
-    def _session(self, stop, logger):
+    def _session(self, stop, logger, *, symbols=None):
         payload = self.rest.request("token")
         try:
             token = payload["token"]
@@ -332,11 +359,11 @@ class KuCoin:
         identity = uuid4().hex
         sock = self.ws(endpoint, token, identity, self.settings)
         try:
-            self._stream(sock, identity, interval, timeout, stop, logger)
+            self._stream(sock, identity, interval, timeout, stop, logger, symbols=symbols)
         finally:
             sock.close(timeout=1)
 
-    def _stream(self, sock, identity, interval, timeout, stop, logger):
+    def _stream(self, sock, identity, interval, timeout, stop, logger, *, symbols=None):
         with self._lock:
             epoch = self._epoch
         initial_deadline = self.clock() + self.settings.timeout
@@ -363,7 +390,7 @@ class KuCoin:
             if kind == "welcome" and data.get("id") == identity and subscribe is None:
                 subscribe = uuid4().hex
                 sock.send(json.dumps({"id": subscribe, "type": "subscribe",
-                                      "topic": TOPIC + ",".join(SYMBOLS),
+                                      "topic": TOPIC + ",".join(symbols or SYMBOLS),
                                       "privateChannel": False, "response": True}))
             elif kind == "ack" and not ready and subscribe is not None and data.get("id") == subscribe:
                 ready, next_ping = True, self.clock()
