@@ -94,11 +94,17 @@ class ReadRequests:
         return value
 
 
-def dial(host, port, timeout, ipv4):
-    if not ipv4:
+def dial(host, port, timeout, ipv4, *, trace=None):
+    if not ipv4 and trace is None:
         return socket.create_connection((host, port), timeout)
     deadline = None if timeout is None else monotonic() + timeout
-    for family, kind, proto, _, addr in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+    if trace:
+        trace.stage("dns")
+    addresses = socket.getaddrinfo(host, port, socket.AF_INET if ipv4 else socket.AF_UNSPEC, socket.SOCK_STREAM)
+    if trace:
+        trace.stage("tcp")
+    last_error = None
+    for family, kind, proto, _, addr in addresses:
         stream = socket.socket(family, kind, proto)
         try:
             budget = None if deadline is None else deadline - monotonic()
@@ -107,6 +113,7 @@ def dial(host, port, timeout, ipv4):
             stream.settimeout(budget)
             stream.connect(addr)
             return stream
-        except OSError:
+        except OSError as error:
+            last_error = error
             stream.close()
-    raise OSError("IPv4 connection unavailable")
+    raise last_error or OSError("no usable address")
