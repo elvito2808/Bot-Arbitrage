@@ -2,7 +2,7 @@
 
 > **مرجع اصلی و الزامی پروژه.** هر گفتگوی جدید، هر عامل کدنویسی و هر مرحله اجرا باید **قبل از هر اقدام** آخرین نسخه این فایل را از شاخه `main` بخواند و با تصمیمات، وضعیت و موارد باز آن هماهنگ شود.
 >
-> **آخرین به‌روزرسانی:** 2026-12-07
+> **آخرین به‌روزرسانی:** 2026-12-08
 > **وضعیت کل پروژه:** طراحی ساختار تأیید شده؛ پیاده‌سازی هنوز آغاز نشده است.
 > **مخزن اصلی:** `elvito2808/Bot-Arbitrage` — private — `main`
 > **مالک تصمیمات:** مالک پروژه؛ هیچ فرض نامطمئنی به‌جای تأیید مالک ثبت نشود.
@@ -117,7 +117,7 @@ Bot-Arbitrage/
 | تنظیمات عمومی و Workerها | تأیید طراحی | تصمیمات ۱ تا ۱۰ ثبت شدند | طراحی رابط مشترک |
 | Logging | تأیید طراحی | الگوی واقعی Zilliqa و فایل‌های مستقل هر Worker | پیاده‌سازی در مرحله مربوط |
 | رابط مشترک DEX و KuCoin | تأیید طراحی | تصمیمات ۱۳ تا ۱۶ | تعیین جزئیات در پیاده‌سازی |
-| SaucerSwap / Hedera | پیشنهادی | هیچ ABI/قرارداد/قیمت در مخزن جدید پیاده‌سازی نشده | اعتبارسنجی منابع رسمی، تصمیمات، پیاده‌سازی |
+| SaucerSwap / Hedera | تأیید طراحی (مسیر V1) | HBAR بومی، RouterV3 و استخر ثابت منتخب مالک؛ یافته‌های فنی در بخش ۹ | تأیید شناسه استخر و توکن، تکمیل بررسی ABI و تصمیم‌های باز |
 | NetSwap / Metis | پیشنهادی | هیچ ABI/قرارداد/قیمت در مخزن جدید پیاده‌سازی نشده | اعتبارسنجی منابع رسمی، تصمیمات، پیاده‌سازی |
 | KuCoin | پیشنهادی | اتصال مشترک برای Workerها | تصمیمات و بررسی API رسمی، پیاده‌سازی |
 | منطق آربیتراژ | پیشنهادی | دوطرفه، قابل استفاده برای همه Workerها | توافق درباره جزئیات معاملات |
@@ -218,3 +218,11 @@ Bot-Arbitrage/
 - **Changes:** ROADMAP.md discovery record only. No source code, ABI or secrets added.
 - **Offline tests:** not run. **VPS by owner:** not run. **Trades:** not authorized.
 - **Status:** SaucerSwap design discovery; technical validation and owner decisions pending. **Next:** obtain owner choices, finish contract/ABI/HTS verification, then request explicit implementation authorization.
+
+### 2026-12-08 — تأیید مالک و بررسی طراحی SaucerSwap
+
+- **تصمیم‌های تأییدشده مالک:** در HashPack موجودی معاملاتی HBAR بومی است. پروتکل SaucerSwap V1 و RouterV3 شبکه اصلی با شناسه `0.0.3045981` انتخاب شدند. جفت اولیه HBAR/USDC و جفت داخلی استخر WHBAR/USDC است. استخر ثابت را مالک تعیین می‌کند. تبدیل HBAR در مسیر مبادله بر عهده Router سازگار است. اعطای Allowance مستقیم از والت به قرارداد WHBAR ممنوع است. قابلیت افزودن SaucerSwap V2 در آینده حفظ شود و پروتکل SaucerSwap V3 خارج از دامنه فعلی است. مرجع تأیید مالک [بخش ۴ گفتگوی آغاز بررسی SaucerSwap](chatgpt-conversation://6b1630e2-8144-83eb-af4f-30eda3ad9fb2).
+- **USDC و استخر، یافته فنی در 2026-12-08:** [Circle](https://www.circle.com/multi-chain-usdc/hedera) شناسه USDC بومی Hedera را `0.0.456858` اعلام می‌کند. [فهرست رسمی استخرهای V1](https://api.saucerswap.finance/pools) با [طرح داده مستند](https://docs.saucerswap.finance/developers/v1/liquidity/fetch-all-pools.md) استخر `0.0.1462797` و توکن LP `0.0.1462798` را برای USDC با ۶ رقم اعشار و WHBAR `0.0.1456986` با ۸ رقم اعشار نشان می‌دهد. [GeckoTerminal](https://www.geckoterminal.com/hedera-hashgraph/pools/0xdb34c1ef944883f0e5a2fc18b6c1978b088bd31d) آدرس EVM استخر را `0xdb34c1ef944883f0e5a2fc18b6c1978b088bd31d` گزارش می‌کند که با مخزن پیشین سازگار است. استفاده از این توکن و استخر ثابت مشخص در Bot-Arbitrage نیازمند تأیید مالک است.
+- **Router و ABI، یافته فنی در 2026-12-08:** [فهرست استقرار](https://docs.saucerswap.finance/developers/contracts) `0.0.3045981` را Router فعلی V1 معرفی می‌کند. برای خرید مقدار ثابت HBAR، ABI مستند `swapTokensForExactETH(uint256,uint256,address[],address,uint256)` با مسیر USDC→WHBAR است و Router به گیرنده HBAR بومی می‌پردازد. برای فروش مقدار ثابت HBAR، `swapExactETHForTokens(uint256,address[],address,uint256)` تابع payable با مسیر WHBAR→USDC است. هر دو `uint256[]` برمی‌گردانند. برای قیمت حجم ثابت به‌ترتیب `getAmountsIn(uint256,address[])` و `getAmountsOut(uint256,address[])` مستندند. خرید به Allowance توکن USDC برای Router نیاز دارد و دریافت USDC به association حساب مقصد نیاز دارد. منابع [خرید HBAR](https://docs.saucerswap.finance/developers/v1/swap/swap-tokens-for-hbar.md)، [فروش HBAR](https://docs.saucerswap.finance/developers/v1/swap/swap-hbar-for-tokens.md)، [Quote](https://docs.saucerswap.finance/developers/v1/swap/swap-quote.md) و [هشدار WHBAR](https://docs.saucerswap.finance/developers/whbar/overview.md).
+- **محدوده و نتیجه:** فقط ROADMAP.md. صحت امضاهای توابع موردنیاز و سازگاری HBAR در سطح مستندات رسمی مشخص شد. ABI کامل متناظر با بایت‌کد مستقر و تطبیق مستقل EVM/شناسه استخر از اکسپلورر تأیید نشد. خواندن فراداده عمومی Mirror Node با 403 مواجه شد؛ هیچ فراخوانی RPC، تست داخلی، بررسی عملی VPS یا تراکنش اجرا نشد.
+- **موارد باز و اقدام بعد:** تأیید شناسه توکن و استخر ثابت، نوع کلید و مسیر امضا برای HashPack، سیاست Allowance و association، سقف slippage و deadline، سیاست تخمین هزینه و ذخیره HBAR، پیگیری نتیجه نامشخص پس از ۳۰ ثانیه و دامنه بررسی دستی مالک روی VPS. قرارداد لاگ هر Worker طبق بخش 4.2 مبناست؛ جزئیات INFO و DEBUG در طراحی تکمیل شود. اجرای Normal و شروع پیاده‌سازی نیازمند تأیید جداگانه است.
