@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 
-def worker_logging(worker, directory="logs", level="INFO"):
+def worker_logging(worker, directory="logs", level="INFO", *, chain_id=295):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", worker) or level not in {"INFO", "DEBUG"}:
         raise ValueError("invalid Worker logging configuration")
     folder = Path(directory).resolve() / worker
@@ -31,5 +31,5 @@ def worker_logging(worker, directory="logs", level="INFO"):
                                 backupCount=0, encoding="utf-8")
     trade.setFormatter(logging.Formatter("[%(asctime)s] [%(worker)s] %(message)s"))
     trades.addHandler(trade)
-    return (logging.LoggerAdapter(logger, {"worker": worker, "chain_id": 295}),
+    return (logging.LoggerAdapter(logger, {"worker": worker, "chain_id": chain_id}),
             logging.LoggerAdapter(trades, {"worker": worker}))

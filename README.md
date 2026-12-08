@@ -50,3 +50,33 @@ Relay را گزارش می‌کند. خروجی در `logs/HBAR/` ذخیره م�
 برای بررسی مستقل ABI و هش بایت‌کد مستقر، انواع کلید عمومی، Association و
 هزینه‌های HTS، مراحل گزارش [SAUCERSWAP-CORR-001](project/evidence/saucerswap/SAUCERSWAP-CORR-001.md)
 را دنبال کنید. برای ابزار تشخیص هیچ کلید خصوصی لازم نیست.
+
+## Worker متیس و بررسی NetSwap
+
+بررسی VPS طبق تصمیم مالک پس از پایان همه مراحل توسعه انجام می‌شود. برای
+NetSwap، شناسه و بایت‌کد مستقر Router، Factory، استخر و دو توکن باید از مرجع
+مستقل بررسی شوند. نشانی قبلی استخر فعلاً نامزد است. قالب فایل شواهد و منابع
+در [گزارش NETSWAP-IMPL-001](project/evidence/netswap/NETSWAP-IMPL-001.md)
+آمده است.
+
+پس از آماده شدن شواهد، `METIS_RPC_URL`، `METIS_ACCOUNT_ADDRESS` و
+`METIS_DEPLOYMENT_FILE` را در `.env` تنظیم کنید. نشانی والت عمومی است.
+بررسی فقط‌خواندنی کلید خصوصی نمی‌خواهد.
+
+```sh
+.venv/bin/python -m tools.check_netswap
+.venv/bin/python -m main_bot --settings hbar.json --metis-settings metis.json
+```
+
+برای اجرای مستقل متیس گزینهٔ `--metis-only` را بدهید. تنظیمات نمونهٔ
+`metis.json`:
+
+```json
+{"amount":"50","profit_threshold":"0.15","interval":10,"enabled":true,"log_level":"INFO","mode":"Simulation"}
+```
+
+تغییر فایل فقط با `kill -HUP <worker-pid>` اعمال می‌شود. مقدار، آستانه سود،
+فاصله بررسی، وضعیت فعال، سطح لاگ و Simulation قابل RELOAD هستند. RPC، والت،
+شواهد استقرار و کلید نیاز به راه‌اندازی دوباره دارند. Normal برای متیس
+پذیرفته نمی‌شود. گزارش‌ها در `logs/METIS/` هستند. تخمین L2 در ابزار تشخیص
+شامل هزینهٔ L1 نیست.

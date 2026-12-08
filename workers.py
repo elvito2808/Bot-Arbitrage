@@ -38,13 +38,16 @@ class HbarWorker:
         self._queued = None
         self._lock = RLock()
 
+    def _pending(self):
+        return self.native and self.native.pending()
+
     def control(self, command, changes):
         """Apply an explicit RELOAD, or defer it while a transaction is unresolved."""
         if command != "RELOAD" or not isinstance(changes, dict) or set(changes) - RELOADABLE:
             raise ValueError("invalid RELOAD or restart-only setting")
         with self._lock:
             candidate, mode = self._candidate(changes)
-            if self.native and self.native.pending():
+            if self._pending():
                 self._queued = dict(changes)
                 return "DEFERRED"
             self._apply(candidate, mode)
@@ -94,7 +97,7 @@ class HbarWorker:
 
     def tick(self):
         with self._lock:
-            if self.native and self.native.pending():
+            if self._pending():
                 result = self.native.reconcile()
                 if result and result.status != Status.UNKNOWN:
                     self._refresh()
@@ -110,6 +113,9 @@ class HbarWorker:
                 self._connected = False
                 raise
 
+    def _market_for(self, quote):
+        return self.market_quote(quote.hbar_units) if self.market_quote else None
+
     def _cycle(self):
         if not self._connected:
             self.dex.connect()
@@ -122,7 +128,7 @@ class HbarWorker:
             self.logger.info("Quote cycle started (%s)", self.mode)
         try:
             quote = self.dex.quote()
-            market = self.market_quote(quote.hbar_units) if self.market_quote else None
+            market = self._market_for(quote)
             opportunities = self._evaluate(quote, market)
             if self.logger:
                 self.logger.info("Fee-aware opportunities: %s", opportunities or "none")

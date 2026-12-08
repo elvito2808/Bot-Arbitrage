@@ -1,0 +1,17 @@
+{
+  "factory": [[], ["address"]],
+  "Metis": [[], ["address"]],
+  "getPair": [["address", "address"], ["address"]],
+  "feeRate": [[], ["uint256"]],
+  "token0": [[], ["address"]],
+  "token1": [[], ["address"]],
+  "getReserves": [[], ["uint112", "uint112", "uint32"]],
+  "decimals": [[], ["uint8"]],
+  "balanceOf": [["address"], ["uint256"]],
+  "allowance": [["address", "address"], ["uint256"]],
+  "approve": [["address", "uint256"], ["bool"]],
+  "getAmountsIn": [["uint256", "address[]"], ["uint256[]"]],
+  "getAmountsOut": [["uint256", "address[]"], ["uint256[]"]],
+  "swapTokensForExactMetis": [["uint256", "uint256", "address[]", "address", "uint256"], ["uint256[]"]],
+  "swapExactMetisForTokens": [["uint256", "address[]", "address", "uint256"], ["uint256[]"]]
+}

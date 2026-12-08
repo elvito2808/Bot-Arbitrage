@@ -1,0 +1,267 @@
+"""Fee planning, local EVM signing and durable reconciliation for injected transports.
+
+The operator entry points have no transaction transport or signing path.
+"""
+
+from contextlib import closing
+from dataclasses import asdict, dataclass
+from decimal import Decimal
+from hashlib import sha256
+import json
+from math import isfinite
+import os
+import sqlite3
+from threading import Lock
+from typing import Protocol
+
+from eth_account import Account
+from eth_utils import to_checksum_address
+
+from dex.saucerswap.config import address, atomic
+from dex.saucerswap.execution import Status
+from dex.saucerswap.opportunity import MarketQuote
+from dex.saucerswap.rpc import RpcError
+
+from .client import Intent, calldata
+from .config import CHAIN_ID, M_USDT, ROUTER, STABLE_SCALE, native_units
+
+
+@dataclass(frozen=True)
+class Fee:
+    gas: int
+    gas_price: int
+    l1_estimate: int
+    l1_maximum: int | None
+    intent_hash: str
+    block_hash: str
+
+    @property
+    def maximum(self):
+        return self.gas * self.gas_price + self.l1_maximum
+
+
+@dataclass(frozen=True)
+class Plan:
+    steps: tuple
+    maximum: int
+    profit: Decimal
+    expires: float
+
+
+def intent_hash(intent, wallet, nonce):
+    data = asdict(intent) | {"data": intent.data.hex(), "wallet": wallet, "nonce": nonce, "chain": CHAIN_ID}
+    return sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def plan_trade(dex, side, quote, wallet, balances, market, estimate, nonce, *, prior_fees=0):
+    intent = dex.prepare(side, quote, wallet)
+    if type(nonce) is not int or not 0 <= nonce < 2**64 - 2:
+        raise RpcError("invalid native nonce")
+    if any(type(value) is not int or value < 0 for value in (balances.native, balances.stable, balances.allowance)):
+        raise RpcError("invalid balances or allowance")
+    cap = atomic(dex.settings.allowance_cap, STABLE_SCALE)
+    intents = [intent]
+    if side == "BUY":
+        if intent.limit > min(cap, balances.stable) or balances.allowance > cap:
+            raise RpcError("USDT balance or bounded allowance policy prevents buy")
+        if balances.allowance < intent.limit:
+            approval = Intent("APPROVE", M_USDT, calldata("approve", ROUTER, intent.limit),
+                              0, intent.limit, intent.deadline)
+            intents.insert(0, approval)
+    fees = []
+    fee_cap = native_units(dex.settings.fee_cap)
+    for index, step in enumerate(intents):
+        step_nonce = nonce + index
+        fee = estimate(step, wallet, step_nonce, quote)
+        if (not isinstance(fee, Fee) or fee.intent_hash != intent_hash(step, wallet, step_nonce)
+                or fee.block_hash != quote.block_hash
+                or any(type(value) is not int for value in (fee.gas, fee.gas_price, fee.l1_estimate, fee.l1_maximum))
+                or fee.gas < 21000 or fee.gas_price <= 0 or not 0 <= fee.l1_estimate <= fee.l1_maximum
+                or not 0 < fee.maximum <= fee_cap):
+            raise RpcError("complete bounded L2 and L1 fees unavailable or above cap")
+        fees.append(fee)
+    maximum = sum(fee.maximum for fee in fees)
+    if balances.native < intent.value + native_units(dex.settings.reserve) + maximum:
+        raise RpcError("insufficient METIS after principal, fee bounds and reserve")
+    if (not isinstance(market, MarketQuote) or market.hbar_units != quote.amount
+            or not isfinite(market.expires) or dex.clock() >= min(quote.expires, market.expires)):
+        raise RpcError("fresh full-volume opposing market quote unavailable")
+    amounts = (market.buy_total, market.sell_total, market.buy_fee, market.sell_fee)
+    if (any(not isinstance(value, Decimal) or not value.is_finite() or value < 0 for value in amounts)
+            or min(market.buy_total, market.sell_total) <= 0 or market.sell_fee >= market.sell_total):
+        raise RpcError("invalid opposing market totals or fees")
+    stable_limit = Decimal(intent.limit) / STABLE_SCALE
+    network = Decimal(quote.stable_fee(maximum + prior_fees)) / STABLE_SCALE
+    profit = (market.sell_total - market.sell_fee - stable_limit if side == "BUY"
+              else stable_limit - market.buy_total - market.buy_fee) - network
+    dex.require_current(quote, intent)
+    if dex.logger:
+        dex.logger.debug("%s execution gas and L1 bounds %s; network m.USDT=%s; profit=%s",
+                         side, [(fee.gas * fee.gas_price, fee.l1_estimate, fee.l1_maximum)
+                                for fee in fees], network, profit)
+    return Plan(tuple(zip(intents, fees)), maximum, profit, min(quote.expires, market.expires))
+
+
+def sign_intent(intent, fee, wallet, nonce, load_key):
+    """Sign the exact preflighted legacy EIP-155 transaction."""
+    if fee.intent_hash != intent_hash(intent, wallet, nonce):
+        raise RpcError("transaction differs from fee-checked intent")
+    try:
+        account = Account.from_key(load_key())
+        if address(account.address) != wallet:
+            raise ValueError
+        signed = account.sign_transaction({
+            "chainId": CHAIN_ID, "nonce": nonce, "to": to_checksum_address(intent.target),
+            "value": intent.value, "data": intent.data, "gas": fee.gas, "gasPrice": fee.gas_price,
+        })
+    except Exception:
+        raise RpcError("local METIS key loading, matching or signing failed") from None
+    return "0x" + signed.hash.hex(), bytes(signed.raw_transaction)
+
+
+@dataclass(frozen=True)
+class Receipt:
+    hash: str
+    nonce: int
+    sender: str
+    target: str
+    status: Status
+    canonical: bool
+    fee: int
+    chain_id: int = CHAIN_ID
+
+
+class Journal:
+    """Archive intent and signed hash before the transport is called."""
+
+    def __init__(self, path):
+        self.path = path
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS netswap (
+                hash TEXT PRIMARY KEY, wallet TEXT NOT NULL, nonce TEXT NOT NULL,
+                intent TEXT NOT NULL, state TEXT NOT NULL, UNIQUE(wallet, nonce))""")
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS netswap_unresolved
+                ON netswap(wallet) WHERE state = 'UNKNOWN'""")
+
+    def begin(self, tx_hash, wallet, nonce, intent, fee):
+        payload = asdict(intent) | {"data": intent.data.hex(), "max_fee": fee.maximum}
+        try:
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute("INSERT INTO netswap VALUES (?, ?, ?, ?, 'UNKNOWN')",
+                           (tx_hash, wallet, str(nonce), json.dumps(payload)))
+        except sqlite3.IntegrityError:
+            raise RpcError("METIS transaction or nonce already used or unresolved") from None
+
+    def pending(self, wallet):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("SELECT hash, nonce, intent FROM netswap WHERE wallet = ? AND state = 'UNKNOWN'",
+                             (wallet,)).fetchone()
+        return (row[0], int(row[1]), json.loads(row[2])) if row else None
+
+    def settle(self, wallet, tx_hash, status):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE netswap SET state = ? WHERE wallet = ? AND hash = ? AND state = 'UNKNOWN'",
+                       (status, wallet, tx_hash))
+
+
+class ReservationPort(Protocol):
+    def available(self, side: str, amount: int) -> bool: ...
+    def reserve(self, transaction_hash: str, side: str, amount: int) -> bool: ...
+    def release(self, transaction_hash: str) -> None: ...
+
+
+class Execution:
+    """Offline-tested lifecycle with injected market, fee, reservation and EVM ports."""
+
+    def __init__(self, dex, wallet, journal, port, market, reservations, *, load_key=None, authorize=None, trades=None):
+        self.dex, self.wallet, self.journal = dex, address(wallet), journal
+        self.port, self.market, self.reservations = port, market, reservations
+        self.trades = trades
+        self._authorize = authorize
+        self._key = load_key or (lambda: os.environ["METIS_PRIVATE_KEY"])
+        self._lock = Lock()
+
+    def pending(self):
+        return self.journal.pending(self.wallet)
+
+    def reconcile(self):
+        pending = self.pending()
+        if pending is None:
+            return None
+        tx_hash, nonce, intent = pending
+        try:
+            result = self.port.receipt(tx_hash, self.dex.settings.receipt_timeout)
+        except (TimeoutError, RpcError, OSError):
+            result = None
+        if (not isinstance(result, Receipt) or result.hash != tx_hash or result.sender != self.wallet
+                or result.target != intent["target"] or type(result.nonce) is not int or result.nonce != nonce
+                or result.chain_id != CHAIN_ID or result.canonical is not True
+                or result.status not in (Status.SUCCESS, Status.FAILED)
+                or type(result.fee) is not int or not 0 <= result.fee <= intent["max_fee"]):
+            if self.dex.logger:
+                self.dex.logger.info("METIS %s UNKNOWN", tx_hash)
+            return Status.UNKNOWN
+        # Release must be idempotent. Persisting terminal state follows release
+        # so a crash can retry the release while the journal still blocks sends.
+        self.reservations.release(tx_hash)
+        self.journal.settle(self.wallet, tx_hash, result.status)
+        if self.trades:
+            self.trades.info("METIS %s %s fee_wei=%d", tx_hash, result.status, result.fee)
+        self.dex.balances(self.wallet)
+        return result
+
+    def attempt(self, side):
+        with self._lock:
+            if self.pending():
+                return self.reconcile()
+            return self._attempt(side)
+
+    def _require_authorized(self):
+        if self._authorize is None or self._authorize() is not True:
+            raise RpcError("METIS execution is disabled")
+
+    def _attempt(self, side):
+        self._require_authorized()
+        spent, approval_sent = 0, False
+        while True:
+            quote = self.dex.quote()
+            if self.market is None or self.reservations is None or not self.reservations.available(side, quote.amount):
+                raise RpcError("shared market or reservation data unavailable")
+            balance = self.dex.balances(self.wallet, quote.block)
+            nonce = self.port.nonce(self.wallet, quote)
+            plan = plan_trade(self.dex, side, quote, self.wallet, balance, self.market(quote.amount),
+                              self.port.estimate, nonce, prior_fees=spent)
+            if plan.profit <= self.dex.settings.profit_threshold:
+                raise RpcError("profit is not strictly above the Worker threshold")
+            intent, fee = plan.steps[0]
+            if approval_sent and intent.operation == "APPROVE":
+                raise RpcError("confirmed allowance is not reflected in the refreshed snapshot")
+            self.dex.require_current(quote, intent)
+            self._require_authorized()
+            tx_hash, packet = sign_intent(intent, fee, self.wallet, nonce, self._key)
+            self.dex.require_current(quote, intent)
+            if self.dex.clock() >= plan.expires:
+                raise RpcError("market opportunity expired before submission")
+            self._require_authorized()
+            if not self.reservations.reserve(tx_hash, side, quote.amount):
+                raise RpcError("shared balance reservation rejected")
+            try:
+                self.journal.begin(tx_hash, self.wallet, nonce, intent, fee)
+            except Exception:
+                # A concurrent attempt with the same hash can own the reservation.
+                pending = self.pending()
+                if pending is None or pending[0] != tx_hash:
+                    self.reservations.release(tx_hash)
+                raise
+            if self.dex.logger:
+                self.dex.logger.info("METIS %s transaction %s", intent.operation, tx_hash)
+            try:
+                self.port.submit(packet)
+            except Exception:
+                if self.dex.logger:
+                    self.dex.logger.warning("METIS %s submission uncertain", tx_hash)
+            result = self.reconcile()
+            if intent.operation != "APPROVE" or not isinstance(result, Receipt) or result.status != Status.SUCCESS:
+                return result
+            approval_sent = True
+            spent += result.fee

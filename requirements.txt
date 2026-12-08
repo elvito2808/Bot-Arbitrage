@@ -2,3 +2,4 @@ eth-abi==5.2.0
 hiero-sdk-python==0.3.0
 pycryptodome==3.24.1
 python-dotenv==1.2.4
+eth-account==0.13.7
