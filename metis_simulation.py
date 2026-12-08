@@ -10,6 +10,7 @@ from dex.saucerswap.config import atomic
 from dex.saucerswap.rpc import RpcError
 from hbar_simulation import IntegratedSimulationWorker
 from kucoin.transport import Unavailable
+from network_read import read_budget
 
 
 class IntegratedMetisWorker(IntegratedSimulationWorker):
@@ -102,8 +103,10 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         observed_cost = bounded_cost = ZERO
         maximum = 0
         bound_available = fees is not None or not self.public_observation
-        estimate, complete = (self._network_estimate(quote, intent, approval, not buy or balance is not None)
-                              if fees is None else (None, False))
+        estimate, complete = None, False
+        if fees is None:
+            with read_budget(min(1.2, max(0, quote.expires - self.clock() - 0.5))):
+                estimate, complete = self._network_estimate(quote, intent, approval, not buy or balance is not None)
         if complete:
             observed_cost = Decimal(quote.stable_fee(estimate)) / STABLE_SCALE
             evidence = Evidence.INDICATIVE

@@ -4,16 +4,20 @@ from base64 import b64decode
 import json
 import re
 from urllib.parse import urlencode
-from urllib.request import Request, build_opener
+from http.client import HTTPException
+from urllib.request import Request
+
+from network_read import ReadRequests
 
 from .config import CHAIN_ID, address, long_zero
 from .evidence import ContractRecord, DeploymentEvidence, runtime_hash
-from .rpc import NoRedirect, RpcError
+from .rpc import RpcError, failure_reason, https_opener
 
 
 class PublicMirror:
-    def __init__(self):
-        self._open = build_opener(NoRedirect()).open
+    def __init__(self, *, ipv4=False):
+        self._open = https_opener(ipv4).open
+        self._requests = ReadRequests()
 
     def _get(self, path):
         return self._json(path)
@@ -21,16 +25,19 @@ class PublicMirror:
     def _json(self, path, *, data=None):
         url = "https://mainnet-public.mirrornode.hedera.com/api/v1/" + path
         request = url if data is None else Request(url, data=data, headers={"Content-Type": "application/protobuf"})
-        try:
-            with self._open(request, timeout=5) as response:
+        def exchange(timeout):
+            with self._open(request, timeout=timeout) as response:
                 body = response.read(2**20 + 1)
             if len(body) <= 2**20:
                 result = json.loads(body)
                 if isinstance(result, dict):
                     return result
-        except (OSError, ValueError):
-            pass
-        raise RpcError("Hedera public Mirror Node observation unavailable")
+            raise ValueError
+
+        try:
+            return self._requests.call(exchange, 5)
+        except (OSError, HTTPException, ValueError) as error:
+            raise RpcError(f"Hedera Mirror Node: {failure_reason(error)}") from None
 
     def _contract(self, entity_id):
         long_zero(entity_id)

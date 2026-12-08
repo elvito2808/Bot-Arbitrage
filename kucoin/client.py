@@ -12,6 +12,8 @@ import websocket
 
 from arbitrage import BalanceSnapshot
 from dex.saucerswap.opportunity import MarketQuote
+from network_read import ReadRequests, read_budget
+
 from dex.saucerswap.rpc import RpcError
 
 from .config import SYMBOLS, TOPIC, Settings
@@ -231,6 +233,7 @@ class KuCoin:
         self._refreshing = False
         self._available = None
         self._feed_lock = Lock()
+        self._ws_connect = ReadRequests()
 
     def symbol(self, name):
         with self._lock:
@@ -400,7 +403,10 @@ class KuCoin:
         while not stop.is_set():
             started = self.clock()
             try:
-                self._session(stop, logger, symbols=symbols)
+                with read_budget(float("inf"), stop):
+                    self._session(stop, logger, symbols=symbols)
+            except InterruptedError:
+                return
             except Exception:
                 if logger:
                     logger.warning("KuCoin public feed unavailable; REST fallback remains eligible")
@@ -424,7 +430,10 @@ class KuCoin:
         except (KeyError, TypeError, ValueError, StopIteration):
             raise Unavailable("Classic Spot token response invalid") from None
         identity = uuid4().hex
-        sock = self.ws(endpoint, token, identity, self.settings)
+        sock = self._ws_connect.call(
+            lambda _: self.ws(endpoint, token, identity, self.settings), self.settings.timeout,
+            discard=lambda channel: channel.close(timeout=1),
+        )
         try:
             self._stream(sock, identity, interval, timeout, stop, logger, symbols=symbols)
         finally:

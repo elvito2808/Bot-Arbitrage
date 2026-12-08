@@ -7,7 +7,8 @@ from arbitrage import BalanceSnapshot, Evidence, Leg, Result, ZERO, evaluate
 from dex.saucerswap.config import HBAR_SCALE, USDC_SCALE, atomic
 from dex.saucerswap.execution import Fee
 from dex.saucerswap.native import prerequisite_fee_estimate
-from dex.saucerswap.rpc import RpcError
+from dex.saucerswap.rpc import RpcError, TransportError
+from network_read import read_budget
 from execution_model import Policy
 from kucoin.client import FeePolicy, UnverifiedFeeTax, bounded_side
 from kucoin.transport import Unavailable
@@ -130,16 +131,20 @@ class IntegratedSimulationWorker(HbarWorker):
             self._connected = False
             self._snapshots.pop(self.venue, None)
             try:
-                values = self._read_dex_balance()
+                with read_budget(3):
+                    values = self._read_dex_balance()
                 self._snapshots[self.venue] = BalanceSnapshot(values, self.clock(), self._balance_due)
-            except (RpcError, Unavailable, OSError, ValueError):
+            except (RpcError, Unavailable, OSError, ValueError) as error:
+                self._balance_due = start + min(self.dex.settings.interval, self.dex.settings.balance_interval)
                 if self.logger:
-                    self.logger.warning("%s available balance refresh failed", self.venue)
+                    detail = str(error) if isinstance(error, TransportError) else "read or validation failed"
+                    self.logger.warning("%s available balance refresh failed (%s)", self.venue, detail)
         if self.private_balances:
             self._snapshots.pop(CEX, None)
             try:
                 if hasattr(self.market, "available_snapshot"):
-                    frame = self.market.available_snapshot()
+                    with read_budget(2):
+                        frame = self.market.available_snapshot()
                 else:
                     frame = self._legacy_balance_snapshot()
                 if frame is not None:
@@ -184,7 +189,8 @@ class IntegratedSimulationWorker(HbarWorker):
         unknown_tax = False
         if self.observe_account_fees and not known_policy:
             try:
-                settings = replace(settings, fee=self.market.taker_rate(self.symbol, side))
+                with read_budget(0.6):
+                    settings = replace(settings, fee=self.market.taker_rate(self.symbol, side))
                 account_rate = True
             except UnverifiedFeeTax:
                 unknown_tax = True
@@ -235,13 +241,15 @@ class IntegratedSimulationWorker(HbarWorker):
         try:
             self._refresh_periodic()
             try:
-                if not self._connected:
-                    self.dex.connect()
-                    self._connected = True
-                quote = self._read_quote()
-            except (RpcError, OSError, ValueError):
+                with read_budget(self.dex.settings.quote_validity):
+                    if not self._connected:
+                        self.dex.connect()
+                        self._connected = True
+                    quote = self._read_quote()
+            except (RpcError, OSError, ValueError) as error:
                 self._connected = False
-                reasons.append(f"{self.venue} quote unavailable")
+                detail = str(error) if isinstance(error, TransportError) else "read or validation failed"
+                reasons.append(f"{self.venue} quote unavailable ({detail})")
             if quote is not None:
                 try:
                     metadata = self.market.symbol(self.symbol)
@@ -312,30 +320,33 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
     def _read_dex_balance(self):
         self._relationship = None
         self._hts_empty = False
-        if getattr(self.dex, "mirror", None) is not None:
-            try:
-                self._relationship = self.dex.mirror.relationship(self.wallet, self.dex.deployment.usdc)
-            except RpcError:
-                if self.logger:
-                    self.logger.warning("Hedera USDC relationship observation unavailable")
-            else:
-                if self.logger:
-                    self.logger.info("Hedera USDC wallet relationship=%s", self._relationship)
-            if self.public_fee_estimates:
-                try:
-                    schedules = [self.dex.mirror.token_fee_schedule_present(token)
-                                 for token in (self.dex.deployment.usdc, self.dex.deployment.whbar)]
-                    self._hts_empty = all(present is False for present in schedules)
-                except RpcError:
-                    if self.logger:
-                        self.logger.warning("Hedera HTS schedule observation unavailable")
-        # Revalidate the network before accepting a periodic balance snapshot.
         self.dex.connect()
         self._connected = True
         balance = self.dex.balances(self.wallet)
         self._dex_balance = balance
+        if getattr(self.dex, "mirror", None) is not None:
+            with read_budget(1.5):
+                self._refresh_hts()
         return {"HBAR": Decimal(balance.hbar_units) / HBAR_SCALE,
                 "USDC": Decimal(balance.usdc_units) / USDC_SCALE}
+
+    def _refresh_hts(self):
+        try:
+            self._relationship = self.dex.mirror.relationship(self.wallet, self.dex.deployment.usdc)
+        except RpcError:
+            if self.logger:
+                self.logger.warning("Hedera USDC relationship observation unavailable")
+        else:
+            if self.logger:
+                self.logger.info("Hedera USDC wallet relationship=%s", self._relationship)
+        if self.public_fee_estimates:
+            try:
+                schedules = [self.dex.mirror.token_fee_schedule_present(token)
+                             for token in (self.dex.deployment.usdc, self.dex.deployment.whbar)]
+                self._hts_empty = all(present is False for present in schedules)
+            except RpcError:
+                if self.logger:
+                    self.logger.warning("Hedera HTS schedule observation unavailable")
 
     def _full_native(self, quote, swap, need_approval, balance_known):
         if self.native_costs is None or not balance_known:
@@ -426,9 +437,10 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
             estimated = None
             if self.relay_fee_diagnostic:
                 try:
-                    estimated = self.dex.estimate_relay_fee(
-                        swap, quote, enforce_policy=not self.public_fee_estimates
-                    )
+                    with read_budget(min(0.8, max(0, quote.expires - self.clock() - 0.5))):
+                        estimated = self.dex.estimate_relay_fee(
+                            swap, quote, enforce_policy=not self.public_fee_estimates
+                        )
                 except (RpcError, OSError):
                     pass
             maximum = None
@@ -439,7 +451,8 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
             if need_approval:
                 funding_unknown.append("bounded approval required; cost unknown")
             if self.public_fee_estimates:
-                prerequisites, prerequisites_complete = self._estimate_prerequisites(swap, need_approval, balance)
+                with read_budget(min(0.8, max(0, quote.expires - self.clock() - 0.5))):
+                    prerequisites, prerequisites_complete = self._estimate_prerequisites(swap, need_approval, balance)
                 estimated_total = (estimated or 0) + prerequisites
                 if estimated is not None and estimated > atomic(self.dex.settings.fee_cap, HBAR_SCALE):
                     blocks.append("relay gas estimate exceeds the native fee cap")
