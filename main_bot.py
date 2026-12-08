@@ -32,10 +32,13 @@ def _ipv4_options(name):
     return {"ipv4": True} if value == "1" else {}
 
 
-def _metis_worker(logger):
+def _metis_worker(logger, *, trace_logger=None):
     manifest = os.getenv("METIS_DEPLOYMENT_FILE")
     deployment = Deployment(**json.loads(Path(manifest).read_text())) if manifest else None
-    dex = NetSwap(ReadOnlyRpc(os.getenv("METIS_RPC_URL", ""), **_ipv4_options("METIS_RPC_IPV4")), deployment, logger=logger)
+    options = _ipv4_options("METIS_RPC_IPV4")
+    if trace_logger is not None:
+        options["trace_logger"] = trace_logger
+    dex = NetSwap(ReadOnlyRpc(os.getenv("METIS_RPC_URL", ""), **options), deployment, logger=logger)
     return MetisWorker(dex, os.getenv("METIS_ACCOUNT_ADDRESS", ""), logger=logger)
 
 

@@ -50,6 +50,17 @@ cp -n examples/metis.json metis.json
 .venv/bin/python -m tools.check_netswap --rpc-only
 ```
 
+برای تشخیص تأخیر، با `--trace-rpc` زمان مراحل را در کنسول و لاگ Worker ببینید.
+
+```sh
+.venv/bin/python -m tools.check_saucerswap --rpc-only --trace-rpc
+.venv/bin/python -m tools.check_netswap --rpc-only --trace-rpc
+```
+
+ردیابی نام مرحله و زمان را گزارش می‌کند. در صورت استفاده از پراکسی HTTPS،
+زمان ایجاد تونل و TLS از زمان درخواست و انتظار سرآیند جدا می‌شود. در اتصال
+بازیافتی ممکن است DNS و TCP دوباره لازم نباشند.
+
 اگر اتصال Hedera ناموفق بود، نتیجهٔ پیش‌فرض و اجرای موقت با
 `HEDERA_RPC_IPV4=1 .venv/bin/python -m tools.check_saucerswap --rpc-only` را
 مقایسه کنید. `METIS_RPC_IPV4` و `HEDERA_MIRROR_IPV4` گزینه‌های مستقل‌اند.

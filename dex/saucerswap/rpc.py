@@ -1,11 +1,13 @@
 """Read-only JSON-RPC transport and source-derived ABI encoding."""
 
+from contextvars import ContextVar
 import json
 import logging
 from pathlib import Path
 from http.client import HTTPException, HTTPSConnection
 import socket
 import ssl
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, build_opener
 
@@ -85,38 +87,96 @@ def failure_reason(error):
     return "invalid response"
 
 
-class IPv4PoolConnection(PoolHTTPSConnection):
+_rpc_trace = ContextVar("rpc_trace", default=None)
+
+
+class RpcTrace:
+    def __init__(self, logger, operation):
+        self.logger = logger
+        self.operation = operation
+        self.started = monotonic()
+        self.current = None
+        self.stage_started = self.started
+
+    def stage(self, name):
+        now = monotonic()
+        if self.current:
+            self.logger.info("RPC trace %s %s completed in %.3fs", self.operation, self.current, now - self.stage_started)
+        self.current = name
+        self.stage_started = now
+        self.logger.info("RPC trace %s %s started", self.operation, name)
+
+    def finish(self, outcome):
+        now = monotonic()
+        self.logger.info("RPC trace %s %s phase=%s phase_seconds=%.3f total_seconds=%.3f",
+                         self.operation, outcome, self.current, now - self.stage_started, now - self.started)
+
+
+class TracedPoolConnection(PoolHTTPSConnection):
+    ipv4 = False
+
     def _new_conn(self):
-        sock = dial(self.host, self.port, self.timeout, ipv4=True)
+        trace = _rpc_trace.get()
+        if trace is None and not self.ipv4:
+            return super()._new_conn()
+        sock = dial(self.host, self.port, self.timeout, ipv4=self.ipv4, trace=trace)
         try:
             for option in self.socket_options or ():
                 sock.setsockopt(*option)
         except OSError:
             sock.close()
             raise
+        if trace:
+            trace.stage("tls_or_proxy_tunnel")
         return sock
+
+    def _tunnel(self):
+        trace = _rpc_trace.get()
+        if trace:
+            trace.stage("proxy_connect")
+        super()._tunnel()
+        if trace:
+            trace.stage("tls")
+
+    def connect(self):
+        super().connect()
+        trace = _rpc_trace.get()
+        if trace:
+            trace.stage("http_request_and_headers")
+
+
+class IPv4PoolConnection(TracedPoolConnection):
+    ipv4 = True
+
+
+class TracedPool(HTTPSConnectionPool):
+    ConnectionCls = TracedPoolConnection
 
 
 class IPv4Pool(HTTPSConnectionPool):
     ConnectionCls = IPv4PoolConnection
 
 
-class IPv4Adapter(HTTPAdapter):
+class RpcAdapter(HTTPAdapter):
+    def __init__(self, ipv4):
+        self.https_pool = IPv4Pool if ipv4 else TracedPool
+        super().__init__()
+
     def init_poolmanager(self, *args, **kwargs):
         super().init_poolmanager(*args, **kwargs)
-        self.poolmanager.pool_classes_by_scheme = self.poolmanager.pool_classes_by_scheme | {"https": IPv4Pool}
+        self.poolmanager.pool_classes_by_scheme = self.poolmanager.pool_classes_by_scheme | {"https": self.https_pool}
 
     def proxy_manager_for(self, *args, **kwargs):
         manager = super().proxy_manager_for(*args, **kwargs)
-        manager.pool_classes_by_scheme = manager.pool_classes_by_scheme | {"https": IPv4Pool}
+        manager.pool_classes_by_scheme = manager.pool_classes_by_scheme | {"https": self.https_pool}
         return manager
 
 
 class RpcSession(requests.Session):
-    def __init__(self, ipv4):
+    def __init__(self, ipv4, trace_enabled):
         super().__init__()
-        if ipv4:
-            self.mount("https://", IPv4Adapter())
+        if ipv4 or trace_enabled:
+            self.mount("https://", RpcAdapter(ipv4))
         self.timeout = 5
         self.request_ids = ()
 
@@ -127,7 +187,12 @@ class RpcSession(requests.Session):
         body = json.loads(kwargs["data"])
         self.request_ids = tuple(item["id"] for item in body) if isinstance(body, list) else (body["id"],)
         kwargs.update(timeout=self.timeout, allow_redirects=False, stream=True)
+        trace = _rpc_trace.get()
+        if trace:
+            trace.stage("http_request_and_headers")
         response = super().request(method, url, **kwargs)
+        if trace:
+            trace.stage("http_body")
         try:
             if not 200 <= response.status_code < 300:
                 raise requests.HTTPError(response=response)
@@ -137,6 +202,8 @@ class RpcSession(requests.Session):
                 if len(data) > 2**20:
                     raise ValueError("oversized RPC response")
             response._content = bytes(data)
+            if trace:
+                trace.stage("json_decode")
             return response
         finally:
             response.close()
@@ -155,9 +222,10 @@ class ReadOnlyRpc:
         "eth_getTransactionByHash", "eth_getTransactionReceipt",
     })
 
-    def __init__(self, url, timeout=5, *, ipv4=False):
+    def __init__(self, url, timeout=5, *, ipv4=False, trace_logger=None):
         self._timeout = timeout
-        self._session = RpcSession(ipv4)
+        self._trace_logger = trace_logger
+        self._session = RpcSession(ipv4, trace_logger is not None)
         self._provider = ReadOnlyHTTPProvider(https_rpc(url), session=self._session,
                                               exception_retry_configuration=None)
         self._requests = ReadRequests()
@@ -202,8 +270,20 @@ class ReadOnlyRpc:
     def _exchange(self, label, operation, *args):
         def exchange(timeout):
             self._session.timeout = timeout
-            result = operation(*args)
-            return result, self._session.request_ids
+            trace = RpcTrace(self._trace_logger, label) if self._trace_logger is not None else None
+            token = _rpc_trace.set(trace)
+            try:
+                result = operation(*args)
+            except Exception:
+                if trace:
+                    trace.finish("failed")
+                raise
+            else:
+                if trace:
+                    trace.finish("completed")
+                return result, self._session.request_ids
+            finally:
+                _rpc_trace.reset(token)
 
         try:
             return self._requests.call(exchange, None if label == "eth_chainId" else self._timeout)

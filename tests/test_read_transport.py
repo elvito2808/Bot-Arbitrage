@@ -3,7 +3,7 @@ import json
 import socket
 from threading import Event, Thread
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import requests
 from web3 import Web3
 
@@ -14,7 +14,7 @@ from dex.saucerswap.config import long_zero
 from dex.saucerswap.rpc import ReadOnlyRpc, RpcError
 from main_bot import run_workers
 from workers import HbarWorker
-from network_read import ReadRequests, read_budget
+from network_read import ReadRequests, dial, read_budget
 
 
 class ReadTransportTest(unittest.TestCase):
@@ -95,6 +95,33 @@ class ReadTransportTest(unittest.TestCase):
         with self.assertRaisesRegex(RpcError, "^eth_chainId: HTTP 302$"):
             self.rpc("eth_chainId")
         self.send.assert_called_once()
+
+    def test_trace_records_http_phases_without_endpoint_or_content(self):
+        logger = Mock()
+        rpc = ReadOnlyRpc("https://example.invalid/private-token", trace_logger=logger)
+
+        def exchange(request, **kwargs):
+            identity = json.loads(request.body)["id"]
+            return self.response(self.reply(identity, "private-response"))
+
+        rpc._session.get_adapter("https://example.invalid").send = Mock(side_effect=exchange)
+        self.assertEqual(rpc("eth_chainId"), "private-response")
+        messages = str(logger.info.call_args_list)
+        for stage in ("http_request_and_headers", "http_body", "json_decode", "total_seconds"):
+            self.assertIn(stage, messages)
+        for secret in ("example.invalid", "private-token", "private-response"):
+            self.assertNotIn(secret, messages)
+
+    def test_instrumented_dial_distinguishes_dns_from_tcp(self):
+        trace = Mock()
+        addr = ("192.0.2.1", 443)
+        with patch("network_read.socket.getaddrinfo", return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", addr),
+        ]) as resolve, patch("network_read.socket.socket") as make:
+            self.assertIs(dial("example.invalid", 443, None, ipv4=False, trace=trace), make.return_value)
+            resolve.assert_called_once_with("example.invalid", 443, socket.AF_UNSPEC, socket.SOCK_STREAM)
+            make.return_value.connect.assert_called_once_with(addr)
+        self.assertEqual([call.args[0] for call in trace.stage.call_args_list], ["dns", "tcp"])
 
     def test_stop_detaches_stalled_read_and_discards_late_connection(self):
         requests = ReadRequests()

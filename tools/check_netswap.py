@@ -17,16 +17,18 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--rpc-only", action="store_true", help="check chain ID without wallet or market reads")
     modes.add_argument("--transaction", help="read the canonical finalized record for an existing transaction")
+    parser.add_argument("--trace-rpc", action="store_true", help="show sanitized RPC network phase timings")
     args = parser.parse_args()
     load_dotenv()
     log, _ = worker_logging("METIS", level="DEBUG", chain_id=1088)
     try:
         if args.rpc_only:
             log.info("Checking Metis chain ID")
-            rpc = ReadOnlyRpc(os.getenv("METIS_RPC_URL", ""), **_ipv4_options("METIS_RPC_IPV4"))
+            rpc = ReadOnlyRpc(os.getenv("METIS_RPC_URL", ""), trace_logger=log if args.trace_rpc else None,
+                              **_ipv4_options("METIS_RPC_IPV4"))
             NetSwap(rpc, None, logger=log).connect()
             return 0
-        worker = _metis_worker(log)
+        worker = _metis_worker(log, trace_logger=log) if args.trace_rpc else _metis_worker(log)
         if args.transaction:
             with read_budget(5):
                 record = worker.dex.finalized_transaction(args.transaction)

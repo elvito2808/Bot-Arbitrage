@@ -27,6 +27,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--rpc-only", action="store_true", help="check chain ID without wallet or market reads")
     modes.add_argument("--transaction", help="read an existing root consensus transaction")
+    parser.add_argument("--trace-rpc", action="store_true", help="show sanitized RPC network phase timings")
     args = parser.parse_args()
     load_dotenv()
     log, _ = worker_logging("HBAR", level="DEBUG" if args.debug else "INFO")
@@ -37,7 +38,8 @@ def main():
             log.info("Hedera record hash=%s consensus=%s result=%s fee_tinybars=%d",
                      fingerprint, stamp, outcome, fee)
             return 0
-        rpc = ReadOnlyRpc(os.getenv("HEDERA_RPC_URL", ""), **_ipv4_options("HEDERA_RPC_IPV4"))
+        rpc = ReadOnlyRpc(os.getenv("HEDERA_RPC_URL", ""), trace_logger=log if args.trace_rpc else None,
+                          **_ipv4_options("HEDERA_RPC_IPV4"))
         if args.rpc_only:
             log.info("Checking Hedera chain ID")
             SaucerSwap(rpc, logger=log).connect()
