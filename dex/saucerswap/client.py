@@ -9,7 +9,7 @@ from .config import (
     CHAIN_ID, HBAR_SCALE, USDC_SCALE, WEIBARS_PER_TINYBAR, Deployment, Settings,
     address, atomic, long_zero,
 )
-from .rpc import ABI, RpcError, calldata, contract_call, quantity
+from .rpc import ABI, RpcError, calldata, decode_contract_result, quantity, rpc_reads
 
 
 @dataclass(frozen=True)
@@ -105,12 +105,17 @@ class SaucerSwap:
             self.logger.info("Hedera Mainnet RPC connected, chain %d, router %s, pool %s, ABI entries %d",
                              CHAIN_ID, self.router, self.pool, len(ABI))
 
-    def _call(self, block, target, method, *args):
-        return contract_call(self.rpc, block, target, method, *args)
+    def _calls(self, block, calls):
+        raw = rpc_reads(self.rpc, [
+            ("eth_call", {"to": target, "data": calldata(method, *args)}, block)
+            for target, method, *args in calls
+        ])
+        return tuple(decode_contract_result(call[1], value) for call, value in zip(calls, raw, strict=True))
 
     def liquidity(self, block):
-        factory = self._call(block, self.router, "factory")
-        pair = self._call(block, self.factory, "getPair", self.whbar, self.usdc)
+        factory, pair = self._calls(block, (
+            (self.router, "factory"), (self.factory, "getPair", self.whbar, self.usdc),
+        ))
         if factory != self.factory:
             raise RpcError("router factory identity mismatch")
         if pair != self.pool:
@@ -120,15 +125,17 @@ class SaucerSwap:
             self._resolve_pool = False
             if self.logger:
                 self.logger.info("Hedera Mirror Node matched pool %s to %s", self.deployment.pool, pair)
-        if self._call(block, self.pool, "factory") != self.factory:
+        pair_factory, token0, token1, scale0, scale1, reserves = self._calls(block, (
+            (self.pool, "factory"), (self.pool, "token0"), (self.pool, "token1"),
+            (self.whbar, "decimals"), (self.usdc, "decimals"), (self.pool, "getReserves"),
+        ))
+        if pair_factory != self.factory:
             raise RpcError("pair factory identity mismatch")
-        token0 = self._call(block, self.pool, "token0")
-        token1 = self._call(block, self.pool, "token1")
         if {token0, token1} != {self.whbar, self.usdc}:
             raise RpcError("unexpected pool token ordering or identity")
-        if (self._call(block, self.whbar, "decimals"), self._call(block, self.usdc, "decimals")) != (8, 6):
+        if (scale0, scale1) != (8, 6):
             raise RpcError("unexpected token decimals")
-        reserve0, reserve1, _ = self._call(block, self.pool, "getReserves")
+        reserve0, reserve1, _ = reserves
         if min(reserve0, reserve1) <= 0:
             raise RpcError("fixed pool has no liquidity")
         reserves = (reserve0, reserve1) if token0 == self.whbar else (reserve1, reserve0)
@@ -136,14 +143,19 @@ class SaucerSwap:
 
     def balances(self, account, block="latest"):
         account = address(account)
-        amount = quantity(self.rpc("eth_getBalance", account, block))
+        amount, stable, allowance = rpc_reads(self.rpc, (
+            ("eth_getBalance", account, block),
+            ("eth_call", {"to": self.usdc, "data": calldata("balanceOf", account)}, block),
+            ("eth_call", {"to": self.usdc, "data": calldata("allowance", account, self.router)}, block),
+        ))
+        amount = quantity(amount)
         native, remainder = divmod(amount, WEIBARS_PER_TINYBAR)
         if remainder:
             raise RpcError("native balance has fractional tinybars")
         return Balances(
             native,
-            self._call(block, self.usdc, "balanceOf", account),
-            self._call(block, self.usdc, "allowance", account, self.router),
+            decode_contract_result("balanceOf", stable),
+            decode_contract_result("allowance", allowance),
         )
 
     def quote(self):
@@ -159,8 +171,10 @@ class SaucerSwap:
         amount = atomic(self.settings.amount, HBAR_SCALE)
         if amount >= liquidity.hbar_units:
             raise RpcError("fixed pool cannot fill configured HBAR buy volume")
-        buy = self._call(block, self.router, "getAmountsIn", amount, [self.usdc, self.whbar])
-        sell = self._call(block, self.router, "getAmountsOut", amount, [self.whbar, self.usdc])
+        buy, sell = self._calls(block, (
+            (self.router, "getAmountsIn", amount, [self.usdc, self.whbar]),
+            (self.router, "getAmountsOut", amount, [self.whbar, self.usdc]),
+        ))
         if (len(buy) != 2 or len(sell) != 2 or buy[1] != amount or sell[0] != amount
                 or buy[0] <= 0 or not 0 < sell[1] < liquidity.usdc_units):
             raise RpcError("Router response does not match the fixed-volume quote")

@@ -15,7 +15,7 @@ from eth_abi.exceptions import DecodingError, EncodingError
 from dex.saucerswap.client import ceil_div
 from dex.saucerswap.config import address
 from dex.saucerswap.evidence import runtime_hash
-from dex.saucerswap.rpc import ReadOnlyRpc, RpcError, quantity
+from dex.saucerswap.rpc import ReadOnlyRpc, RpcError, quantity, rpc_reads
 
 from .config import (
     CHAIN_ID, FACTORY, GAS_PRICE_ORACLE, METIS, M_USDT, NATIVE_SCALE,
@@ -100,9 +100,19 @@ class NetSwap:
         if quantity(self.rpc("eth_chainId")) != CHAIN_ID:
             raise RpcError("unexpected Metis chain")
 
+    def _calls(self, block, calls):
+        return tuple(self._decode(call[1], raw) for call, raw in zip(calls, rpc_reads(self.rpc, [
+            ("eth_call", {"to": target, "data": "0x" + calldata(method, *args).hex()}, block)
+            for target, method, *args in calls
+        ]), strict=True))
+
     def _call(self, target, block, method, *args):
+        result, = self._calls(block, ((target, method, *args),))
+        return result
+
+    @staticmethod
+    def _decode(method, raw):
         try:
-            raw = self.rpc("eth_call", {"to": target, "data": "0x" + calldata(method, *args).hex()}, block)
             if not isinstance(raw, str) or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", raw):
                 raise ValueError
             result = bytes.fromhex(raw[2:])
@@ -130,9 +140,12 @@ class NetSwap:
     def balances(self, account, block=None):
         account = address(account)
         block, block_hash = self._head() if block is None else (block, self._hash(block))
-        balances = Balances(quantity(self.rpc("eth_getBalance", account, block)),
-                            self._call(M_USDT, block, "balanceOf", account),
-                            self._call(M_USDT, block, "allowance", account, ROUTER))
+        native, stable, allowance = rpc_reads(self.rpc, (
+            ("eth_getBalance", account, block),
+            ("eth_call", {"to": M_USDT, "data": "0x" + calldata("balanceOf", account).hex()}, block),
+            ("eth_call", {"to": M_USDT, "data": "0x" + calldata("allowance", account, ROUTER).hex()}, block),
+        ))
+        balances = Balances(quantity(native), self._decode("balanceOf", stable), self._decode("allowance", allowance))
         if self._hash(block) != block_hash:
             raise RpcError("balance block reorganized")
         return balances
@@ -154,33 +167,37 @@ class NetSwap:
         expires = self.clock() + self.settings.quote_validity
         self._chain()
         block, block_hash = self._head()
-        for target, expected in contracts:
-            observed = runtime_hash(self.rpc("eth_getCode", target, block))
+        codes = rpc_reads(self.rpc, (("eth_getCode", target, block) for target, _ in contracts))
+        for (_, expected), code in zip(contracts, codes, strict=True):
+            observed = runtime_hash(code)
             if expected is not None and observed != expected:
                 raise RpcError("NetSwap deployed code mismatch")
-        if (self._call(ROUTER, block, "factory") != FACTORY
-                or self._call(ROUTER, block, "Metis") != METIS
-                or self._call(FACTORY, block, "getPair", METIS, M_USDT) != pair
-                or self._call(pair, block, "factory") != FACTORY):
+        factory, native_token, pair_address, pair_factory, token0, token1, scale0, scale1, reserves, fee = self._calls(
+            block, ((ROUTER, "factory"), (ROUTER, "Metis"), (FACTORY, "getPair", METIS, M_USDT),
+                    (pair, "factory"), (pair, "token0"), (pair, "token1"), (METIS, "decimals"),
+                    (M_USDT, "decimals"), (pair, "getReserves"), (FACTORY, "feeRate"))
+        )
+        if (factory, native_token, pair_address, pair_factory) != (FACTORY, METIS, pair, FACTORY):
             raise RpcError("unexpected Router, native endpoint, Factory or pair")
-        token0 = self._call(pair, block, "token0")
-        token1 = self._call(pair, block, "token1")
         if {token0, token1} != {METIS, M_USDT}:
             raise RpcError("unexpected pair tokens")
-        if (self._call(METIS, block, "decimals"), self._call(M_USDT, block, "decimals")) != (18, 6):
+        if (scale0, scale1) != (18, 6):
             raise RpcError("unexpected token decimals")
-        reserve0, reserve1, _ = self._call(pair, block, "getReserves")
+        reserve0, reserve1, _ = reserves
         native, stable = (reserve0, reserve1) if token0 == METIS else (reserve1, reserve0)
-        fee = self._call(FACTORY, block, "feeRate")
         amount = native_units(self.settings.amount)
         if not (0 < amount < native and native + amount < 2**112 and stable > 0 and 0 <= fee < 1000):
             raise RpcError("invalid reserves, volume or Factory fee")
         multiplier = 1000 - fee
         buy = stable * amount * 1000 // ((native - amount) * multiplier) + 1
         sell = amount * multiplier * stable // (native * 1000 + amount * multiplier)
-        if (not sell or buy + stable >= 2**112
-                or self._call(ROUTER, block, "getAmountsIn", amount, [M_USDT, METIS]) != (buy, amount)
-                or self._call(ROUTER, block, "getAmountsOut", amount, [METIS, M_USDT]) != (amount, sell)):
+        if not sell or buy + stable >= 2**112:
+            raise RpcError("invalid NetSwap reserve quote")
+        router_buy, router_sell = self._calls(block, (
+            (ROUTER, "getAmountsIn", amount, [M_USDT, METIS]),
+            (ROUTER, "getAmountsOut", amount, [METIS, M_USDT]),
+        ))
+        if router_buy != (buy, amount) or router_sell != (amount, sell):
             raise RpcError("Router quotes do not match exact-volume reserve math")
         result = Quote(amount, buy, sell, native, stable, fee, block, block_hash, self.clock(), expires)
         self.require_current(result)
@@ -192,7 +209,7 @@ class NetSwap:
         return result
 
     def require_current(self, quote, intent=None):
-        if (self._hash(quote.block) != quote.block_hash or self.clock() >= quote.expires
+        if (self.clock() >= quote.expires or self._hash(quote.block) != quote.block_hash
                 or (intent is not None and self.wall_clock() >= intent.deadline)):
             raise RpcError("NetSwap quote expired or reorganized")
 

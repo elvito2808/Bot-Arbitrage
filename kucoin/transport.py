@@ -6,7 +6,7 @@ import hmac
 from http.client import HTTPException, HTTPSConnection
 import json
 import os
-import socket
+import socket as socket
 import ssl
 from threading import Lock
 from time import monotonic, sleep, time
@@ -14,29 +14,13 @@ from urllib.parse import urlencode, urlsplit
 
 import websocket
 
+from network_read import ReadRequests, dial
+
 from .config import API_HOST, WS_HOST
 
 
 class Unavailable(RuntimeError):
     pass
-
-
-def dial(host, port, timeout, ipv4):
-    if not ipv4:
-        return socket.create_connection((host, port), timeout)
-    deadline = monotonic() + timeout
-    for family, kind, proto, _, addr in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
-        stream = socket.socket(family, kind, proto)
-        try:
-            budget = deadline - monotonic()
-            if budget <= 0:
-                raise TimeoutError
-            stream.settimeout(budget)
-            stream.connect(addr)
-            return stream
-        except OSError:
-            stream.close()
-    raise OSError("IPv4 connection unavailable")
 
 
 @dataclass(frozen=True)
@@ -74,6 +58,7 @@ class ClassicRest:
         self._blocked = {"public": 0.0, "private": 0.0}
         self._next = {"public": 0.0, "private": 0.0}
         self._lock = Lock()
+        self._read_requests = ReadRequests(capacity=4)
 
     def request(self, route, symbol=None):
         endpoints = {
@@ -99,7 +84,12 @@ class ClassicRest:
             if type(server) is not int or abs(server - now) > 2000:
                 raise Unavailable("KuCoin clock skew exceeds read policy")
             headers.update(self.credentials.headers(target, now))
-        return self._request(method, target, pool, headers)
+        try:
+            return self._read_requests.call(
+                lambda timeout: self._request(method, target, pool, headers, timeout=timeout), self.settings.timeout
+            )
+        except (TimeoutError, InterruptedError):
+            raise Unavailable("KuCoin REST read deadline reached or cancelled") from None
 
     def _request(self, method, target, pool, headers, *, body=None, timeout=None):
         timeout = self.settings.timeout if timeout is None else min(timeout, self.settings.timeout)

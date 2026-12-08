@@ -25,17 +25,24 @@ from logging_utils import worker_logging
 from workers import HbarWorker, reload_values
 
 
+def _ipv4_options(name):
+    value = os.getenv(name, "0")
+    if value not in {"0", "1"}:
+        raise ValueError(f"{name} must be 0 or 1")
+    return {"ipv4": True} if value == "1" else {}
+
+
 def _metis_worker(logger):
     manifest = os.getenv("METIS_DEPLOYMENT_FILE")
     deployment = Deployment(**json.loads(Path(manifest).read_text())) if manifest else None
-    dex = NetSwap(ReadOnlyRpc(os.getenv("METIS_RPC_URL", "")), deployment, logger=logger)
+    dex = NetSwap(ReadOnlyRpc(os.getenv("METIS_RPC_URL", ""), **_ipv4_options("METIS_RPC_IPV4")), deployment, logger=logger)
     return MetisWorker(dex, os.getenv("METIS_ACCOUNT_ADDRESS", ""), logger=logger)
 
 
 def _hbar_worker(logger):
-    rpc = ReadOnlyRpc(os.getenv("HEDERA_RPC_URL", ""))
+    rpc = ReadOnlyRpc(os.getenv("HEDERA_RPC_URL", ""), **_ipv4_options("HEDERA_RPC_IPV4"))
     dex = SaucerSwap(rpc, verified_pool_alias=os.getenv("HEDERA_VERIFIED_POOL_ALIAS"),
-                     mirror=PublicMirror(), logger=logger)
+                     mirror=PublicMirror(**_ipv4_options("HEDERA_MIRROR_IPV4")), logger=logger)
     return HbarWorker(dex, os.getenv("HEDERA_ACCOUNT_ADDRESS", ""), logger=logger)
 
 

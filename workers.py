@@ -8,7 +8,8 @@ from time import monotonic
 from dex.saucerswap.config import address
 from dex.saucerswap.execution import Status, check_preflight
 from dex.saucerswap.opportunity import Opportunity, compare
-from dex.saucerswap.rpc import RpcError
+from dex.saucerswap.rpc import RpcError, TransportError
+from network_read import read_budget
 
 
 RELOADABLE = frozenset({"amount", "profit_threshold", "interval", "enabled", "log_level", "mode",
@@ -168,10 +169,16 @@ class HbarWorker:
             self._apply_requested_reload()
             started = self.clock()
             try:
-                self.tick()
-            except (RpcError, OSError, ValueError):
-                if self.logger:
-                    self.logger.warning("Worker cycle unavailable; retrying on the next interval")
+                # Keep authorized drain timing independent of the public read budget.
+                if self.mode == "Simulation" and not getattr(self, "execution", None) and not self.native:
+                    with read_budget(12, stop):
+                        self.tick()
+                else:
+                    self.tick()
+            except (RpcError, OSError, ValueError) as error:
+                if self.logger and not stop.is_set():
+                    detail = str(error) if isinstance(error, TransportError) else "read or validation failed"
+                    self.logger.warning("Worker cycle unavailable (%s); retrying on the next interval", detail)
             elapsed = self.clock() - started
             stop.wait(self.dex.settings.interval if elapsed >= self.dex.settings.interval
                       else self.dex.settings.interval - elapsed)
