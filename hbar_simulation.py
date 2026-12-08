@@ -131,8 +131,7 @@ class IntegratedSimulationWorker(HbarWorker):
             self._connected = False
             self._snapshots.pop(self.venue, None)
             try:
-                with read_budget(3):
-                    values = self._read_dex_balance()
+                values = self._read_dex_balance()
                 self._snapshots[self.venue] = BalanceSnapshot(values, self.clock(), self._balance_due)
             except (RpcError, Unavailable, OSError, ValueError) as error:
                 self._balance_due = start + min(self.dex.settings.interval, self.dex.settings.balance_interval)
@@ -241,11 +240,10 @@ class IntegratedSimulationWorker(HbarWorker):
         try:
             self._refresh_periodic()
             try:
-                with read_budget(self.dex.settings.quote_validity):
-                    if not self._connected:
-                        self.dex.connect()
-                        self._connected = True
-                    quote = self._read_quote()
+                if not self._connected:
+                    self.dex.connect()
+                    self._connected = True
+                quote = self._read_quote()
             except (RpcError, OSError, ValueError) as error:
                 self._connected = False
                 detail = str(error) if isinstance(error, TransportError) else "read or validation failed"
@@ -322,7 +320,8 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
         self._hts_empty = False
         self.dex.connect()
         self._connected = True
-        balance = self.dex.balances(self.wallet)
+        with read_budget(3):
+            balance = self.dex.balances(self.wallet)
         self._dex_balance = balance
         if getattr(self.dex, "mirror", None) is not None:
             with read_budget(1.5):

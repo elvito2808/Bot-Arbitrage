@@ -206,7 +206,7 @@ class ReadOnlyRpc:
             return result, self._session.request_ids
 
         try:
-            return self._requests.call(exchange, self._timeout)
+            return self._requests.call(exchange, None if label == "eth_chainId" else self._timeout)
         except requests.HTTPError as error:
             status = error.response.status_code if error.response is not None else None
             detail = f"HTTP {status}" if status is not None else "HTTP request failed"

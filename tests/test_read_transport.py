@@ -71,7 +71,7 @@ class ReadTransportTest(unittest.TestCase):
         with self.assertRaisesRegex(RpcError, "^eth_chainId: DNS resolution failed$"):
             self.rpc("eth_chainId")
         with read_budget(0), self.assertRaisesRegex(RpcError, "budget exhausted"):
-            self.rpc("eth_chainId")
+            self.rpc("eth_blockNumber")
         self.send.assert_called_once()
 
     def test_both_chain_clients_use_web3_transport(self):
@@ -80,11 +80,12 @@ class ReadTransportTest(unittest.TestCase):
             def exchange(request, **kwargs):
                 body = json.loads(request.body)
                 self.assertEqual(body["method"], "eth_chainId")
-                self.assertGreater(kwargs["timeout"], 0)
+                self.assertIsNone(kwargs["timeout"])
                 return self.response(self.reply(body["id"], hex(chain)))
 
             self.send.side_effect = exchange
-            client.connect()
+            with read_budget(0):
+                client.connect()
         self.assertEqual(self.send.call_count, 2)
 
     def test_http_redirect_stops_without_second_request(self):

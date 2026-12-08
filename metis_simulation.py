@@ -24,7 +24,8 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
     def _read_dex_balance(self):
         self.dex.connect()
         self._connected = True
-        self._dex_balance = balance = self.dex.balances(self.wallet)
+        with read_budget(3):
+            self._dex_balance = balance = self.dex.balances(self.wallet)
         return {"METIS": Decimal(balance.native) / NATIVE_SCALE,
                 "m.USDT": Decimal(balance.stable) / STABLE_SCALE}
 

@@ -161,9 +161,9 @@ class SaucerSwap:
     def quote(self):
         if not self.settings.enabled:
             raise RpcError("Worker is disabled")
-        started = self.clock()
         if quantity(self.rpc("eth_chainId")) != CHAIN_ID:
             raise RpcError("unexpected Hedera chain")
+        started = self.clock()
         block = self.rpc("eth_blockNumber")
         quantity(block)
         before = self._block_hash(block)

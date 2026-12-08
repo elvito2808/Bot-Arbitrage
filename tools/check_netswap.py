@@ -24,8 +24,7 @@ def main():
         if args.rpc_only:
             log.info("Checking Metis chain ID")
             rpc = ReadOnlyRpc(os.getenv("METIS_RPC_URL", ""), **_ipv4_options("METIS_RPC_IPV4"))
-            with read_budget(5):
-                NetSwap(rpc, None, logger=log).connect()
+            NetSwap(rpc, None, logger=log).connect()
             return 0
         worker = _metis_worker(log)
         if args.transaction:
@@ -39,8 +38,7 @@ def main():
                      record.separate_l1_fee)
             return 0
         log.info("Checking Metis chain ID")
-        with read_budget(5):
-            worker.dex.connect()
+        worker.dex.connect()
         estimates_complete = True
         log.info("Reading Metis wallet balance and allowance")
         try:
