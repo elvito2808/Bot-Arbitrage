@@ -38,7 +38,9 @@ class ReadRequests:
 
     def call(self, operation, timeout, *, discard=None):
         _, stop = _scope.get()
-        deadline = monotonic() + remaining(timeout)
+        if stop is not None and stop.is_set():
+            raise InterruptedError("shutdown requested")
+        deadline = float("inf") if timeout is None else monotonic() + remaining(timeout)
         if not self._slots.acquire(blocking=False):
             raise TimeoutError("previous requests still in progress")
         done, lock = Event(), Lock()
@@ -48,7 +50,7 @@ class ReadRequests:
         def run():
             value = error = None
             try:
-                value = operation(max(0.001, deadline - monotonic()))
+                value = operation(None if timeout is None else max(0.001, deadline - monotonic()))
             except Exception as caught:
                 error = caught
             finally:
@@ -95,12 +97,12 @@ class ReadRequests:
 def dial(host, port, timeout, ipv4):
     if not ipv4:
         return socket.create_connection((host, port), timeout)
-    deadline = monotonic() + timeout
+    deadline = None if timeout is None else monotonic() + timeout
     for family, kind, proto, _, addr in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
         stream = socket.socket(family, kind, proto)
         try:
-            budget = deadline - monotonic()
-            if budget <= 0:
+            budget = None if deadline is None else deadline - monotonic()
+            if budget is not None and budget <= 0:
                 raise TimeoutError
             stream.settimeout(budget)
             stream.connect(addr)

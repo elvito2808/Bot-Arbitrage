@@ -40,8 +40,7 @@ def main():
         rpc = ReadOnlyRpc(os.getenv("HEDERA_RPC_URL", ""), **_ipv4_options("HEDERA_RPC_IPV4"))
         if args.rpc_only:
             log.info("Checking Hedera chain ID")
-            with read_budget(5):
-                SaucerSwap(rpc, logger=log).connect()
+            SaucerSwap(rpc, logger=log).connect()
             return 0
         mirror = PublicMirror(**_ipv4_options("HEDERA_MIRROR_IPV4"))
         wallet = address(os.getenv("HEDERA_ACCOUNT_ADDRESS", ""))

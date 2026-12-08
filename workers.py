@@ -171,7 +171,7 @@ class HbarWorker:
             try:
                 # Keep authorized drain timing independent of the public read budget.
                 if self.mode == "Simulation" and not getattr(self, "execution", None) and not self.native:
-                    with read_budget(12, stop):
+                    with read_budget(float("inf"), stop):
                         self.tick()
                 else:
                     self.tick()

@@ -164,8 +164,8 @@ class NetSwap:
         return self._route_quote(PAIR, tuple((target, None) for target in (ROUTER, FACTORY, PAIR, METIS, M_USDT)))
 
     def _route_quote(self, pair, contracts):
-        expires = self.clock() + self.settings.quote_validity
         self._chain()
+        expires = self.clock() + self.settings.quote_validity
         block, block_hash = self._head()
         codes = rpc_reads(self.rpc, (("eth_getCode", target, block) for target, _ in contracts))
         for (_, expected), code in zip(contracts, codes, strict=True):
