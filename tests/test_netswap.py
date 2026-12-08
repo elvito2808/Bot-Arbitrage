@@ -14,7 +14,7 @@ from eth_utils import keccak
 from dex.netswap import Deployment, NetSwap, Settings
 from dex.netswap.client import ABI, calldata
 from dex.netswap.config import CHAIN_ID, FACTORY, METIS, M_USDT, NATIVE_SCALE, ROUTER, native_units
-from dex.netswap.execution import Execution, Fee, Journal, Receipt, intent_hash, plan_trade
+from dex.netswap.execution import Execution, Fee, Journal, NonceEvidence, Receipt, intent_hash, plan_trade
 from dex.netswap.worker import MetisWorker
 from dex.saucerswap.evidence import runtime_hash
 from dex.saucerswap.execution import Status
@@ -88,6 +88,10 @@ class Transport:
 
     def nonce(self, wallet, quote):
         return len(self.sent)
+
+    def nonce_evidence(self, wallet, quote):
+        nonce = self.nonce(wallet, quote)
+        return NonceEvidence(wallet, CHAIN_ID, quote.block_hash, nonce, nonce)
 
     def estimate(self, intent, wallet, nonce, quote):
         return Fee(100_000, 10**9, 0, self.l1, intent_hash(intent, wallet, nonce), quote.block_hash)

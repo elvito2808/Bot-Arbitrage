@@ -12,7 +12,7 @@ from hiero_sdk_python.crypto.private_key import PrivateKey
 
 from dex.netswap import Deployment, NetSwap
 from dex.netswap.config import M_USDT, NATIVE_SCALE, ROUTER
-from dex.netswap.execution import Fee as MetisFee, Journal, Receipt as MetisReceipt, intent_hash
+from dex.netswap.execution import Fee as MetisFee, Journal, NonceEvidence, Receipt as MetisReceipt, intent_hash
 from dex.saucerswap import SaucerSwap
 from dex.saucerswap.evidence import ContractRecord, DeploymentEvidence, runtime_hash
 from dex.saucerswap.execution import Status, TransactionJournal
@@ -20,7 +20,8 @@ from dex.saucerswap.native_execution import NativeExecutor
 from dex.saucerswap.rpc import RpcError
 from dex_execution import MetisRecord, NetSwapExecution, SaucerExecution
 from execution_journal import ExecutionJournal
-from execution_model import Policy
+from execution_model import FeeValue, Policy
+from settlement_fixture import Ledger
 from hbar_simulation import IntegratedHbarWorker
 from kucoin.client import FeePolicy, KuCoin, rounded
 from kucoin.config import API_HOST, Settings
@@ -33,6 +34,10 @@ from test_kucoin import HBAR, OrderPort, Rest
 from test_netswap import KEY, PAIR, SIZE, WALLET, Relay as MetisRelay
 from test_saucerswap import ACCOUNT, Relay
 from trade_execution import Activation, TradeCoordinator, owned_execution
+
+
+def fixture_value(resource, quote):
+    return FeeValue(resource.asset, D(".5"), "fixture-independent-mark", 9, 15, "bounded", True)
 
 
 class SaucerAdapterTest(unittest.TestCase):
@@ -66,7 +71,7 @@ class SaucerAdapterTest(unittest.TestCase):
         native = NativeExecutor(self.dex, self.journal, port, account_id="0.0.1001", account_address=ACCOUNT,
                                 node="0.0.3", deployment=self.deployment, key_export=Mock(return_value=raw.hex()),
                                 authorize=lambda: False, new_id=identity)
-        return SaucerExecution(native, eligibility), port
+        return SaucerExecution(native, eligibility, fixture_value), port
 
     def test_both_directions_match_key_and_capture_consensus_amounts(self):
         for side in ("buy", "sell"):
@@ -142,7 +147,22 @@ class SaucerAdapterTest(unittest.TestCase):
                 return Activation(True, True, True, True, True, True)
 
             with owned_execution(journal, auth, lambda: True, clock=lambda: 10) as session:
-                trader = TradeCoordinator(session, "HBAR", adapter, market)
+                def opening(keys):
+                    values = adapter.available() | market.available()
+                    return {key: values[key] for key in keys}
+
+                ledger = Ledger(lambda: 10, opening)
+                for venue in (adapter, market):
+                    original = venue.reconcile
+
+                    def observed(identity, proof, timeout, original=original, name=venue.name):
+                        actual = original(identity, proof, timeout)
+                        if actual is not None:
+                            ledger.apply(name, identity, actual)
+                        return actual
+
+                    venue.reconcile = observed
+                trader = TradeCoordinator(session, "HBAR", adapter, market, settlement=ledger)
                 policy = Policy(D(10000), D(".15"), D(".15"), 3)
                 self.assertEqual(trader.cycle(policy), "PENDING")
                 market_port.submit.assert_not_called()
@@ -179,11 +199,12 @@ class NetSwapAdapterTest(unittest.TestCase):
         self.dex = NetSwap(self.relay, Deployment(PAIR, digest, digest, digest, digest, digest),
                            clock=lambda: 10, wall_clock=lambda: 1000)
         self.port = Mock()
-        self.port.nonce.return_value = 4
+        self.port.nonce_evidence.side_effect = lambda wallet, quote: NonceEvidence(
+            wallet, 1088, quote.block_hash, 4, 4)
         self.port.estimate.side_effect = lambda intent, wallet, nonce, quote: MetisFee(
             100_000, 10**9, 10**14, 2 * 10**14, intent_hash(intent, wallet, nonce), quote.block_hash)
         self.key = Mock(return_value=KEY)
-        self.adapter = NetSwapExecution(self.dex, WALLET, self.port, self.key, lambda *_: True)
+        self.adapter = NetSwapExecution(self.dex, WALLET, self.port, self.key, lambda *_: True, fixture_value)
 
     def test_exact_metis_swap_and_actual_l1_l2_deltas(self):
         for side in ("buy", "sell"):
@@ -205,6 +226,17 @@ class NetSwapAdapterTest(unittest.TestCase):
                             replace(record, native_principal=SIZE + 1)):
                     self.port.receipt.return_value = bad
                     self.assertIsNone(self.adapter.reconcile(action.identity, action.proof, 30))
+
+    def test_unknown_fee_conversion_and_nonce_ambiguity_precede_signing(self):
+        self.adapter.valuation = None
+        with self.assertRaisesRegex(RpcError, "valuation unavailable"):
+            self.adapter.plan("sell", D(50))
+        self.adapter.valuation = fixture_value
+        self.port.nonce_evidence.side_effect = lambda wallet, quote: NonceEvidence(
+            wallet, 1088, quote.block_hash, 4, 5)
+        with self.assertRaisesRegex(RpcError, "ambiguous"):
+            self.adapter.plan("sell", D(50))
+        self.key.assert_not_called()
 
     def test_approval_separate_and_incomplete_fee_precedes_signing(self):
         self.relay.allowance = 0
@@ -259,6 +291,21 @@ class KuCoinAdapterTest(unittest.TestCase):
         result = self.adapter.reconcile(action.identity, action.proof, 30)
         self.assertEqual((result.net, result.cash, result.extra_cost), (D(999), D(-1000), D(0)))
         self.assertEqual(result.fees, (("HBAR", D(1)),))
+
+    def test_kcs_requires_independent_valuation_and_records_separate_fee_debit(self):
+        self.fee = FeePolicy("KCS", D(".001"), D(10), self.now + 5)
+        with self.assertRaisesRegex(Unavailable, "KCS fee valuation unavailable"):
+            self.adapter.plan("buy", D(1000))
+        self.adapter.fees = lambda *args: replace(self.evidence(*args), kcs_valuation=FeeValue(
+            "KCS", D(10), "fixture-kcs", self.now - 1, self.now + 5, "exact", True, D(10)))
+        action = self.adapter.plan("buy", D(1000)).prepare()
+        action.send()
+        self.port.fee_currency, self.port.fee = "KCS", ".1"
+        result = self.adapter.reconcile(action.identity, action.proof, 30)
+        self.assertEqual(result.fees, (("KCS", D(".1")),))
+        self.assertEqual(result.cash, D(-1000))
+        self.assertEqual(result.realized, D(-1001))
+        self.assertIn((self.adapter.kcs, D("-.1")), result.deltas)
 
     def test_unknown_tax_discount_policy_and_pagination_never_settle(self):
         self.adapter.fees = lambda *args: replace(self.evidence(*args), tax_free=False)

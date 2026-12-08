@@ -62,6 +62,26 @@ def require_bounded_fee(fee, intent, wallet, nonce, quote, fee_cap):
         raise RpcError("complete bounded L2 and L1 fees unavailable or above cap")
 
 
+@dataclass(frozen=True)
+class NonceEvidence:
+    wallet: str
+    chain: int
+    block_hash: str
+    confirmed: int
+    pending: int
+
+
+def verified_nonce(port, wallet, quote):
+    observer = getattr(port, "nonce_evidence", None)
+    evidence = observer(wallet, quote) if observer else None
+    if (not isinstance(evidence, NonceEvidence) or evidence.wallet != wallet
+            or evidence.chain != CHAIN_ID or evidence.block_hash != quote.block_hash
+            or type(evidence.confirmed) is not int or type(evidence.pending) is not int
+            or not 0 <= evidence.confirmed < 2**64 - 2 or evidence.pending != evidence.confirmed):
+        raise RpcError("canonical nonce ownership is unavailable or ambiguous")
+    return evidence
+
+
 def bounded_steps(dex, side, quote, wallet, balances, estimate, nonce):
     intent = dex.prepare(side, quote, wallet)
     if type(nonce) is not int or not 0 <= nonce < 2**64 - 2:
@@ -153,25 +173,47 @@ class Journal:
             db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS netswap_unresolved
                 ON netswap(wallet) WHERE state = 'UNKNOWN'""")
 
+    @staticmethod
+    def claim(db, table, tx_hash, wallet, nonce, payload):
+        """Shared nonce namespace for integrated and standalone writers on chain 1088."""
+        wallet = address(wallet)
+        if type(nonce) is not int or not 0 <= nonce < 2**64 - 2:
+            raise RpcError("invalid METIS nonce")
+        last = db.execute(f"SELECT nonce, state FROM {table} WHERE lower(wallet)=?", (wallet,)).fetchall()
+        if any(state not in ('SUCCESS', 'FAILED') for _, state in last):
+            raise RpcError("METIS transaction or nonce already used or unresolved")
+        if last and nonce != max(int(number) for number, _ in last) + 1:
+            raise RpcError("METIS nonce already used or next nonce is ambiguous")
+        db.execute(f"INSERT INTO {table} VALUES (?, ?, ?, ?, 'UNKNOWN')",
+                   (tx_hash, wallet, str(nonce), json.dumps(payload)))
+
     def begin(self, tx_hash, wallet, nonce, intent, fee):
-        payload = asdict(intent) | {"data": intent.data.hex(), "max_fee": fee.maximum}
+        payload = asdict(intent) | {"data": intent.data.hex(), "max_fee": fee.maximum,
+                                    "chain": CHAIN_ID, "intent_hash": intent_hash(intent, address(wallet), nonce),
+                                    "signed_hash": tx_hash}
         try:
             with closing(sqlite3.connect(self.path)) as db, db:
-                db.execute("INSERT INTO netswap VALUES (?, ?, ?, ?, 'UNKNOWN')",
-                           (tx_hash, wallet, str(nonce), json.dumps(payload)))
+                db.execute("BEGIN IMMEDIATE")
+                self.claim(db, "netswap", tx_hash, wallet, nonce, payload)
         except sqlite3.IntegrityError:
             raise RpcError("METIS transaction or nonce already used or unresolved") from None
 
     def pending(self, wallet):
         with closing(sqlite3.connect(self.path)) as db:
-            row = db.execute("SELECT hash, nonce, intent FROM netswap WHERE wallet = ? AND state = 'UNKNOWN'",
-                             (wallet,)).fetchone()
-        return (row[0], int(row[1]), json.loads(row[2])) if row else None
+            row = db.execute("SELECT hash, nonce, intent FROM netswap WHERE lower(wallet) = ? AND state = 'UNKNOWN'",
+                             (address(wallet),)).fetchone()
+        if not row:
+            return None
+        payload = json.loads(row[2])
+        if payload.get("integrated_trade"):
+            raise RpcError("integrated METIS intent requires cross-venue reconciliation")
+        return row[0], int(row[1]), payload
 
     def settle(self, wallet, tx_hash, status):
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("UPDATE netswap SET state = ? WHERE wallet = ? AND hash = ? AND state = 'UNKNOWN'",
-                       (status, wallet, tx_hash))
+            db.execute("""UPDATE netswap SET state=? WHERE lower(wallet)=? AND hash=? AND state='UNKNOWN'
+                       AND json_extract(intent,'$.integrated_trade') IS NULL""",
+                       (status, address(wallet), tx_hash))
 
 
 class ReservationPort(Protocol):
@@ -238,7 +280,8 @@ class Execution:
             if self.market is None or self.reservations is None or not self.reservations.available(side, quote.amount):
                 raise RpcError("shared market or reservation data unavailable")
             balance = self.dex.balances(self.wallet, quote.block)
-            nonce = self.port.nonce(self.wallet, quote)
+            nonce_evidence = verified_nonce(self.port, self.wallet, quote)
+            nonce = nonce_evidence.confirmed
             plan = plan_trade(self.dex, side, quote, self.wallet, balance, self.market(quote.amount),
                               self.port.estimate, nonce, prior_fees=spent)
             if plan.profit <= self.dex.settings.profit_threshold:
@@ -250,7 +293,8 @@ class Execution:
             self._require_authorized()
             tx_hash, packet = sign_intent(intent, fee, self.wallet, nonce, self._key)
             self.dex.require_current(quote, intent)
-            if self.dex.clock() >= plan.expires:
+            if (self.dex.clock() >= plan.expires
+                    or verified_nonce(self.port, self.wallet, quote) != nonce_evidence):
                 raise RpcError("market opportunity expired before submission")
             self._require_authorized()
             if not self.reservations.reserve(tx_hash, side, quote.amount):
@@ -263,6 +307,9 @@ class Execution:
                 if pending is None or pending[0] != tx_hash:
                     self.reservations.release(tx_hash)
                 raise
+            if verified_nonce(self.port, self.wallet, quote) != nonce_evidence:
+                raise RpcError("METIS nonce changed after durable intent")
+            self._require_authorized()
             if self.dex.logger:
                 self.dex.logger.info("METIS %s transaction %s", intent.operation, tx_hash)
             try:

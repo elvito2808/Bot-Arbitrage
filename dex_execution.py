@@ -3,15 +3,16 @@
 from dataclasses import dataclass
 from decimal import Decimal
 
+from arbitrage import _fresh
 from balance_manager import Requirement, Resource
 from dex.netswap.config import CHAIN_ID, NATIVE_SCALE, STABLE_SCALE
-from dex.netswap.execution import Receipt as MetisReceipt, bounded_steps, sign_intent
+from dex.netswap.execution import Receipt as MetisReceipt, bounded_steps, intent_hash, sign_intent, verified_nonce
 from dex.saucerswap.config import HBAR_SCALE, USDC_SCALE, address, long_zero
 from dex.saucerswap.execution import Status, check_preflight, required_operations
 from dex.saucerswap.native import sign_body
 from dex.saucerswap.native_execution import validate_record
 from dex.saucerswap.rpc import RpcError
-from execution_model import Actual, Plan, PreparedAction, ZERO
+from execution_model import Actual, FeeValue, Plan, PreparedAction, ZERO
 
 
 def _dex_actual(base_key, stable_key, side, fee, base, stable, rate, success, identity):
@@ -20,15 +21,24 @@ def _dex_actual(base_key, stable_key, side, fee, base, stable, rate, success, id
         debits.append((base_key, base))
     if stable and side == "buy":
         debits.append((stable_key, stable))
+    credits = (((base_key, base),) if side == "buy" else ((stable_key, stable),)) if base else ()
     return Actual("success" if success else "failed", base, -stable if side == "buy" else stable,
-                  fee * rate, tuple(debits), ((base_key.asset, fee),), identity)
+                  fee * rate.maximum_rate, tuple(debits), ((base_key.asset, fee),), identity, credits, rate)
+
+
+def _valuation(provider, resource, quote, now):
+    evidence = provider(resource, quote) if provider else None
+    if (not isinstance(evidence, FeeValue) or evidence.asset != resource.asset
+            or not _fresh(evidence.observed, evidence.expires, now)):
+        raise RpcError("independently evidenced native fee valuation unavailable")
+    return evidence
 
 
 class SaucerExecution:
     name = "SaucerSwap"
 
-    def __init__(self, native, eligibility):
-        self.native, self.eligibility = native, eligibility
+    def __init__(self, native, eligibility, valuation=None):
+        self.native, self.eligibility, self.valuation = native, eligibility, valuation
         account = long_zero(native.account_id)
         self.base = Resource(self.name, account, "hedera-mainnet", "HBAR")
         self.stable = Resource(self.name, account, "hedera-mainnet", "USDC")
@@ -61,7 +71,7 @@ class SaucerExecution:
         operation = operations[0]
         identity, body = drafts[operation]
         limit = Decimal(swap.usdc_limit) / USDC_SCALE
-        rate = quote.liquidity.usdc / quote.liquidity.hbar
+        rate = _valuation(self.valuation, self.base, quote, dex.clock())
         buy = side == "buy"
 
         def current():
@@ -75,15 +85,15 @@ class SaucerExecution:
                 raise RpcError("native key matching or signing failed") from None
             proof = {"hash": fingerprint, "account": self.base.account, "operation": operation, "side": side,
                      "base": quote.hbar_units, "stable": swap.usdc_limit,
-                     "maximum": fees[operation].enforced_maximum_tinybars, "rate": str(rate)}
+                     "maximum": fees[operation].enforced_maximum_tinybars, "valuation": rate.record()}
             return PreparedAction(identity, proof, lambda: native.port.submit(packet))
 
         requirements = [Requirement(self.base, ZERO if buy else net, Decimal(maximum) / HBAR_SCALE,
                                     dex.settings.reserve)]
         if buy:
             requirements.append(Requirement(self.stable, limit, ZERO, ZERO))
-        return Plan(operation, net, (-limit if buy else limit) - quote.liquidity.usdc_fee(maximum),
-                    tuple(requirements), quote.expires, current, prepare, (self.base, self.stable))
+        return Plan(operation, net, (-limit if buy else limit) - Decimal(maximum) / HBAR_SCALE * rate.maximum_rate,
+                    tuple(requirements), min(quote.expires, rate.expires), current, prepare, (self.base, self.stable))
 
     def reconcile(self, identity, proof, timeout):
         if proof["account"] != self.base.account:
@@ -101,7 +111,7 @@ class SaucerExecution:
         return _dex_actual(self.base, self.stable, side, Decimal(receipt.actual_fee) / HBAR_SCALE,
                            Decimal(receipt.hbar_units) / HBAR_SCALE if swap else ZERO,
                            Decimal(receipt.usdc_units) / USDC_SCALE if swap else ZERO,
-                           Decimal(proof["rate"]), receipt.status == Status.SUCCESS, identity)
+                           FeeValue.read(proof["valuation"]), receipt.status == Status.SUCCESS, identity)
 
 
 @dataclass(frozen=True)
@@ -117,9 +127,9 @@ class MetisRecord:
 class NetSwapExecution:
     name = "NetSwap"
 
-    def __init__(self, dex, wallet, port, key, token_evidence):
+    def __init__(self, dex, wallet, port, key, token_evidence, valuation=None):
         self.dex, self.port, self.key = dex, port, key
-        self.token_evidence = token_evidence
+        self.token_evidence, self.valuation = token_evidence, valuation
         self.wallet = address(wallet)
         self.base = Resource(self.name, self.wallet, "metis-1088", "METIS")
         self.stable = Resource(self.name, self.wallet, "metis-1088", "m.USDT")
@@ -135,35 +145,41 @@ class NetSwapExecution:
         if Decimal(quote.amount) / NATIVE_SCALE != net or self.token_evidence(quote, self.wallet) is not True:
             raise RpcError("verified NetSwap token behavior or exact volume unavailable")
         balances = dex.balances(self.wallet, quote.block)
-        nonce = self.port.nonce(self.wallet, quote)
+        evidence = verified_nonce(self.port, self.wallet, quote)
+        nonce = evidence.confirmed
         steps, maximum = bounded_steps(dex, side.upper(), quote, self.wallet, balances, self.port.estimate, nonce)
         intent, fee = steps[0]
         operation = "approve" if intent.operation == "APPROVE" else "swap"
         buy = side == "buy"
         limit = Decimal(steps[-1][0].limit) / STABLE_SCALE
-        rate = (Decimal(quote.stable_reserve) / STABLE_SCALE) / (Decimal(quote.native_reserve) / NATIVE_SCALE)
+        rate = _valuation(self.valuation, self.base, quote, dex.clock())
 
         def current():
             dex.require_current(quote, intent)
-            return True
+            return verified_nonce(self.port, self.wallet, quote) == evidence
 
         def prepare():
             identity, packet = sign_intent(intent, fee, self.wallet, nonce, self.key)
             proof = {"wallet": self.wallet, "target": intent.target, "nonce": nonce, "operation": operation,
                      "side": side, "base": quote.amount, "stable": intent.limit, "maximum": fee.maximum,
-                     "l1_max": fee.l1_maximum, "l2_max": fee.gas * fee.gas_price, "rate": str(rate)}
+                     "chain": CHAIN_ID, "intent_hash": intent_hash(intent, self.wallet, nonce),
+                     "signed_hash": identity, "nonce_block": evidence.block_hash,
+                     "intent": {"target": intent.target, "data": intent.data.hex(), "value": intent.value,
+                                "limit": intent.limit, "deadline": intent.deadline, "operation": intent.operation},
+                     "l1_max": fee.l1_maximum, "l2_max": fee.gas * fee.gas_price, "valuation": rate.record()}
             return PreparedAction(identity, proof, lambda: self.port.submit(packet))
 
         requirements = [Requirement(self.base, ZERO if buy else net, Decimal(maximum) / NATIVE_SCALE,
                                     dex.settings.reserve)]
         if buy:
             requirements.append(Requirement(self.stable, limit, ZERO, ZERO))
-        return Plan(operation, net, (-limit if buy else limit) - Decimal(quote.stable_fee(maximum)) / STABLE_SCALE,
-                    tuple(requirements), quote.expires, current, prepare, (self.base, self.stable))
+        return Plan(operation, net, (-limit if buy else limit) - Decimal(maximum) / NATIVE_SCALE * rate.maximum_rate,
+                    tuple(requirements), min(quote.expires, rate.expires), current, prepare, (self.base, self.stable))
 
     def reconcile(self, identity, proof, timeout):
         record = self.port.receipt(identity, timeout)
-        if not isinstance(record, MetisRecord) or record.complete_deltas is not True:
+        if (not isinstance(record, MetisRecord) or record.complete_deltas is not True
+                or proof["signed_hash"] != identity or proof["chain"] != CHAIN_ID):
             return None
         receipt = record.receipt
         if (not isinstance(receipt, MetisReceipt) or receipt.hash != identity
@@ -185,4 +201,4 @@ class NetSwapExecution:
             return None
         return _dex_actual(self.base, self.stable, proof["side"], Decimal(receipt.fee) / NATIVE_SCALE,
                            Decimal(native) / NATIVE_SCALE, Decimal(stable) / STABLE_SCALE,
-                           Decimal(proof["rate"]), receipt.status == Status.SUCCESS, identity)
+                           FeeValue.read(proof["valuation"]), receipt.status == Status.SUCCESS, identity)

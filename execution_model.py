@@ -30,6 +30,37 @@ class Policy:
 
 
 @dataclass(frozen=True)
+class FeeValue:
+    asset: str
+    maximum_rate: Decimal
+    source: str
+    observed: float
+    expires: float
+    quality: str
+    independent: bool
+    exact_rate: Decimal | None = None
+
+    def __post_init__(self):
+        if (not isinstance(self.source, str) or not re.fullmatch(r"[\w.:-]{1,120}", self.source)
+                or self.independent is not True or self.quality not in {"bounded", "exact"}
+                or not isinstance(self.maximum_rate, Decimal) or not self.maximum_rate.is_finite()
+                or self.maximum_rate <= 0
+                or (self.quality == "exact" and (not isinstance(self.exact_rate, Decimal)
+                    or not self.exact_rate.is_finite() or not 0 < self.exact_rate <= self.maximum_rate))
+                or (self.quality == "bounded" and self.exact_rate is not None)):
+            raise ValueError("independently evidenced fee valuation required")
+
+    def record(self):
+        return asdict(self) | {"maximum_rate": str(self.maximum_rate),
+                               "exact_rate": None if self.exact_rate is None else str(self.exact_rate)}
+
+    @classmethod
+    def read(cls, record):
+        return cls(**(record | {"maximum_rate": Decimal(record["maximum_rate"]),
+                                "exact_rate": None if record["exact_rate"] is None else Decimal(record["exact_rate"])}))
+
+
+@dataclass(frozen=True)
 class Actual:
     status: str
     net: Decimal
@@ -38,30 +69,57 @@ class Actual:
     debits: tuple[tuple[Resource, Decimal], ...]
     fees: tuple[tuple[str, Decimal], ...]
     venue_id: str
+    credits: tuple[tuple[Resource, Decimal], ...] = ()
+    valuation: FeeValue | None = None
 
     def __post_init__(self):
         if (self.status not in {"success", "failed", "partial"} or not re.fullmatch(r"[\w@.:+-]{1,160}", self.venue_id)
                 or not all(isinstance(value, Decimal) and value.is_finite() for value in (
-                    self.net, self.cash, self.extra_cost, *(x for _, x in self.debits), *(x for _, x in self.fees)
-                )) or min(self.net, self.extra_cost, *(x for _, x in self.debits), *(x for _, x in self.fees)) < 0
-                or any(not isinstance(key, Resource) for key, _ in self.debits)):
+                    self.net, self.cash, self.extra_cost, *(x for _, x in self.debits + self.credits), *(x for _, x in self.fees)
+                )) or min(self.net, self.extra_cost, *(x for _, x in self.debits + self.credits), *(x for _, x in self.fees)) < 0
+                or any(not isinstance(key, Resource) for key, _ in self.debits + self.credits)):
             raise ValueError("invalid actual settlement")
+
+        if self.extra_cost and self.valuation is None:
+            raise ValueError("fee valuation evidence missing")
+        if self.valuation is not None:
+            units = sum(amount for asset, amount in self.fees if asset == self.valuation.asset)
+            if (units * self.valuation.maximum_rate != self.extra_cost
+                    or sum(amount for key, amount in self.debits if key.asset == self.valuation.asset) < units):
+                raise ValueError("fee asset or valuation does not reconcile")
 
     @property
     def pnl(self):
         return self.cash - self.extra_cost
 
+    @property
+    def deltas(self):
+        return self.credits + tuple((key, -value) for key, value in self.debits)
+
+    @property
+    def realized(self):
+        if self.extra_cost == 0:
+            return self.cash
+        if self.valuation is None or self.valuation.quality != "exact":
+            return None
+        units = sum(amount for asset, amount in self.fees if asset == self.valuation.asset)
+        return self.cash - units * self.valuation.exact_rate
+
     def record(self):
         return {"status": self.status, "net": str(self.net), "cash": str(self.cash),
                 "extra_cost": str(self.extra_cost), "debits": [(asdict(key), str(value)) for key, value in self.debits],
-                "fees": [(asset, str(value)) for asset, value in self.fees], "venue_id": self.venue_id}
+                "fees": [(asset, str(value)) for asset, value in self.fees], "venue_id": self.venue_id,
+                "credits": [(asdict(key), str(value)) for key, value in self.credits],
+                "valuation": self.valuation.record() if self.valuation else None}
 
     @classmethod
     def read(cls, record):
         return cls(record["status"], Decimal(record["net"]), Decimal(record["cash"]),
                    Decimal(record["extra_cost"]),
                    tuple((Resource(**key), Decimal(value)) for key, value in record["debits"]),
-                   tuple((asset, Decimal(value)) for asset, value in record["fees"]), record["venue_id"])
+                   tuple((asset, Decimal(value)) for asset, value in record["fees"]), record["venue_id"],
+                   tuple((Resource(**key), Decimal(value)) for key, value in record["credits"]),
+                   FeeValue.read(record["valuation"]) if record["valuation"] else None)
 
 
 @dataclass(frozen=True)

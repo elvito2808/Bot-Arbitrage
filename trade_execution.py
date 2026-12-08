@@ -14,6 +14,7 @@ from arbitrage import _fresh, _money
 from balance_manager import BalanceManager, Requirement, Resource, startup_admitted
 from execution_journal import execution_ownership
 from execution_model import Actual, Policy, ZERO
+from settlement import Observation, reconcile
 
 
 @dataclass(frozen=True)
@@ -53,7 +54,8 @@ class ExecutionSession:
         try:
             proof = self.activation()
             return (self.ownership() is True and isinstance(proof, Activation) and proof.granted()
-                    and self.account_audit() is True and startup_admitted(self.journal.inspect))
+                    and self.account_audit() is True and startup_admitted(self.journal.inspect)
+                    and self.journal.settlement_history_complete())
         except Exception:
             return False
 
@@ -70,9 +72,10 @@ def owned_execution(journal, activation, account_audit, *, clock=monotonic):
 
 
 class TradeCoordinator:
-    def __init__(self, session, worker, dex, market, read_available=None, *, trades=None):
+    def __init__(self, session, worker, dex, market, read_available=None, *, trades=None, settlement=None):
         self.session, self.worker, self.dex, self.market = session, worker, dex, market
         self.read_available, self.trades = read_available or self._venue_balances, trades
+        self.settlement = settlement
         self._lock = Lock()
         self.stop_requested = lambda: False
         self.reload_requested = lambda: False
@@ -127,6 +130,25 @@ class TradeCoordinator:
             raise ValueError("authoritative available balances missing")
         return {key: values[key] for key in resources}
 
+    def _position(self, resources):
+        if self.settlement is None:
+            raise ValueError("authoritative settlement provider unavailable")
+        observation = self.settlement.observe(frozenset(resources))
+        if not isinstance(observation, Observation):
+            raise ValueError("authoritative account observation unavailable")
+        return observation.validate(resources, self.session.clock())
+
+    def _validate_position(self, trade, observation):
+        before = Observation.read(json.loads(trade["baseline"]))
+        if (before.source != observation.source or any(
+                position.cursor < before.positions[key].cursor for key, position in observation.positions.items()
+        )):
+            raise ValueError("pre-dispatch observation precedes the trade baseline")
+
+    @staticmethod
+    def _resources(trade):
+        return {Resource(**key) for key in json.loads(trade["resources"])}
+
     def _start(self, side, policy):
         session, journal = self.session, self.session.journal
         first, second = self._plans(side, policy)
@@ -142,17 +164,21 @@ class TradeCoordinator:
                 requirements += (Requirement(quote_funding.resource, headroom, ZERO, ZERO),)
         costs = _costs(requirements)
         ticket = session.balances.begin_refresh(costs)
-        values = self._observe(costs)
+        resources = frozenset(costs) | frozenset(first.affected) | frozenset(second.affected)
+        baseline = self._position(resources)
+        floors = defaultdict(Decimal)
+        for item in requirements:
+            floors[item.resource] = max(floors[item.resource], item.protected)
+        values = {key: baseline.positions[key].available for key in costs}
         identity = uuid4().hex
-        expiry = min(first.expires, second.expires)
+        expiry = min(first.expires, second.expires, baseline.expires)
         with session.admission:
             if (self._admission_paused() or not session.can_admit() or costs.keys() & journal.uncertain_resources(identity)
                     or not session.balances.publish(ticket, values, expiry)
                     or not session.balances.reserve(identity, self.worker, requirements, expiry)):
                 return None
             try:
-                journal.start(identity, self.worker, side, policy.record(),
-                              set(costs) | set(first.affected) | set(second.affected))
+                journal.start(identity, self.worker, side, policy.record(), resources, baseline.record(), floors)
                 if not session.balances.dispatch(identity, self.worker):
                     journal.finish(identity, "ABORTED")
                     return None
@@ -186,7 +212,7 @@ class TradeCoordinator:
                 return "UNKNOWN"
             journal.actual(identity, action["seq"], settlement.record())
             self._log(identity, "result", action["identity"], action["operation"], settlement.status,
-                      settlement.net, settlement.fees, settlement.pnl, action["seq"])
+                      settlement.net, settlement.fees, settlement.pnl, action["seq"], settlement.valuation)
             actions = journal.actions(identity)
         actuals = [Actual.read(json.loads(action["actual"])) for action in actions]
         if not actions:
@@ -254,6 +280,15 @@ class TradeCoordinator:
         identity = trade["id"]
         if not self._send_allowed(plan, expiry, initial=not actions):
             return "PAUSED"
+        resources = self._resources(trade)
+        position = self._position(resources)
+        self._validate_position(trade, position)
+        required = _costs(plan.requirements)
+        floors = defaultdict(Decimal)
+        for item in plan.requirements:
+            floors[item.resource] = max(floors[item.resource], item.protected)
+        if any(position.positions[key].available < amount + floors[key] for key, amount in required.items()):
+            return "BLOCKED"
         action = plan.prepare()
         if not self._send_allowed(plan, expiry, initial=not actions):
             return "PAUSED"
@@ -261,10 +296,12 @@ class TradeCoordinator:
             needed = {requirement.resource for requirement in plan.requirements}
             if needed & journal.uncertain_resources(identity):
                 return "BLOCKED"
-            journal.intent(identity, len(actions), adapter.name, action.identity, plan.operation, action.proof)
+            position.validate(resources, session.clock())
+            journal.intent(identity, len(actions), adapter.name, action.identity, plan.operation, action.proof,
+                           position.record())
         # If the process dies or authorization is revoked here, only lookup
         # this durable identity. An absent order/receipt is not proof of failure.
-        if not self._send_allowed(plan, expiry, initial=not actions):
+        if not self._send_allowed(plan, min(expiry, position.expires), initial=not actions):
             return "UNKNOWN"
         self._log(identity, "intent", action.identity, plan.operation, "pending", plan.net, (), None,
                   sum(item["venue"] == adapter.name for item in actions))
@@ -286,13 +323,36 @@ class TradeCoordinator:
     def _finish(self, trade, state, pnl):
         session = self.session
         identity = trade["id"]
-        resources = {Resource(**key) for key in json.loads(trade["resources"])}
-        self._observe(resources)
-        session.journal.finish(identity, state, pnl)
-        session.balances.settle(identity, self.worker, "success" if state == "COMPLETE" else "failure",
-                                reconciled=True)
-        session.budgets.pop(identity, None)
-        self._log(identity, "trade", "-", "-", state, None, (), pnl, None)
+        journal = session.journal
+        resources = self._resources(trade)
+        realized = None
+        evidence = None
+        if state != "ABORTED":
+            if self.settlement is None or not trade["baseline"]:
+                return "BLOCKED"
+            actions = journal.actions(identity)
+            before = Observation.read(json.loads(trade["baseline"])).validate(resources)
+            intervals = [((action["venue"], action["identity"]),
+                          Observation.read(json.loads(action["observation"])),
+                          Actual.read(json.loads(action["actual"]))) for action in actions]
+            floors = {Resource(**key): Decimal(value) for key, value in json.loads(trade["floors"])}
+            attribution = self.settlement.attribute(identity, before, tuple(key for key, _, _ in intervals))
+            evidence = reconcile(before, intervals, attribution, floors, session.clock())
+            actuals = [actual for _, _, actual in intervals]
+            if all(actual.realized is not None for actual in actuals):
+                realized = sum((actual.realized for actual in actuals), ZERO)
+            evidence.update({"actual_cash": str(sum((actual.cash for actual in actuals), ZERO)),
+                             "bounded_pnl": str(pnl),
+                             "pnl_quality": "exact" if realized is not None else "bounded"})
+        with session.admission:
+            if evidence is not None:
+                attribution.after.validate(resources, session.clock())
+            session.balances.invalidate(resources)
+            journal.finish(identity, state, realized, evidence)
+            session.balances.settle(identity, self.worker, "success" if state == "COMPLETE" else "failure",
+                                    reconciled=True)
+            session.budgets.pop(identity, None)
+        self._log(identity, "trade", "-", "-", state, None, (), realized, None)
         return state
 
     def _incomplete(self, trade, reason):
@@ -300,7 +360,9 @@ class TradeCoordinator:
         self._log(trade["id"], "trade", "-", reason, "INCOMPLETE", None, (), None, None)
         return "INCOMPLETE"
 
-    def _log(self, trade, event, venue_id, operation, state, net, fees, pnl, attempt):
+    def _log(self, trade, event, venue_id, operation, state, net, fees, pnl, attempt, valuation=None):
         if self.trades:
-            self.trades.info("trade_id=%s %s venue_id=%s operation=%s status=%s net=%s fees=%s pnl=%s step=%s",
-                             trade, event, venue_id, operation, state, net, fees, pnl, attempt)
+            self.trades.info("trade_id=%s %s venue_id=%s operation=%s status=%s net=%s fees=%s %s=%s step=%s valuation=%s",
+                             trade, event, venue_id, operation, state, net, fees,
+                             "realized_pnl" if event == "trade" else "bounded_pnl", pnl, attempt,
+                             valuation.record() if valuation else None)

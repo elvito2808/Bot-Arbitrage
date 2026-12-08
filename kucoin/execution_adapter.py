@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from arbitrage import _fresh, _money
 from balance_manager import Requirement, Resource
-from execution_model import Actual, Plan, PreparedAction, ZERO
+from execution_model import Actual, FeeValue, Plan, PreparedAction, ZERO
 
 from .client import FeePolicy, bounded_side, number, rounded
 from .config import SYMBOLS
@@ -28,6 +28,7 @@ class AccountFees:
     tax_free: bool
     discount_accounted: bool
     independently_verified: bool
+    kcs_valuation: FeeValue | None = None
 
 
 class KuCoinExecution:
@@ -63,6 +64,12 @@ class KuCoinExecution:
         policy = evidence.policy
         if policy.currency == "KCS" and side == "sell":
             raise Unavailable("unbounded KCS fee on a FOK sell")
+        valuation = evidence.kcs_valuation
+        if policy.currency == "KCS" and (not isinstance(valuation, FeeValue)
+                or valuation.asset != "KCS" or valuation.quality != "exact"
+                or valuation.maximum_rate != policy.kcs_price or valuation.exact_rate != policy.kcs_price
+                or not _fresh(valuation.observed, valuation.expires, client.clock())):
+            raise Unavailable("independently evidenced KCS fee valuation unavailable")
         book, meta = client.snapshot(self.symbol), client.symbol(self.symbol)
         quote, limit, gross, fee_bound, kcs = bounded_side(book, meta, side, net, policy, client.settings, client.clock)
         buy = side == "buy"
@@ -70,7 +77,7 @@ class KuCoinExecution:
                         if buy else Requirement(self.base, quote.net_size, ZERO, ZERO)]
         if kcs:
             requirements.append(Requirement(self.kcs, ZERO, kcs, ZERO))
-        expiry = min(evidence.expires, quote.expires)
+        expiry = min(evidence.expires, quote.expires, valuation.expires if valuation else quote.expires)
 
         def current():
             return client.clock() < expiry and client.snapshot(self.symbol) is book
@@ -82,7 +89,8 @@ class KuCoinExecution:
             proof = {"payload": payload, "net": str(net), "fee_currency": quote.fee_currency,
                      "maximum_quote": str(gross + fee_bound if buy else ZERO),
                      "minimum_quote": str(gross - fee_bound if not buy else ZERO),
-                     "kcs_price": str(policy.kcs_price) if kcs else None, "account": self.account,
+                     "kcs_price": str(policy.kcs_price) if policy.currency == "KCS" else None, "account": self.account,
+                     "valuation": valuation.record() if valuation else None,
                      "rate": str(evidence.rate), "increment": str(meta.quote_step if policy.currency == "quote"
                                                                   else policy.increment)}
             return PreparedAction(client_oid, proof, lambda: self.port.submit(payload.copy()))
@@ -132,4 +140,6 @@ class KuCoinExecution:
         if kcs:
             debits.append((self.kcs, kcs))
         status = {"FULL_FILL": "success", "ZERO_FILL": "failed", "TERMINAL_PARTIAL": "partial"}[outcome.status]
-        return Actual(status, net, cash, kcs * value, tuple(debits), outcome.fees, row["id"])
+        credits = ((self.base, net),) if buy and net else ((self.stable, cash),) if not buy and cash else ()
+        return Actual(status, net, cash, kcs * value, tuple(debits), outcome.fees, row["id"], credits,
+                      FeeValue.read(proof["valuation"]) if proof["valuation"] else None)

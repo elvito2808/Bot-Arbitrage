@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
+from hashlib import sha256
 import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
@@ -9,10 +10,14 @@ import unittest
 from unittest.mock import Mock, patch
 
 from balance_manager import Requirement, Resource
-from dex.netswap.execution import Journal
+from dex.netswap.client import Intent
+from dex.netswap.config import CHAIN_ID, ROUTER
+from dex.netswap.execution import Fee, Journal, intent_hash
+from dex.saucerswap.rpc import RpcError
 from dex.saucerswap.execution import TransactionJournal
 from execution_journal import ExecutionJournal, execution_ownership
-from execution_model import Actual, Plan, Policy, PreparedAction
+from execution_model import Actual, FeeValue, Plan, Policy, PreparedAction
+from settlement_fixture import Ledger
 from kucoin.orders import Orders
 from trade_execution import Activation, ExecutionSession, TradeCoordinator
 
@@ -31,12 +36,24 @@ class Venue:
         self.current = True
         self.on_prepare = lambda: None
         self.on_send = lambda: None
+        self.ledger = None
+        self.nonce = 0
+        self.fee_quality = "exact"
         self.quote_resource = Resource(name, "1", self.resource.network, "USDT" if name == "KuCoin" else "USDC")
 
     def plan(self, side, net):
         self.plans.append((side, net))
         rate = self.prices[side]
         identity = f"{self.name}-{self.base}-{len(self.plans)}"
+
+        proof = {"side": side, "net": str(net)}
+        if self.name == "NetSwap":
+            wallet = "0x" + "12" * 20
+            draft = Intent(side.upper(), ROUTER, b"synthetic", 0, 1, 125)
+            identity = "0x" + sha256(f"{identity}/{self.nonce}".encode()).hexdigest()
+            proof.update(wallet=wallet, chain=CHAIN_ID, nonce=self.nonce, signed_hash=identity,
+                         nonce_block="0x" + "ab" * 32, intent_hash=intent_hash(draft, wallet, self.nonce),
+                         intent=vars(draft) | {"data": draft.data.hex()})
 
         def send():
             self.sent.append((identity, side, net))
@@ -45,11 +62,13 @@ class Venue:
 
         def prepare():
             self.on_prepare()
-            return PreparedAction(identity, {"side": side, "net": str(net)}, send)
+            return PreparedAction(identity, proof, send)
 
         key, principal = (self.quote_resource, -rate * net) if side == "buy" else (self.resource, net)
-        return Plan(self.operation, net, rate * net, (Requirement(key, principal, D(0), D(0)),),
-                    self.clock() + 5 if self.current else self.clock(), lambda: self.current, prepare)
+        return Plan(self.operation, net, rate * net,
+                    (Requirement(key, principal, D(0), D(0)), Requirement(self.resource, D(0), D(".3"), D(0))),
+                    self.clock() + 5 if self.current else self.clock(), lambda: self.current, prepare,
+                    (self.resource, self.quote_resource))
 
     def reconcile(self, identity, proof, timeout):
         self.events.append(("lookup", identity, timeout))
@@ -57,8 +76,16 @@ class Venue:
             return None
         status, volume, cash, fee = self.results.pop(0)
         volume = D(proof["net"]) if volume is None else D(volume)
-        debits = ((self.quote_resource, -D(cash)),) if D(cash) < 0 else ((self.resource, volume),)
-        return Actual(status, volume, D(cash), D(fee), debits, (("fee", D(fee)),), identity)
+        cash, fee = D(cash), D(fee)
+        buy = proof["side"] == "buy"
+        debits = ((self.quote_resource, -cash),) if buy else ((self.resource, volume),)
+        credits = ((self.resource, volume),) if buy else ((self.quote_resource, cash),)
+        valuation = FeeValue(self.resource.asset, D(1), "fixture-conversion", 99, 105, self.fee_quality, True,
+                             D(1) if self.fee_quality == "exact" else None)
+        actual = Actual(status, volume, cash, fee, debits + ((self.resource, fee),),
+                        ((self.resource.asset, fee),), identity, credits, valuation)
+        self.ledger.apply(self.name, identity, actual)
+        return actual
 
 
 class TradeTest(unittest.TestCase):
@@ -79,6 +106,7 @@ class TradeTest(unittest.TestCase):
         self.market = Venue("KuCoin", "HBAR", self.events, self.clock)
         self.policy = Policy(D(1), D(".15"), D(".15"), 3)
         self.available = Mock(side_effect=lambda keys: dict.fromkeys(keys, D(100000)))
+        self.ledger = Ledger(self.clock, self.available)
         self.log = Mock()
         self.bot = self.coordinator()
 
@@ -87,8 +115,10 @@ class TradeTest(unittest.TestCase):
                                 lambda: True, clock=self.clock)
 
     def coordinator(self, worker="HBAR", dex=None, market=None):
-        return TradeCoordinator(self.session, worker, dex or self.dex, market or self.market,
-                                self.available, trades=self.log)
+        dex, market = dex or self.dex, market or self.market
+        dex.ledger = market.ledger = self.ledger
+        return TradeCoordinator(self.session, worker, dex, market, self.available,
+                                trades=self.log, settlement=self.ledger)
 
     def cycle(self, **kwargs):
         return self.bot.cycle(self.policy, **kwargs)
@@ -103,6 +133,7 @@ class TradeTest(unittest.TestCase):
                     dex = Venue(venue, worker, self.events, self.clock)
                     market = Venue("KuCoin", worker, self.events, self.clock)
                     if side == "sell":
+                        dex.nonce = 1
                         dex.prices["buy"] = D("-103")
                     dex.results = self.outcomes(("-100" if side == "buy" else "101", ".1"))
                     market.results = self.outcomes(("101" if side == "buy" else "-100", ".2"))
@@ -368,6 +399,187 @@ class TradeTest(unittest.TestCase):
         self.assertFalse(manager.publish(a, {first: D(10)}, self.now + 5))
         self.assertTrue(manager.publish(b, {second: D(10)}, self.now + 5))
         self.assertFalse(manager.publish(b, {second: D(100)}, self.now + 5))
+
+    def ready_to_finish(self):
+        self.dex.results = self.outcomes(("-100", ".01"))
+        self.market.results = self.outcomes(("101", ".02"))
+        self.assertEqual(self.cycle(), "PENDING")
+        self.assertEqual(self.cycle(), "PENDING")
+        return self.journal.trade("HBAR")["id"]
+
+    def assert_unsettled(self, identity):
+        row = self.journal.trade("HBAR")
+        self.assertEqual(row["id"], identity)
+        self.assertIsNone(row["realized"])
+        self.assertIsNone(row["disposition"])
+        self.assertIn(self.market.quote_resource, self.journal.uncertain_resources("peer"))
+        self.assertFalse(self.session.balances.cancel(identity, "HBAR"))
+
+    def test_inconsistent_fresh_post_balances_do_not_release(self):
+        identity = self.ready_to_finish()
+        original = self.ledger.attribute
+
+        def mismatched(*args):
+            result = original(*args)
+            positions = result.after.positions.copy()
+            p = positions[self.market.quote_resource]
+            positions[self.market.quote_resource] = replace(p, available=p.available + D(1))
+            return replace(result, after=replace(result.after, positions=positions))
+
+        with patch.object(self.ledger, "attribute", side_effect=mismatched):
+            self.assertEqual(self.cycle(), "BLOCKED")
+            self.assert_unsettled(identity)
+        self.assertEqual(self.cycle(), "COMPLETE")
+
+    def test_authoritative_balances_without_action_attribution_stay_quarantined_after_restart(self):
+        identity = self.ready_to_finish()
+        original = self.ledger.attribute
+
+        def unattributed(*args):
+            result = original(*args)
+            return replace(result, movements=tuple(replace(item, action=None) for item in result.movements))
+
+        with patch.object(self.ledger, "attribute", side_effect=unattributed):
+            self.assertEqual(self.cycle(), "BLOCKED")
+            self.assert_unsettled(identity)
+            self.session = self.restart()
+            self.bot = self.coordinator()
+            self.assertFalse(self.session.can_admit())
+            self.assertEqual(self.cycle(), "BLOCKED")
+            self.assert_unsettled(identity)
+        self.assertEqual(self.cycle(), "COMPLETE")
+        self.assertEqual(len(self.market.sent), 1)
+
+    def test_external_cash_and_hold_changes_are_attributed_without_inflating_pnl(self):
+        identity = self.ready_to_finish()
+        self.ledger.move(self.market.quote_resource, D(50), reference="separate-cooperating-trade")
+        self.ledger.move(self.market.quote_resource, D(-5), D(5), reference="external-hold")
+        self.assertEqual(self.cycle(), "COMPLETE")
+        with sqlite3.connect(self.paths["kucoin"]) as db:
+            pnl, proof = db.execute("SELECT realized, disposition FROM arb_trades WHERE id=?", (identity,)).fetchone()
+        self.assertEqual(pnl, "0.97")
+        self.assertIn("separate-cooperating-trade", proof)
+        self.assertIn("external-hold", proof)
+
+    def test_stale_or_incomplete_attribution_never_releases(self):
+        identity = self.ready_to_finish()
+        original = self.ledger.attribute
+        for transform in (lambda result: replace(result, complete=False),
+                          lambda result: replace(result, after=replace(result.after, expires=self.now)),
+                          lambda result: replace(result, movements=result.movements[:-1])):
+            with patch.object(self.ledger, "attribute", side_effect=lambda *args: transform(original(*args))):
+                self.assertEqual(self.cycle(), "BLOCKED")
+                self.assert_unsettled(identity)
+
+    def test_crash_after_durable_attribution_before_release_preserves_safe_restart(self):
+        identity = self.ready_to_finish()
+        manager = self.session.balances
+        credit = self.market.quote_resource
+        ticket = manager.begin_refresh([credit])
+        with patch.object(manager, "settle", side_effect=Crash):
+            with self.assertRaises(Crash):
+                self.cycle()
+        self.assertFalse(manager.publish(ticket, {credit: D(100000)}, self.now + 5))
+        with sqlite3.connect(self.paths["kucoin"]) as db:
+            status, proof = db.execute("SELECT state, disposition FROM arb_trades WHERE id=?", (identity,)).fetchone()
+        self.assertEqual(status, "COMPLETE")
+        self.assertTrue(proof)
+        self.session = self.restart()
+        self.bot = self.coordinator()
+        self.assertFalse(self.bot.pending)
+        self.assertTrue(self.session.can_admit())
+
+    def test_bounded_native_value_settles_balances_without_exact_realized_pnl(self):
+        self.dex.fee_quality = "bounded"
+        identity = self.ready_to_finish()
+        self.assertEqual(self.cycle(), "COMPLETE")
+        with sqlite3.connect(self.paths["kucoin"]) as db:
+            pnl, proof = db.execute("SELECT realized, disposition FROM arb_trades WHERE id=?", (identity,)).fetchone()
+        self.assertIsNone(pnl)
+        self.assertIn('"actual_cash": "1"', proof)
+        self.assertIn('"pnl_quality": "bounded"', proof)
+        self.assertIn('"bounded_pnl": "0.97"', proof)
+        row = self.journal.actions(identity)[0]["actual"]
+        self.assertIn('"source": "fixture-conversion"', row)
+        self.assertIn('"quality": "bounded"', row)
+
+    def test_distinct_metis_hash_cannot_reuse_pending_or_terminal_nonce_across_writers(self):
+        dex = Venue("NetSwap", "METIS", self.events, self.clock)
+        market = Venue("KuCoin", "METIS", self.events, self.clock)
+        dex.results = self.outcomes(("-100", "0"))
+        market.results = self.outcomes(("101", "0"))
+        self.bot = self.coordinator("METIS", dex, market)
+        self.assertEqual(self.cycle(), "PENDING")
+        legacy = Journal(self.paths["netswap"])
+        wallet = "0x" + "12" * 20
+        draft = Intent("BUY", ROUTER, b"new data", 0, 1, 125)
+        digest = intent_hash(draft, wallet, 0)
+        fee = Fee(21000, 1, 0, 0, digest, "0x" + "ab" * 32)
+        other_id = "0x" + "cd" * 32
+        with self.assertRaises(RpcError):
+            legacy.begin(other_id, wallet, 0, draft, fee)
+        self.assertEqual(self.cycle(), "PENDING")
+        self.assertEqual(self.cycle(), "COMPLETE")
+        self.session = self.restart()
+        self.bot = self.coordinator("METIS", dex, market)
+        with self.assertRaises(RpcError):
+            legacy.begin(other_id, wallet, 0, draft, fee)
+        self.assertEqual(self.cycle(), "BLOCKED")
+        self.assertEqual(len(dex.sent), 1)
+        self.assertEqual(self.cycle(), "ABORTED")
+        dex.nonce = 1
+        self.assertEqual(self.cycle(), "PENDING")
+        self.assertEqual(len(dex.sent), 2)
+
+    def test_metis_claim_and_cross_venue_intent_rollback_together(self):
+        dex = Venue("NetSwap", "METIS", self.events, self.clock)
+        market = Venue("KuCoin", "METIS", self.events, self.clock)
+        self.bot = self.coordinator("METIS", dex, market)
+        with sqlite3.connect(self.paths["kucoin"]) as db:
+            db.execute("""CREATE TRIGGER fixture_abort BEFORE INSERT ON arb_actions
+                          BEGIN SELECT RAISE(ABORT, 'fixture journal failure'); END""")
+        self.assertEqual(self.cycle(), "BLOCKED")
+        with sqlite3.connect(self.paths["netswap"]) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM netswap").fetchone(), (0,))
+        self.assertFalse(dex.sent)
+
+    def test_action_hold_requires_explicit_release_despite_matching_total(self):
+        identity = self.ready_to_finish()
+        action = self.market.sent[0][0]
+        self.ledger.move(self.market.quote_resource, D(-4), D(4), action=("KuCoin", action), reference=action)
+        self.assertEqual(self.cycle(), "BLOCKED")
+        self.assert_unsettled(identity)
+        self.ledger.move(self.market.quote_resource, D(4), D(-4), action=("KuCoin", action), reference=action)
+        self.assertEqual(self.cycle(), "COMPLETE")
+
+    def test_failed_prerequisite_without_attribution_keeps_hold_and_no_realized_loss(self):
+        self.dex.operation = "approve"
+        self.dex.results = [("failed", "0", "0", ".01")]
+        self.assertEqual(self.cycle(), "PENDING")
+        identity = self.journal.trade("HBAR")["id"]
+        with patch.object(self.ledger, "attribute", return_value=None):
+            self.assertEqual(self.cycle(), "BLOCKED")
+            self.assert_unsettled(identity)
+        self.assertFalse(self.market.sent)
+        self.assertEqual(self.cycle(), "FIRST_FAILED")
+
+    def test_parallel_trades_reconcile_shared_usdt_credits_independently(self):
+        self.dex.results = self.outcomes(("-100", "0"))
+        self.market.results = self.outcomes(("101", "0"))
+        dex = Venue("NetSwap", "METIS", self.events, self.clock)
+        market = Venue("KuCoin", "METIS", self.events, self.clock)
+        dex.results = self.outcomes(("-100", "0"))
+        market.results = self.outcomes(("101", "0"))
+        peer = self.coordinator("METIS", dex, market)
+        self.assertEqual(self.market.quote_resource, market.quote_resource)
+        self.assertEqual(self.cycle(), "PENDING")
+        self.assertEqual(peer.cycle(self.policy), "PENDING")
+        self.assertEqual(self.cycle(), "PENDING")
+        self.assertEqual(peer.cycle(self.policy), "PENDING")
+        self.assertEqual(self.cycle(), "COMPLETE")
+        self.assertEqual(peer.cycle(self.policy), "COMPLETE")
+        with sqlite3.connect(self.paths["kucoin"]) as db:
+            self.assertEqual(db.execute("SELECT realized FROM arb_trades ORDER BY worker").fetchall(), [("1",), ("1",)])
 
     def test_host_lock_fences_second_owner_and_releases(self):
         with execution_ownership() as held:

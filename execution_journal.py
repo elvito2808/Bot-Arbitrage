@@ -5,11 +5,15 @@ from dataclasses import asdict
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import stat
 
 from balance_manager import Resource
+from dex.netswap.config import CHAIN_ID
+from dex.netswap.execution import Journal as MetisJournal, intent_hash
+from dex.netswap.client import Intent
 
 
 @contextmanager
@@ -74,6 +78,16 @@ class ExecutionJournal:
                 );
             """)
 
+            db.execute("BEGIN IMMEDIATE")
+            for table, columns in (
+                ("arb_trades", ("baseline", "floors", "disposition")),
+                ("arb_actions", ("observation",)),
+            ):
+                existing = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                for column in columns:
+                    if column not in existing:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+
     @staticmethod
     @contextmanager
     def _connect(path):
@@ -94,16 +108,77 @@ class ExecutionJournal:
                 if not self.REQUIRED[name] <= columns:
                     status[name] = "incomplete_schema"
                     continue
+                if name == "netswap":
+                    status[name] = self._inspect_metis(db)
+                    continue
                 rows = db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
                 # Prior schemas cannot prove cross-venue disposition or actual fees.
                 status[name] = "legacy_unlinked" if rows else "complete_resolved"
         return status
 
-    def start(self, identity, worker, side, policy, resources):
+    def _inspect_metis(self, db):
+        rows = db.execute("SELECT hash, wallet, nonce, intent, state FROM netswap").fetchall()
+        with self._connect(self.path) as trade_db:
+            exists = trade_db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='arb_actions'").fetchone()
+            if not exists:
+                return "legacy_unlinked" if rows else "complete_resolved"
+            linked_count = trade_db.execute("SELECT count(*) FROM arb_actions WHERE venue='NetSwap'").fetchone()[0]
+            if linked_count > len(rows):
+                return "inconsistent_nonce_link"
+            for row in rows:
+                identity, wallet, nonce, payload, state = row
+                proof = json.loads(payload)
+                trade = proof.pop("integrated_trade", None)
+                if not trade:
+                    return "legacy_unlinked"
+                self._validate_nonce(identity, proof)
+                linked = trade_db.execute("""SELECT intent, actual FROM arb_actions
+                        WHERE trade=? AND venue='NetSwap' AND identity=?""", (trade, identity)).fetchone()
+                if (not linked or json.loads(linked["intent"]) != proof or wallet != proof["wallet"]
+                        or nonce != str(proof["nonce"])):
+                    return "inconsistent_nonce_link"
+                actual = json.loads(linked["actual"]) if linked["actual"] else None
+                expected = ("SUCCESS" if actual["status"] == "success" else "FAILED") if actual else "UNKNOWN"
+                if state != expected:
+                    return "inconsistent_nonce_link"
+        return "complete_resolved"
+
+    def _metis_table(self, db):
+        path = self.paths["netswap"]
+        if path == self.path:
+            return "netswap"
+        db.execute("ATTACH DATABASE ? AS metis", (path.as_uri() + "?mode=rw",))
+        # SQLite's attached-file commit needs on-disk rollback journals and FULL sync.
+        for schema in ("main", "metis"):
+            if db.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0] != "delete":
+                raise RuntimeError("atomic Metis intent linkage requires rollback journaling")
+        db.execute("PRAGMA metis.synchronous=FULL")
+        return "metis.netswap"
+
+    @staticmethod
+    def _validate_nonce(identity, proof):
+        wallet, nonce = proof["wallet"], proof["nonce"]
+        signed_intent = proof["intent"]
+        draft = Intent(**(signed_intent | {"data": bytes.fromhex(signed_intent["data"])}))
+        if (proof["chain"] != CHAIN_ID or proof["signed_hash"] != identity
+                or not re.fullmatch(r"0x[0-9a-f]{64}", identity)
+                or not re.fullmatch(r"0x[0-9a-f]{64}", proof["nonce_block"])
+                or draft.target != proof.get("target", draft.target)
+                or intent_hash(draft, wallet, nonce) != proof["intent_hash"]):
+            raise ValueError("signed Metis nonce provenance is incomplete")
+
+    def settlement_history_complete(self):
         with self._connect(self.path) as db:
-            db.execute("INSERT INTO arb_trades VALUES (?,?,?,?,?,'ACTIVE',NULL)", (
+            return db.execute("""SELECT 1 FROM arb_trades WHERE state IN ('COMPLETE','FIRST_FAILED','ABORTED')
+                                 AND disposition IS NULL LIMIT 1""").fetchone() is None
+
+    def start(self, identity, worker, side, policy, resources, baseline, floors):
+        with self._connect(self.path) as db:
+            db.execute("""INSERT INTO arb_trades (id, worker, side, policy, resources, state, baseline, floors)
+                        VALUES (?,?,?,?,?,'ACTIVE',?,?)""", (
                 identity, worker, side, json.dumps(policy),
-                json.dumps([asdict(resource) for resource in resources]),
+                json.dumps([asdict(resource) for resource in resources]), json.dumps(baseline),
+                json.dumps([[asdict(key), str(amount)] for key, amount in floors.items()]),
             ))
 
     def trade(self, worker):
@@ -120,29 +195,60 @@ class ExecutionJournal:
         with self._connect(self.path) as db:
             return db.execute("SELECT * FROM arb_actions WHERE trade=? ORDER BY seq", (trade,)).fetchall()
 
-    def intent(self, trade, seq, venue, identity, operation, proof):
+    def intent(self, trade, seq, venue, identity, operation, proof, observation):
         with self._connect(self.path) as db:
-            db.execute("INSERT INTO arb_actions VALUES (?,?,?,?,?,?,NULL)",
-                       (trade, seq, venue, identity, operation, json.dumps(proof)))
+            if venue == "NetSwap":
+                self._validate_nonce(identity, proof)
+                table = self._metis_table(db)
+                db.execute("BEGIN IMMEDIATE")
+                MetisJournal.claim(db, table, identity, proof["wallet"], proof["nonce"],
+                                   proof | {"integrated_trade": trade})
+            db.execute("""INSERT INTO arb_actions (trade,seq,venue,identity,operation,intent,observation)
+                        VALUES (?,?,?,?,?,?,?)""",
+                       (trade, seq, venue, identity, operation, json.dumps(proof), json.dumps(observation)))
 
     def actual(self, trade, seq, actual):
         with self._connect(self.path) as db:
+            action = db.execute("SELECT venue, identity FROM arb_actions WHERE trade=? AND seq=?",
+                                (trade, seq)).fetchone()
+            if action and action["venue"] == "NetSwap":
+                table = self._metis_table(db)
+                db.execute("BEGIN IMMEDIATE")
+                status = "SUCCESS" if actual["status"] == "success" else "FAILED"
+                changed = db.execute(f"UPDATE {table} SET state=? WHERE hash=? AND state='UNKNOWN'",
+                                     (status, action["identity"]))
+                if changed.rowcount != 1:
+                    raise RuntimeError("Metis nonce claim missing or already terminal")
             row = db.execute("UPDATE arb_actions SET actual=? WHERE trade=? AND seq=? AND actual IS NULL",
                              (json.dumps(actual), trade, seq))
             if row.rowcount != 1:
                 raise RuntimeError("action already settled or missing")
 
-    def finish(self, trade, state, realized=None):
+    def finish(self, trade, state, realized=None, disposition=None):
         with self._connect(self.path) as db:
-            db.execute("UPDATE arb_trades SET state=?, realized=? WHERE id=?",
-                       (state, None if realized is None else str(realized), trade))
+            db.execute("BEGIN IMMEDIATE")
+            if state in {"COMPLETE", "FIRST_FAILED"} and (
+                not disposition or db.execute("SELECT 1 FROM arb_actions WHERE trade=? AND actual IS NULL",
+                                              (trade,)).fetchone()
+            ):
+                raise ValueError("attributed settlement required")
+            if state == "ABORTED":
+                if db.execute("SELECT 1 FROM arb_actions WHERE trade=?", (trade,)).fetchone():
+                    raise ValueError("cannot abort after a durable send intent")
+                disposition = {"no_send": True}
+            updated = db.execute("""UPDATE arb_trades SET state=?, realized=?, disposition=?
+                                  WHERE id=? AND state='ACTIVE'""",
+                       (state, None if realized is None else str(realized),
+                        json.dumps(disposition) if disposition is not None else None, trade))
+            if updated.rowcount != 1:
+                raise RuntimeError("trade already terminal or missing")
 
     def uncertain_resources(self, exclude):
         with self._connect(self.path) as db:
             rows = db.execute("""
                 SELECT resources FROM arb_trades WHERE id != ? AND (
                     state = 'INCOMPLETE' OR (state = 'ACTIVE' AND EXISTS (
-                        SELECT 1 FROM arb_actions WHERE trade = arb_trades.id AND actual IS NULL
+                        SELECT 1 FROM arb_actions WHERE trade = arb_trades.id
                     ))
                 )
             """, (exclude,)).fetchall()
