@@ -27,6 +27,7 @@ class Settings(WorkerSettings):
         if not native_units(self.amount) or not native_units(self.fee_cap):
             raise ValueError("METIS volume and fee cap must be positive")
         native_units(self.reserve)
+        self.validate_execution()
         atomic(self.profit_threshold, STABLE_SCALE)
         atomic(self.allowance_cap, STABLE_SCALE)
         for seconds in (self.interval, self.quote_validity, self.deadline,

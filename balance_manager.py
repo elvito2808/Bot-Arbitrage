@@ -67,27 +67,48 @@ class BalanceManager:
         self._lock = Lock()
         self._ticket = None
         self._observations = {}
+        self._scope_owner = object()
+        self._scope_epoch = 0
+        self._scope_revisions = {}
         self._holds = {}
 
-    def begin_refresh(self):
+    def begin_refresh(self, resources=None):
         """Obtain a generation before reading balances outside the manager."""
         with self._lock:
+            if resources is not None:
+                keys = frozenset(resources)
+                if not keys or any(not isinstance(key, Resource) for key in keys):
+                    raise ValueError("a nonempty verified resource scope is required")
+                revisions = tuple((key, self._scope_revisions.get(key, 0)) for key in keys)
+                return (self._scope_owner, self._clock(), self._scope_epoch, revisions)
             self._ticket = (object(), self._clock())
             return self._ticket
 
     def publish(self, ticket, available, expires):
-        """Replace the verified balance set. Omitted resources become unknown."""
+        """Publish verified balances for the complete set or the exact refresh scope."""
         values = dict(available)
         if any(not isinstance(key, Resource) or not _money(value) for key, value in values.items()):
             raise ValueError("invalid available balance")
         with self._lock:
-            if ticket is None or ticket is not self._ticket:
+            if not isinstance(ticket, tuple) or len(ticket) < 2 or not _fresh(ticket[1], expires, self._clock()):
+                return False
+            started = ticket[1]
+            observations = {key: (Fraction(value), started, expires) for key, value in values.items()}
+            if ticket is self._ticket:
+                self._ticket = None
+                self._scope_epoch += 1
+                self._scope_revisions.clear()
+                self._observations = observations
+                return True
+            if len(ticket) != 4 or ticket[0] is not self._scope_owner or ticket[2] != self._scope_epoch:
+                return False
+            revisions = dict(ticket[3])
+            if (revisions.keys() != values.keys()
+                    or any(self._scope_revisions.get(key, 0) != rev for key, rev in revisions.items())):
                 return False
             self._ticket = None
-            started = ticket[1]
-            if not _fresh(started, expires, self._clock()):
-                return False
-            self._observations = {key: (Fraction(value), started, expires) for key, value in values.items()}
+            self._scope_revisions.update({key: revision + 1 for key, revision in revisions.items()})
+            self._observations.update(observations)
             return True
 
     def invalidate(self, resources):
@@ -97,6 +118,7 @@ class BalanceManager:
     def _invalidate(self, resources):
         self._ticket = None
         for key in resources:
+            self._scope_revisions[key] = self._scope_revisions.get(key, 0) + 1
             self._observations.pop(key, None)
 
     def reserve(self, identity, owner, requirements, expires):

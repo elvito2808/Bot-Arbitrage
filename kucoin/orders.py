@@ -169,7 +169,7 @@ class Orders:
         return outcome
 
 
-def settle(row, fills, intent):
+def settle(row, fills, intent, *, allow_terminal_partial=False):
     order_id, payload = row["id"], intent["payload"]
     size = funds = Decimal(0)
     fees = {}
@@ -218,9 +218,15 @@ def settle(row, fills, intent):
             actual_quote_fee += fees.get("KCS", Decimal(0)) * Decimal(intent["kcs_price"])
         within_bound = (funds + actual_quote_fee <= Decimal(intent["maximum_quote"]) if buy
                         else funds - actual_quote_fee >= Decimal(intent["minimum_quote"]))
-        complete = (size == Decimal(payload["size"]) and net == Decimal(intent["net"])
-                    and set(fees) == {currency} and within_bound
-                    and row.get("feeCurrency") == currency
-                    and number(row.get("fee"), zero=True) == fees[currency]
-                    and number(row.get("tax"), zero=True) == 0)
-        return Outcome("FULL_FILL" if complete else "ANOMALOUS", order_id, size, funds, tuple(sorted(fees.items())))
+        policy_matches = (set(fees) == {currency} and row.get("feeCurrency") == currency
+                          and number(row.get("fee"), zero=True) == fees[currency]
+                          and number(row.get("tax"), zero=True) == 0)
+        requested, target = Decimal(payload["size"]), Decimal(intent["net"])
+        complete = size == requested and net == target and within_bound and policy_matches
+        if complete:
+            status = "FULL_FILL"
+        elif allow_terminal_partial and policy_matches and 0 < size < requested and 0 < net < target:
+            status = "TERMINAL_PARTIAL"
+        else:
+            status = "ANOMALOUS"
+        return Outcome(status, order_id, size, funds, tuple(sorted(fees.items())))

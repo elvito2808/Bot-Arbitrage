@@ -3,7 +3,7 @@
 > **مرجع اصلی و الزامی پروژه.** هر گفتگوی جدید، هر عامل کدنویسی و هر مرحله اجرا باید **قبل از هر اقدام** آخرین نسخه این فایل را از شاخه `main` بخواند و با تصمیمات، وضعیت و موارد باز آن هماهنگ شود.
 >
 > **آخرین به‌روزرسانی:** 2026-12-08
-> **وضعیت کل پروژه:** هماهنگی آفلاین Workerهای HBAR و METIS تحویل شد؛ در انتظار بررسی مستقل مرحلهٔ ۷. بررسی VPS پس از تکمیل همه مراحل.
+> **وضعیت کل پروژه:** پیاده‌سازی آفلاین مرحلهٔ ۸ تحویل شد؛ در انتظار بررسی مستقل و پذیرش مالک. Normal غیرفعال است.
 > **مخزن اصلی:** `elvito2808/Bot-Arbitrage` — private — `main`
 > **مالک تصمیمات:** مالک پروژه؛ هیچ فرض نامطمئنی به‌جای تأیید مالک ثبت نشود.
 
@@ -138,7 +138,7 @@ Bot-Arbitrage/
 5. بررسی مستندات جاری و سپس پیاده‌سازی مستقل KuCoin — **پیشنهادی**
 6. پیاده‌سازی منطق مشترک آربیتراژ و اجرای Worker نخست در Simulation — **پیشنهادی**
 7. اجرای همزمان Workerها و مدیریت منابع مشترک — **تست داخلی انجام شد؛ در انتظار بررسی مستقل**
-8. تکمیل منطق ارسال معامله، کنترل شکست، وضعیت سفارش/تراکنش و بررسی مدیریت‌شده با تأیید جداگانه مالک — **پیشنهادی**
+8. تکمیل منطق ارسال معامله، کنترل شکست، وضعیت سفارش/تراکنش و بررسی مدیریت‌شده با تأیید جداگانه مالک — **تست داخلی انجام شد؛ در انتظار بررسی مستقل**
 9. راهنمای نهایی کنترل و اجرای VPS — **پیشنهادی**
 
 در هر مرحله، کدنویسی و تست‌های داخلی فقط در محیط آفلاین انجام شوند. ابزار تشخیص عملی صرفاً برای اجرای مالک روی VPS تولید شود و **خودکار اجرا نشود**.
@@ -430,3 +430,11 @@ Bot-Arbitrage/
 ## Stage 8 — ARB-EXEC-DESIGN-001 / ARB-EXEC-IMPL-001
 
 Owner decisions 68–85 approved; binding detailed policy and W01–W15 in [Codex mission](project/missions/ARB-EXEC-IMPL-001.md). Targeted design reviews: [01](project/evidence/execution/ARB-EXEC-REVIEW-01.md), [02](project/evidence/execution/ARB-EXEC-REVIEW-02.md), [03](project/evidence/execution/ARB-EXEC-REVIEW-03.md). CP-ARB-EXEC-REL-001 authorizes offline implementation only. Remaining relevant source/test-body inspection is W01 before editing; no exhaustive audit claimed. Preserve all prior decisions and open evidence. Normal disabled; no live or VPS tests, real signing, orders, approvals, transactions or transfers. Owner VPS read-only checks after development; explicit separate activation approval required. Delivery and independent acceptance pending.
+
+### 2026-12-08 — ARB-EXEC-IMPL-001 — تحویل آفلاین مرحلهٔ ۸
+
+- checkpoint مجوز `CP-ARB-EXEC-REL-001` با SHA `0608c894e8366a2b618da49d1a23e3a72a7be60c`. در اجرای تزریقی هر چهار جهت، DEX نخست است. پیش‌نیازها، swap و سفارش‌های FOK در journal موجود KuCoin با یک شناسهٔ معامله پیوند دارند. رزرو هر دو سمت، هزینه‌ها و ذخیرهٔ محافظت‌شده اتمی و حافظه‌ای است.
+- نتیجهٔ نامعلوم تنها با همان شناسه بررسی می‌شود. تکمیل یا تلاش بعدی پس از نتیجهٔ قطعی، با مقدار خالص باقیمانده و کران قیمت و زیان انجام می‌شود. زیان محاسبه‌شدهٔ مجاز هر Worker پیش‌فرض ۰٫۱۵ USDT است؛ بیشینهٔ پیش‌فرض تلاش مجدد سه بار. نتیجهٔ ناقص سود تحقق‌یافته تولید نمی‌کند. RELOAD تا تعیین تکلیف تنظیمات جاری را حفظ می‌کند.
+- ۱۰۵ رگرسیون و ۳۵ تست مرحلهٔ ۸، مجموعاً ۱۴۰ تست، با منع `socket` و `socketpair` موفق شدند. آزمون زنجیره و سفارش با ارائه‌دهندگان مصنوعی انجام شد. هیچ آزمایش شبکه، VPS، امضای واقعی، سفارش، تأیید، تراکنش یا انتقال انجام نشد.
+- راه‌اندازی مجدد ارسال خودکار ندارد. سوابق قدیمی فاقد پیوند، journal ناخوانا یا شواهد ناقص پذیرش را می‌بندند. قفل اجرای محلی به میزبان و فضای نام فایل مشترک محدود است. وضعیت نیمه‌تمام نیاز به تعیین تکلیف معتبر دارد.
+- ABI/alias مستقر و شواهد HTS/Hedera، ABI و استخر Metis و هزینهٔ کامل L1/L2، سیاست کارمزد و صفحه‌بندی واقعی KuCoin، رکوردهای نهایی و شواهد حساب و VPS مالک تأیید نشده‌اند. Normal غیرفعال است. گام بعد بررسی مستقل Project Agent 0 و تصمیم مالک است. [گزارش تحویل مرحلهٔ ۸](project/evidence/execution/ARB-EXEC-IMPL-001.md)

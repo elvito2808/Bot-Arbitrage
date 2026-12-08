@@ -56,13 +56,13 @@ class Credentials:
         return cls(*(os.getenv("KUCOIN_API_" + name, "") for name in ("KEY", "SECRET", "PASSPHRASE")),
                    os.getenv("KUCOIN_API_KEY_VERSION", "3"))
 
-    def headers(self, target, timestamp):
+    def headers(self, target, timestamp, *, method="GET", body=""):
         def signature(value):
             return b64encode(hmac.digest(self.secret.encode(), value.encode(), "sha256")).decode()
 
         return {"KC-API-KEY": self.key, "KC-API-KEY-VERSION": self.version,
                 "KC-API-TIMESTAMP": str(timestamp),
-                "KC-API-SIGN": signature(f"{timestamp}GET{target}"),
+                "KC-API-SIGN": signature(f"{timestamp}{method}{target}{body}"),
                 "KC-API-PASSPHRASE": signature(self.passphrase)}
 
 
@@ -99,13 +99,14 @@ class ClassicRest:
             headers.update(self.credentials.headers(target, now))
         return self._request(method, target, pool, headers)
 
-    def _request(self, method, target, pool, headers):
+    def _request(self, method, target, pool, headers, *, body=None, timeout=None):
+        timeout = self.settings.timeout if timeout is None else min(timeout, self.settings.timeout)
         with self._lock:
             now = self.clock()
             if now < self._blocked[pool]:
                 raise Unavailable("KuCoin REST rate limit cooling down")
             scheduled = max(now, self._next[pool])
-            if scheduled - now >= self.settings.timeout:
+            if scheduled - now >= timeout:
                 raise Unavailable("KuCoin REST queue budget exceeded")
             self._next[pool] = scheduled + 0.2
         if scheduled > now:
@@ -115,9 +116,12 @@ class ClassicRest:
                 raise Unavailable("KuCoin REST rate limit cooling down")
         conn = None
         try:
-            conn = self.connection(API_HOST, timeout=self.settings.timeout)
+            conn = self.connection(API_HOST, timeout=timeout)
             conn._create_connection = lambda addr, timeout, source: dial(*addr, timeout, self.settings.ipv4)
-            conn.request(method, target, headers=headers)
+            if body is None:
+                conn.request(method, target, headers=headers)
+            else:
+                conn.request(method, target, body=body, headers=headers)
             response = conn.getresponse()
             raw = response.read(2**20 + 1)
             try:

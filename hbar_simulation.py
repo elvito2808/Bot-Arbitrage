@@ -1,15 +1,16 @@
 """Read-only SaucerSwap/KuCoin integration for the first HBAR Worker."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 
 from arbitrage import BalanceSnapshot, Evidence, Leg, Result, ZERO, evaluate
 from dex.saucerswap.config import HBAR_SCALE, USDC_SCALE, atomic
 from dex.saucerswap.execution import Fee
 from dex.saucerswap.rpc import RpcError
+from execution_model import Policy
 from kucoin.client import FeePolicy, bounded_side
 from kucoin.transport import Unavailable
-from workers import HbarWorker
+from workers import HbarWorker, RELOADABLE
 
 DEX = "SaucerSwap"
 CEX = "KuCoin"
@@ -53,10 +54,68 @@ class IntegratedSimulationWorker(HbarWorker):
         self._legacy_due = float("-inf")
         self._legacy_snapshot = None
         self._dex_balance = None
+        self.execution = None
+        self._execution_reload = None
+        self._runtime_stop = None
+
+    def bind_execution(self, coordinator):
+        if coordinator.worker != self.base:
+            raise ValueError("execution route does not match worker")
+        self.execution = coordinator
+        coordinator.stop_requested = self._stopping
+        coordinator.reload_requested = self._reload_waiting
+
+    def control(self, command, changes):
+        with self._lock:
+            if self.execution is not None and self.execution.pending and command == "RELOAD":
+                if not isinstance(changes, dict) or set(changes) - RELOADABLE:
+                    raise ValueError("invalid RELOAD or restart-only setting")
+                self._candidate(changes)
+                self._execution_reload = dict(changes)
+                return "DEFERRED"
+            return super().control(command, changes)
+
+    def _execution_policy(self):
+        settings = self.dex.settings
+        return Policy(settings.amount, settings.profit_threshold, settings.max_loss,
+                      settings.second_leg_retries, settings.receipt_timeout,
+                      tuple((key, str(value)) for key, value in vars(settings).items()))
+
+    def tick(self):
+        with self._lock:
+            if self.execution is not None and self.execution.pending:
+                return self.execution.cycle(self._execution_policy(), draining=True)
+            if self._execution_reload is not None:
+                changes, self._execution_reload = self._execution_reload, None
+                self.control("RELOAD", changes)
+            if self.execution is not None and self.mode == "Normal" and self.dex.settings.enabled:
+                return self.execution.cycle(self._execution_policy(), draining=self._stopping())
+            return super().tick()
+
+    def _stopping(self):
+        return self._runtime_stop is not None and self._runtime_stop.is_set()
+
+    def _reload_waiting(self):
+        with self._reload_lock:
+            return self._requested_reload is not None
+
+    def run(self, stop):
+        self._runtime_stop = stop
+        try:
+            super().run(stop)
+        finally:
+            if self.execution is not None:
+                # One bounded drain turn. Any uncertain identity is preserved
+                # for lookup on the next start.
+                if self.execution.pending:
+                    self.execution.cycle(self._execution_policy(), draining=True)
 
     def _candidate(self, changes):
-        if changes.get("mode", "Simulation") != "Simulation":
-            raise ValueError("integrated workers support Simulation only")
+        mode = changes.get("mode", self.mode)
+        if mode == "Normal":
+            if self.execution is None or not self.execution.session.authorized():
+                raise ValueError("integrated Normal activation is unavailable")
+            return replace(self.dex.settings, **{key: value for key, value in changes.items() if key != "mode"}), mode
         return super()._candidate(changes)
 
     def _refresh_periodic(self):

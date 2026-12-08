@@ -62,7 +62,7 @@ def require_bounded_fee(fee, intent, wallet, nonce, quote, fee_cap):
         raise RpcError("complete bounded L2 and L1 fees unavailable or above cap")
 
 
-def plan_trade(dex, side, quote, wallet, balances, market, estimate, nonce, *, prior_fees=0):
+def bounded_steps(dex, side, quote, wallet, balances, estimate, nonce):
     intent = dex.prepare(side, quote, wallet)
     if type(nonce) is not int or not 0 <= nonce < 2**64 - 2:
         raise RpcError("invalid native nonce")
@@ -87,6 +87,12 @@ def plan_trade(dex, side, quote, wallet, balances, market, estimate, nonce, *, p
     maximum = sum(fee.maximum for fee in fees)
     if balances.native < intent.value + native_units(dex.settings.reserve) + maximum:
         raise RpcError("insufficient METIS after principal, fee bounds and reserve")
+    return tuple(zip(intents, fees)), maximum
+
+
+def plan_trade(dex, side, quote, wallet, balances, market, estimate, nonce, *, prior_fees=0):
+    steps, maximum = bounded_steps(dex, side, quote, wallet, balances, estimate, nonce)
+    intent = steps[-1][0]
     if (not isinstance(market, MarketQuote) or market.hbar_units != quote.amount
             or not isfinite(market.expires) or dex.clock() >= min(quote.expires, market.expires)):
         raise RpcError("fresh full-volume opposing market quote unavailable")
@@ -103,7 +109,7 @@ def plan_trade(dex, side, quote, wallet, balances, market, estimate, nonce, *, p
         dex.logger.debug("%s execution gas and L1 bounds %s; network m.USDT=%s; profit=%s",
                          side, [(fee.gas * fee.gas_price, fee.l1_estimate, fee.l1_maximum)
                                 for fee in fees], network, profit)
-    return Plan(tuple(zip(intents, fees)), maximum, profit, min(quote.expires, market.expires))
+    return Plan(steps, maximum, profit, min(quote.expires, market.expires))
 
 
 def sign_intent(intent, fee, wallet, nonce, load_key):

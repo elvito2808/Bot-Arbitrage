@@ -50,6 +50,30 @@ class ConsensusRecord:
     consensus_timestamp: int
 
 
+def validate_record(record, expected_hash, operation, max_fee, hbar_units, usdc_limit):
+    if (not isinstance(record, ConsensusRecord) or record.transaction_hash != expected_hash
+            or record.operation != operation or type(record.consensus_timestamp) is not int
+            or record.consensus_timestamp <= 0 or not isinstance(record.receipt, Receipt)):
+        return None
+    result = record.receipt
+    if any(value is not None and (type(value) is not int or value < 0)
+           for value in (result.actual_fee, result.hbar_units, result.usdc_units)):
+        return None
+    if (operation != "swap" or result.status != Status.SUCCESS) and (
+        result.hbar_units or result.usdc_units
+    ):
+        return None
+    if result.actual_fee is not None and result.actual_fee > max_fee:
+        return None
+    if result.hbar_units is not None and operation == "swap" and result.status == Status.SUCCESS:
+        if result.hbar_units != hbar_units:
+            return None
+    if result.usdc_units is not None and operation == "swap" and result.status == Status.SUCCESS:
+        if (not result.usdc_units or usdc_limit > 0 and result.usdc_units > usdc_limit
+                or usdc_limit < 0 and result.usdc_units < -usdc_limit):
+            return None
+    return result
+
 class NativePort(Protocol):
     def observe(self, account_id: str, block: str) -> AccountObservation: ...
     def gas_limit(self, swap, quote) -> int: ...
@@ -89,28 +113,7 @@ class NativeExecutor:
         if not expected_hash or not operation or max_fee is None or hbar_units is None or usdc_limit is None:
             return None
         record = self.port.record(transaction_id, timeout)
-        if (not isinstance(record, ConsensusRecord) or record.transaction_hash != expected_hash
-                or record.operation != operation or type(record.consensus_timestamp) is not int
-                or record.consensus_timestamp <= 0 or not isinstance(record.receipt, Receipt)):
-            return None
-        result = record.receipt
-        if any(value is not None and (type(value) is not int or value < 0)
-               for value in (result.actual_fee, result.hbar_units, result.usdc_units)):
-            return None
-        if (operation != "swap" or result.status != Status.SUCCESS) and (
-            result.hbar_units or result.usdc_units
-        ):
-            return None
-        if result.actual_fee is not None and result.actual_fee > max_fee:
-            return None
-        if result.hbar_units is not None and operation == "swap" and result.status == Status.SUCCESS:
-            if result.hbar_units != hbar_units:
-                return None
-        if result.usdc_units is not None and operation == "swap" and result.status == Status.SUCCESS:
-            if (not result.usdc_units or usdc_limit > 0 and result.usdc_units > usdc_limit
-                    or usdc_limit < 0 and result.usdc_units < -usdc_limit):
-                return None
-        return result
+        return validate_record(record, expected_hash, operation, max_fee, hbar_units, usdc_limit)
 
     def reconcile(self):
         scope = self.account_id if self.journal.pending(self.account_id) else "HBAR"

@@ -110,7 +110,7 @@ class _FeedLog:
             log.debug(message)
 
 
-def main():
+def main(*, execution_factory=None):
     parser = argparse.ArgumentParser(description="Run HBAR and optionally METIS in Simulation")
     parser.add_argument("--settings", type=Path, help="HBAR JSON settings")
     parser.add_argument("--metis-settings", type=Path, help="METIS JSON settings")
@@ -156,9 +156,11 @@ def main():
             specs.append(("METIS", METIS_CHAIN_ID, _metis_worker, options.metis_settings))
     active = []
     for name, chain_id, build, path in specs:
-        log, _ = worker_logging(name, chain_id=chain_id)
+        log, trades = worker_logging(name, chain_id=chain_id)
         try:
             worker = build(log)
+            if integrated and execution_factory is not None:
+                worker.bind_execution(execution_factory(worker, trades))
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
             log.error("Invalid Worker wallet, RPC URL or deployment settings")
             continue

@@ -1,0 +1,306 @@
+"""DEX-first execution over independently supplied, evidenced venue adapters."""
+
+from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from decimal import Decimal, localcontext
+import json
+import sqlite3
+from threading import Lock
+from time import monotonic
+from uuid import uuid4
+
+from arbitrage import _fresh, _money
+from balance_manager import BalanceManager, Requirement, Resource, startup_admitted
+from execution_journal import execution_ownership
+from execution_model import Actual, Policy, ZERO
+
+
+@dataclass(frozen=True)
+class Activation:
+    stage_accepted: bool = False
+    offline_tests_verified: bool = False
+    owner_vps_verified: bool = False
+    deployment_verified: bool = False
+    fees_verified: bool = False
+    explicitly_authorized: bool = False
+
+    def granted(self):
+        return all(value is True for value in vars(self).values())
+
+
+def _costs(requirements):
+    costs = defaultdict(Decimal)
+    for req in requirements:
+        if not all(_money(v) for v in (req.principal, req.maximum_fee, req.protected)):
+            raise ValueError("missing bounded funding")
+        costs[req.resource] += req.principal + req.maximum_fee
+    return costs
+
+
+class ExecutionSession:
+    """Shared by all execution workers while host ownership is held."""
+
+    def __init__(self, journal, ownership, activation, account_audit, *, clock=monotonic):
+        self.journal, self.ownership, self.activation = journal, ownership, activation
+        self.account_audit, self.clock = account_audit, clock
+        self.admission = Lock()
+        self.restarted = {row["id"] for row in journal.open()}
+        self.balances = BalanceManager(journal.inspect, clock=clock)
+        self.budgets = {}
+
+    def authorized(self):
+        try:
+            proof = self.activation()
+            return (self.ownership() is True and isinstance(proof, Activation) and proof.granted()
+                    and self.account_audit() is True and startup_admitted(self.journal.inspect))
+        except Exception:
+            return False
+
+    def can_admit(self):
+        return self.authorized() and not self.restarted.intersection(row["id"] for row in self.journal.open()
+                                                              if row["state"] == "ACTIVE")
+
+
+@contextmanager
+def owned_execution(journal, activation, account_audit, *, clock=monotonic):
+    """Keep ownership for the full lifetime of a shared execution session."""
+    with execution_ownership() as ownership:
+        yield ExecutionSession(journal, ownership, activation, account_audit, clock=clock)
+
+
+class TradeCoordinator:
+    def __init__(self, session, worker, dex, market, read_available=None, *, trades=None):
+        self.session, self.worker, self.dex, self.market = session, worker, dex, market
+        self.read_available, self.trades = read_available or self._venue_balances, trades
+        self._lock = Lock()
+        self.stop_requested = lambda: False
+        self.reload_requested = lambda: False
+
+    @property
+    def pending(self):
+        return self.session.journal.trade(self.worker) is not None
+
+    def cycle(self, policy, *, draining=False, continue_trade=True):
+        with self._lock, localcontext() as precision:
+            precision.prec = 100
+            try:
+                trade = self.session.journal.trade(self.worker)
+                if trade:
+                    return self._advance(trade, continue_trade, policy)
+                if not draining and not self._admission_paused() and self.session.can_admit():
+                    for side in ("buy", "sell"):
+                        try:
+                            result = self._start(side, policy)
+                        except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError):
+                            continue
+                        if result is not None:
+                            return result
+            except (OSError, sqlite3.Error, RuntimeError, ValueError, ArithmeticError, TypeError, KeyError):
+                return "BLOCKED"
+        return None
+
+    def _plans(self, side, policy):
+        first = self.dex.plan(side, policy.amount)
+        second = self.market.plan("sell" if side == "buy" else "buy", policy.amount)
+        self._valid_plan(first, policy.amount)
+        self._valid_plan(second, policy.amount)
+        return first, second
+
+    def _valid_plan(self, plan, net):
+        now = self.session.clock()
+        if (not _money(net, positive=True) or plan.net != net or not isinstance(plan.cash_floor, Decimal)
+                or not plan.cash_floor.is_finite() or not _fresh(now, plan.expires, now)
+                or not plan.requirements or not plan.current()):
+            raise ValueError("expired or unverified final plan")
+
+    def _venue_balances(self, resources):
+        values = {}
+        for adapter in (self.dex, self.market):
+            if any(key.venue == adapter.name.upper() for key in resources):
+                values.update(adapter.available())
+        return values
+
+    def _observe(self, resources):
+        values = dict(self.read_available(frozenset(resources)))
+        if any(key not in values or not _money(values[key]) for key in resources):
+            raise ValueError("authoritative available balances missing")
+        return {key: values[key] for key in resources}
+
+    def _start(self, side, policy):
+        session, journal = self.session, self.session.journal
+        first, second = self._plans(side, policy)
+        if first.cash_floor + second.cash_floor <= policy.threshold:
+            return None
+        requirements = first.requirements + second.requirements
+        if side == "sell":
+            # Prefund quote headroom for a worse completion buy within the
+            # frozen aggregate loss limit, including initial bounded fees.
+            quote_funding = next((req for req in second.requirements if req.resource.asset == "USDT"), None)
+            if quote_funding:
+                headroom = first.cash_floor + second.cash_floor + policy.max_loss
+                requirements += (Requirement(quote_funding.resource, headroom, ZERO, ZERO),)
+        costs = _costs(requirements)
+        ticket = session.balances.begin_refresh(costs)
+        values = self._observe(costs)
+        identity = uuid4().hex
+        expiry = min(first.expires, second.expires)
+        with session.admission:
+            if (self._admission_paused() or not session.can_admit() or costs.keys() & journal.uncertain_resources(identity)
+                    or not session.balances.publish(ticket, values, expiry)
+                    or not session.balances.reserve(identity, self.worker, requirements, expiry)):
+                return None
+            try:
+                journal.start(identity, self.worker, side, policy.record(),
+                              set(costs) | set(first.affected) | set(second.affected))
+                if not session.balances.dispatch(identity, self.worker):
+                    journal.finish(identity, "ABORTED")
+                    return None
+            finally:
+                session.balances.cancel(identity, self.worker)
+            session.budgets[identity] = costs
+        return self._send(journal.trade(self.worker), (), self.dex, self._joint(first, second), expiry)
+
+    def _advance(self, trade, continue_trade, runtime_policy):
+        session, journal = self.session, self.session.journal
+        identity = trade["id"]
+        if trade["state"] == "INCOMPLETE":
+            return "INCOMPLETE"
+        actions = journal.actions(identity)
+        record = json.loads(trade["policy"])
+        policy = Policy(Decimal(record["amount"]), Decimal(record["threshold"]), Decimal(record["max_loss"]),
+                        record["retries"], record["timeout"], tuple(tuple(item) for item in record["settings"]))
+        if actions and actions[-1]["actual"] is None:
+            action = actions[-1]
+            adapter = self.market if action["venue"] == self.market.name else self.dex
+            if adapter.name != action["venue"] or session.ownership() is not True:
+                return "BLOCKED"
+            started = session.clock()
+            try:
+                settlement = adapter.reconcile(action["identity"], json.loads(action["intent"]), policy.timeout)
+            except (OSError, RuntimeError, ValueError, TypeError, ArithmeticError, KeyError):
+                settlement = None
+            if not isinstance(settlement, Actual) or session.clock() - started >= policy.timeout:
+                self._log(identity, "result", action["identity"], action["operation"], "UNKNOWN",
+                          None, (), None, action["seq"])
+                return "UNKNOWN"
+            journal.actual(identity, action["seq"], settlement.record())
+            self._log(identity, "result", action["identity"], action["operation"], settlement.status,
+                      settlement.net, settlement.fees, settlement.pnl, action["seq"])
+            actions = journal.actions(identity)
+        actuals = [Actual.read(json.loads(action["actual"])) for action in actions]
+        if not actions:
+            return self._finish(trade, "ABORTED", ZERO)
+        pnl = sum((actual.pnl for actual in actuals), ZERO)
+        dex_swap = [actual for action, actual in zip(actions, actuals) if action["operation"] == "swap"]
+        market_actuals = [actual for action, actual in zip(actions, actuals) if action["venue"] == self.market.name]
+        if not dex_swap and actuals[-1].status == "failed":
+            return self._finish(trade, "FIRST_FAILED", pnl)
+        if dex_swap and dex_swap[0].status == "failed" and not dex_swap[0].net:
+            return self._finish(trade, "FIRST_FAILED", pnl)
+        if dex_swap:
+            residual = dex_swap[0].net - sum((actual.net for actual in market_actuals), ZERO)
+            if residual == 0 and dex_swap[0].net > 0:
+                return self._finish(trade, "COMPLETE", pnl)
+            if residual <= 0 or len(market_actuals) >= 1 + policy.retries:
+                return self._incomplete(trade, "residual or retry limit")
+        # Recovery never submits, including after a crash between legs.
+        if (identity in session.restarted or self.stop_requested()) and not dex_swap:
+            return self._finish(trade, "FIRST_FAILED", pnl)
+        if identity in session.restarted:
+            return self._incomplete(trade, "restart requires authoritative operator disposition")
+        if not session.authorized() or not continue_trade or runtime_policy.settings != policy.settings:
+            return "PAUSED"
+        side = trade["side"]
+        if not dex_swap:
+            first, second = self._plans(side, policy)
+            if first.operation in {action["operation"] for action in actions}:
+                return self._incomplete(trade, "prerequisite not reflected in fresh state")
+            if pnl + first.cash_floor + second.cash_floor <= policy.threshold:
+                return self._finish(trade, "FIRST_FAILED", pnl)
+            self._check_remaining(trade, first.requirements + second.requirements, actuals)
+            return self._send(trade, actions, self.dex, self._joint(first, second), min(first.expires, second.expires))
+        second = self.market.plan("sell" if side == "buy" else "buy", residual)
+        self._valid_plan(second, residual)
+        if pnl + second.cash_floor < -policy.max_loss:
+            self._log(identity, "completion", "-", "loss bound", "BLOCKED", residual, (), None, len(market_actuals))
+            return "LOSS_BOUND"
+        self._check_remaining(trade, second.requirements, actuals)
+        return self._send(trade, actions, self.market, second, second.expires)
+
+    @staticmethod
+    def _joint(first, second):
+        return replace(first, current=lambda: first.current() and second.current(),
+                       requirements=first.requirements + second.requirements)
+
+    def _check_remaining(self, trade, requirements, prior):
+        costs = _costs(requirements)
+        for actual in prior:
+            for resource, debit in actual.debits:
+                costs[resource] += debit
+        budget = self.session.budgets[trade["id"]]
+        if any(key not in budget or debit > budget[key] for key, debit in costs.items()):
+            raise ValueError("remaining plan exceeds original reservation")
+        required = _costs(requirements)
+        floors = defaultdict(Decimal)
+        for item in requirements:
+            floors[item.resource] = max(floors[item.resource], item.protected)
+        values = self._observe(required)
+        if any(values[key] < debit + floors[key] for key, debit in required.items()):
+            raise ValueError("refreshed funds are insufficient")
+
+    def _send(self, trade, actions, adapter, plan, expiry):
+        session, journal = self.session, self.session.journal
+        identity = trade["id"]
+        if not self._send_allowed(plan, expiry, initial=not actions):
+            return "PAUSED"
+        action = plan.prepare()
+        if not self._send_allowed(plan, expiry, initial=not actions):
+            return "PAUSED"
+        with session.admission:
+            needed = {requirement.resource for requirement in plan.requirements}
+            if needed & journal.uncertain_resources(identity):
+                return "BLOCKED"
+            journal.intent(identity, len(actions), adapter.name, action.identity, plan.operation, action.proof)
+        # If the process dies or authorization is revoked here, only lookup
+        # this durable identity. An absent order/receipt is not proof of failure.
+        if not self._send_allowed(plan, expiry, initial=not actions):
+            return "UNKNOWN"
+        self._log(identity, "intent", action.identity, plan.operation, "pending", plan.net, (), None,
+                  sum(item["venue"] == adapter.name for item in actions))
+        try:
+            action.send()
+        except Exception:
+            return "UNKNOWN"
+        return "PENDING"
+
+    def _admission_paused(self):
+        return self.stop_requested() or self.reload_requested()
+
+    def _send_allowed(self, plan, expiry, *, initial):
+        return ((not initial or not self._admission_paused())
+                and self.session.clock() < expiry and plan.current()
+                and self.session.authorized() and self.session.clock() < expiry
+                and (not initial or not self._admission_paused()))
+
+    def _finish(self, trade, state, pnl):
+        session = self.session
+        identity = trade["id"]
+        resources = {Resource(**key) for key in json.loads(trade["resources"])}
+        self._observe(resources)
+        session.journal.finish(identity, state, pnl)
+        session.balances.settle(identity, self.worker, "success" if state == "COMPLETE" else "failure",
+                                reconciled=True)
+        session.budgets.pop(identity, None)
+        self._log(identity, "trade", "-", "-", state, None, (), pnl, None)
+        return state
+
+    def _incomplete(self, trade, reason):
+        self.session.journal.finish(trade["id"], "INCOMPLETE")
+        self._log(trade["id"], "trade", "-", reason, "INCOMPLETE", None, (), None, None)
+        return "INCOMPLETE"
+
+    def _log(self, trade, event, venue_id, operation, state, net, fees, pnl, attempt):
+        if self.trades:
+            self.trades.info("trade_id=%s %s venue_id=%s operation=%s status=%s net=%s fees=%s pnl=%s step=%s",
+                             trade, event, venue_id, operation, state, net, fees, pnl, attempt)

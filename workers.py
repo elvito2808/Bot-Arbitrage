@@ -11,7 +11,8 @@ from dex.saucerswap.opportunity import Opportunity, compare
 from dex.saucerswap.rpc import RpcError
 
 
-RELOADABLE = frozenset({"amount", "profit_threshold", "interval", "enabled", "log_level", "mode"})
+RELOADABLE = frozenset({"amount", "profit_threshold", "interval", "enabled", "log_level", "mode",
+                        "max_loss", "second_leg_retries"})
 
 
 @dataclass(frozen=True)
@@ -181,7 +182,7 @@ def reload_values(raw):
     if not isinstance(raw, dict):
         raise ValueError("Worker reload expects a JSON object")
     values = dict(raw)
-    for name in ("amount", "profit_threshold"):
+    for name in ("amount", "profit_threshold", "max_loss"):
         if name in values:
             if not isinstance(values[name], str):
                 raise ValueError("monetary settings must be decimal strings")

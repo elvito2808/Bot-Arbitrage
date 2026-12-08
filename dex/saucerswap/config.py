@@ -66,10 +66,13 @@ class Settings:
     reserve: Decimal = Decimal("10")
     enabled: bool = True
     log_level: str = "INFO"
+    max_loss: Decimal = Decimal("0.15")
+    second_leg_retries: int = 3
 
     def __post_init__(self):
         if not atomic(self.amount, HBAR_SCALE) or not atomic(self.fee_cap, HBAR_SCALE):
             raise ValueError("amount and fee cap must be positive")
+        self.validate_execution()
         atomic(self.profit_threshold, USDC_SCALE)
         atomic(self.allowance_cap, USDC_SCALE)
         atomic(self.reserve, HBAR_SCALE)
@@ -81,6 +84,11 @@ class Settings:
             raise ValueError("slippage must be between 0 and 9999 basis points")
         if type(self.enabled) is not bool or self.log_level not in {"INFO", "DEBUG"}:
             raise ValueError("invalid Worker controls")
+
+    def validate_execution(self):
+        atomic(self.max_loss, USDC_SCALE)
+        if type(self.second_leg_retries) is not int or not 0 <= self.second_leg_retries <= 3:
+            raise ValueError("second leg retry count must be between zero and three")
 
 
 def https_rpc(value: str) -> str:
