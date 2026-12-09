@@ -31,6 +31,10 @@ def calldata(method, *args):
     return keccak.new(digest_bits=256, data=signature).digest()[:4] + encode(inputs, args)
 
 
+class NetSwapQuoteUnavailable(RpcError):
+    """A local freshness or canonical-block check rejected the quote."""
+
+
 @dataclass(frozen=True)
 class Balances:
     native: int
@@ -209,9 +213,16 @@ class NetSwap:
         return result
 
     def require_current(self, quote, intent=None):
-        if (self.clock() >= quote.expires or self._hash(quote.block) != quote.block_hash
-                or (intent is not None and self.wall_clock() >= intent.deadline)):
-            raise RpcError("NetSwap quote expired or reorganized")
+        self._require_fresh(quote, intent)
+        if self._hash(quote.block) != quote.block_hash:
+            raise NetSwapQuoteUnavailable("NetSwap quoted block hash changed")
+        self._require_fresh(quote, intent)
+
+    def _require_fresh(self, quote, intent=None):
+        if self.clock() >= quote.expires:
+            raise NetSwapQuoteUnavailable("NetSwap quote freshness expired")
+        if intent is not None and self.wall_clock() >= intent.deadline:
+            raise NetSwapQuoteUnavailable("NetSwap intent deadline expired")
 
     def finalized_transaction(self, tx_hash):
         """Read a finalized, canonical receipt without inferring asset movements."""
@@ -292,6 +303,14 @@ class NetSwap:
 
     def prepare(self, side, quote, account):
         self.require_current(quote)
+        return self._prepare_intent(side, quote, account)
+
+    def prepare_observation(self, side, quote, account):
+        """Build Simulation terms; the Worker rechecks the block before evaluation."""
+        self._require_fresh(quote)
+        return self._prepare_intent(side, quote, account)
+
+    def _prepare_intent(self, side, quote, account):
         if not self.settings.enabled or quote.amount != native_units(self.settings.amount):
             raise RpcError("quote no longer matches Worker settings")
         expiry = int(self.wall_clock()) + self.settings.deadline

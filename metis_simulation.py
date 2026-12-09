@@ -3,11 +3,11 @@
 from decimal import Decimal
 
 from arbitrage import Evidence, Leg, ZERO
-from dex.netswap.client import Intent, calldata
+from dex.netswap.client import Intent, NetSwapQuoteUnavailable, calldata
 from dex.netswap.config import M_USDT, NATIVE_SCALE, ROUTER, STABLE_SCALE, native_units
 from dex.netswap.execution import require_bounded_fee
 from dex.saucerswap.config import atomic
-from dex.saucerswap.rpc import RpcError
+from dex.saucerswap.rpc import RpcError, TransportError
 from hbar_simulation import IntegratedSimulationWorker
 from kucoin.transport import Unavailable
 from network_read import read_budget
@@ -37,6 +37,11 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
 
     def _require_current(self, quote):
         self.dex.require_current(quote)
+
+    def _quote_failure(self, error):
+        if isinstance(error, (NetSwapQuoteUnavailable, TransportError)):
+            return str(error)
+        return super()._quote_failure(error)
 
     def _fees(self, quote, intent, approval, allowance_known):
         if self.fee_observation is None or not allowance_known:
@@ -72,9 +77,10 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         for index, step in enumerate(steps):
             try:
                 estimate = self.dex.estimate_network_fee(step, quote, self.wallet, confirmed + index)
-            except (RpcError, OSError):
+            except (RpcError, OSError) as error:
                 if self.logger:
-                    self.logger.warning("NetSwap %s fee estimate unavailable", step.operation)
+                    self.logger.warning("NetSwap %s fee estimate unavailable (%s)",
+                                        step.operation, self._quote_failure(error))
             else:
                 estimates.append(estimate)
                 if self.logger:
@@ -85,7 +91,8 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
 
     def _dex_leg(self, quote, side):
         settings = self.dex.settings
-        intent = self.dex.prepare(side.upper(), quote, self.wallet)
+        prepare = self.dex.prepare_observation if self.public_observation else self.dex.prepare
+        intent = prepare(side.upper(), quote, self.wallet)
         buy = side == "buy"
         frame = self._snapshots.get(self.venue)
         balance = self._dex_balance if frame and self.clock() < frame.expires else None
@@ -105,7 +112,11 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         maximum = 0
         bound_available = fees is not None or not self.public_observation
         estimate, complete = None, False
-        if fees is None:
+        known_insufficient = balance is not None and (
+            balance.native == 0 or (buy and balance.stable < quote.buy)
+            or (not buy and balance.native < intent.value)
+        )
+        if fees is None and not known_insufficient:
             with read_budget(min(1.2, max(0, quote.expires - self.clock() - 0.5))):
                 estimate, complete = self._network_estimate(quote, intent, approval, not buy or balance is not None)
         if complete:
@@ -116,6 +127,8 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         elif fees is None:
             evidence = Evidence.PARTIAL
             notes = ("NetSwap complete L1/L2 swap and prerequisite fee bounds unavailable",)
+            if self.public_observation and known_insufficient:
+                notes += ("NetSwap gas estimation skipped due to insufficient on-chain balance",)
             if estimate is not None:
                 observed_cost = Decimal(quote.stable_fee(estimate)) / STABLE_SCALE
                 notes += ("Partial subtotal includes the available Metis operation fee estimates",)

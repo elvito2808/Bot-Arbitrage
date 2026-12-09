@@ -229,6 +229,9 @@ class IntegratedSimulationWorker(HbarWorker):
                    tuple(notes), ("base-denominated fee reflected in gross size",)
                    if selected_policy.currency == "base" else (), tuple(unknown), (), book.exchange_ms, known_policy or not self.public_fee_estimates)
 
+    def _quote_failure(self, error):
+        return str(error) if isinstance(error, TransportError) else "read or validation failed"
+
     def _cycle(self):
         if self.mode != "Simulation":
             raise ValueError("integrated workers support Simulation only")
@@ -246,8 +249,7 @@ class IntegratedSimulationWorker(HbarWorker):
                 quote = self._read_quote()
             except (RpcError, OSError, ValueError) as error:
                 self._connected = False
-                detail = str(error) if isinstance(error, TransportError) else "read or validation failed"
-                reasons.append(f"{self.venue} quote unavailable ({detail})")
+                reasons.append(f"{self.venue} quote unavailable ({self._quote_failure(error)})")
             if quote is not None:
                 try:
                     metadata = self.market.symbol(self.symbol)
@@ -265,13 +267,13 @@ class IntegratedSimulationWorker(HbarWorker):
                 for side in ("buy", "sell"):
                     try:
                         dex[side] = self._dex_leg(quote, side)
-                    except (RpcError, ValueError, ArithmeticError):
-                        reasons.append(f"{self.venue} {side} quote or bounds unavailable")
+                    except (RpcError, ValueError, ArithmeticError) as error:
+                        reasons.append(f"{self.venue} {side} quote or bounds unavailable ({self._quote_failure(error)})")
                 try:
                     self._require_current(quote)
-                except (RpcError, OSError):
+                except (RpcError, OSError) as error:
                     dex.clear()
-                    reasons.append(f"{self.venue} quote expired or block changed")
+                    reasons.append(f"{self.venue} final quote validation failed ({self._quote_failure(error)})")
             assessments = []
             for label, buy, sell in (
                 (f"{self.venue} buy / KuCoin sell", dex.get("buy"), market.get("sell")),
