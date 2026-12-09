@@ -14,7 +14,7 @@ from dex.netswap import Deployment, NetSwap
 from dex.netswap.config import CHAIN_ID as METIS_CHAIN_ID
 from dex.netswap.worker import MetisWorker
 from dex.saucerswap import SaucerSwap
-from dex.saucerswap.mirror import PublicMirror
+from config import rpc_endpoint
 from dex.saucerswap.rpc import ReadOnlyRpc
 from hbar_simulation import IntegratedHbarWorker
 from metis_simulation import IntegratedMetisWorker
@@ -25,32 +25,21 @@ from logging_utils import worker_logging
 from workers import HbarWorker, reload_values
 
 
-def _ipv4_options(name):
-    value = os.getenv(name, "0")
-    if value not in {"0", "1"}:
-        raise ValueError(f"{name} must be 0 or 1")
-    return {"ipv4": True} if value == "1" else {}
-
-
 def _metis_worker(logger, *, trace_logger=None):
     manifest = os.getenv("METIS_DEPLOYMENT_FILE")
     deployment = Deployment(**json.loads(Path(manifest).read_text())) if manifest else None
-    options = _ipv4_options("METIS_RPC_IPV4")
-    if trace_logger is not None:
-        options["trace_logger"] = trace_logger
-    dex = NetSwap(ReadOnlyRpc(os.getenv("METIS_RPC_URL", ""), **options), deployment, logger=logger)
+    options = {"trace_logger": trace_logger} if trace_logger is not None else {}
+    dex = NetSwap(ReadOnlyRpc(rpc_endpoint("metis"), **options), deployment, logger=logger)
     return MetisWorker(dex, os.getenv("METIS_ACCOUNT_ADDRESS", ""), logger=logger)
 
 
 def _hbar_worker(logger):
-    rpc = ReadOnlyRpc(os.getenv("HEDERA_RPC_URL", ""), **_ipv4_options("HEDERA_RPC_IPV4"))
-    dex = SaucerSwap(rpc, verified_pool_alias=os.getenv("HEDERA_VERIFIED_POOL_ALIAS"),
-                     mirror=PublicMirror(**_ipv4_options("HEDERA_MIRROR_IPV4")), logger=logger)
-    return HbarWorker(dex, os.getenv("HEDERA_ACCOUNT_ADDRESS", ""), logger=logger)
+    rpc = ReadOnlyRpc(rpc_endpoint("hedera"))
+    return HbarWorker(SaucerSwap(rpc, logger=logger), os.getenv("HEDERA_ACCOUNT_ADDRESS", ""), logger=logger)
 
 
 def _market(private_balances):
-    settings = KuCoinSettings.from_env()
+    settings = KuCoinSettings()
     credentials = None
     if private_balances:
         try:
@@ -168,7 +157,7 @@ def main(*, execution_factory=None):
     else:
         if not options.metis_only:
             specs.append(("HBAR", 295, _hbar_worker, options.settings))
-        if options.metis_only or options.metis_settings or os.getenv("METIS_RPC_URL"):
+        if options.metis_only or options.metis_settings or os.getenv("METIS_ACCOUNT_ADDRESS"):
             specs.append(("METIS", METIS_CHAIN_ID, _metis_worker, options.metis_settings))
     active = []
     for name, chain_id, build, path in specs:

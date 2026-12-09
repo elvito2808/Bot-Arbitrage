@@ -26,7 +26,7 @@ def main():
     args = parser.parse_args()
     load_dotenv()
     try:
-        settings = Settings.from_env()
+        settings = Settings()
         rest = ClassicRest(settings, Credentials.from_env() if args.balances else None)
     except ValueError:
         print("Invalid KuCoin environment settings")

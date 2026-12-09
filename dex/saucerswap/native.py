@@ -81,28 +81,3 @@ def sign_body(body_bytes, public_key, local_key_export):
         bodyBytes=body_bytes, sigMap=basic_types_pb2.SignatureMap(sigPair=[signature_pair])
     ).SerializeToString()
     return transaction_pb2.Transaction(signedTransactionBytes=signed), sha384(signed).hexdigest(), kind
-
-
-
-def prerequisite_fee_estimate(operation, dex, swap, mirror, profile):
-    """Estimate one HAPI prerequisite with a signature-sized placeholder, never a real signature."""
-    from hiero_sdk_python.hapi.services import basic_types_pb2, transaction_pb2
-    from hiero_sdk_python.transaction.transaction_id import TransactionId
-
-    if operation not in {"associate_usdc", "approve_usdc"}:
-        raise ValueError("unsupported Hedera prerequisite fee estimate")
-    payer, key_type, key = profile
-    transaction = unsigned_transaction(operation, dex, dex.deployment, payer, swap)
-    tx_id = TransactionId.generate(AccountId.from_string(payer)).to_string()
-    # Mainnet node account 0.0.3 is used only to form a fee-estimation body.
-    body = transaction_body(transaction, payer, "0.0.3", tx_id, dex.settings.deadline)
-    pair = basic_types_pb2.SignaturePair(pubKeyPrefix=key)
-    if key_type == "ED25519":
-        pair.ed25519 = bytes(64)
-    elif key_type == "ECDSA_SECP256K1":
-        pair.ECDSA_secp256k1 = bytes(64)
-    else:
-        raise ValueError("unsupported Hedera key type")
-    packet = transaction_pb2.Transaction(bodyBytes=body.SerializeToString(),
-                                         sigMap=basic_types_pb2.SignatureMap(sigPair=[pair]))
-    return mirror.estimate_hapi(packet.SerializeToString(), now=dex.wall_clock())

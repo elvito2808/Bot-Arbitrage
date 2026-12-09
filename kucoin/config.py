@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 from decimal import Decimal
-import os
 
 SYMBOLS = {"HBAR-USDT": Decimal("10000"), "METIS-USDT": Decimal("50")}
 TOPIC = "/spotMarket/level2Depth50:"
@@ -19,7 +18,7 @@ class Settings:
     balance_interval: int = 300
     receipt_timeout: int = 30
     timeout: int = 5
-    ipv4: bool = False
+    ipv4: bool = True
 
     def __post_init__(self):
         for value in (self.fee, self.slippage):
@@ -30,10 +29,3 @@ class Settings:
                 raise ValueError("invalid KuCoin time interval")
         if type(self.ipv4) is not bool:
             raise ValueError("invalid IPv4 setting")
-
-    @classmethod
-    def from_env(cls):
-        ipv4 = os.getenv("KUCOIN_IPV4", "0")
-        if ipv4 not in ("0", "1"):
-            raise ValueError("KUCOIN_IPV4 must be 0 or 1")
-        return cls(ipv4=ipv4 == "1")

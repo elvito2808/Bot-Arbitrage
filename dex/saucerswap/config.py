@@ -44,10 +44,12 @@ class Deployment:
     whbar: str = "0.0.1456986"
     usdc: str = "0.0.456858"
     pool: str = "0.0.1462797"
+    pool_evm: str = "0xdb34c1ef944883f0e5a2fc18b6c1978b088bd31d"
 
     def __post_init__(self):
-        ids = tuple(map(long_zero, (self.router, self.factory, self.whbar, self.usdc, self.pool)))
-        if len(set(ids)) != len(ids):
+        entities = (self.router, self.factory, self.whbar, self.usdc, self.pool)
+        ids = tuple(map(long_zero, entities))
+        if len(set(ids)) != len(ids) or address(self.pool_evm) in ids[:-1]:
             raise ValueError("deployment IDs must be distinct")
 
 
@@ -99,5 +101,5 @@ def https_rpc(value: str) -> str:
     except ValueError:
         valid = False
     if not valid:
-        raise ValueError("configure a valid HTTPS Hedera RPC URL")
+        raise ValueError("configure a valid HTTPS RPC URL")
     return value

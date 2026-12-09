@@ -6,7 +6,6 @@ from decimal import Decimal
 from arbitrage import BalanceSnapshot, Evidence, Leg, Result, ZERO, evaluate
 from dex.saucerswap.config import HBAR_SCALE, USDC_SCALE, atomic
 from dex.saucerswap.execution import Fee
-from dex.saucerswap.native import prerequisite_fee_estimate
 from dex.saucerswap.rpc import RpcError, TransportError
 from network_read import read_budget
 from execution_model import Policy
@@ -312,40 +311,15 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
         super().__init__(dex, wallet, market, **kwargs)
         self.native_costs = native_costs
         self.relay_fee_diagnostic = relay_fee_diagnostic
-        self._relationship = None
-        self._hts_empty = False
 
     def _read_dex_balance(self):
-        self._relationship = None
-        self._hts_empty = False
         self.dex.connect()
         self._connected = True
         with read_budget(3):
             balance = self.dex.balances(self.wallet)
         self._dex_balance = balance
-        if getattr(self.dex, "mirror", None) is not None:
-            with read_budget(1.5):
-                self._refresh_hts()
         return {"HBAR": Decimal(balance.hbar_units) / HBAR_SCALE,
                 "USDC": Decimal(balance.usdc_units) / USDC_SCALE}
-
-    def _refresh_hts(self):
-        try:
-            self._relationship = self.dex.mirror.relationship(self.wallet, self.dex.deployment.usdc)
-        except RpcError:
-            if self.logger:
-                self.logger.warning("Hedera USDC relationship observation unavailable")
-        else:
-            if self.logger:
-                self.logger.info("Hedera USDC wallet relationship=%s", self._relationship)
-        if self.public_fee_estimates:
-            try:
-                schedules = [self.dex.mirror.token_fee_schedule_present(token)
-                             for token in (self.dex.deployment.usdc, self.dex.deployment.whbar)]
-                self._hts_empty = all(present is False for present in schedules)
-            except RpcError:
-                if self.logger:
-                    self.logger.warning("Hedera HTS schedule observation unavailable")
 
     def _full_native(self, quote, swap, need_approval, balance_known):
         if self.native_costs is None or not balance_known:
@@ -375,36 +349,6 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
             x.enforced_maximum_tinybars for x in fees.values()
         )
 
-    def _estimate_prerequisites(self, swap, need_approval, balance):
-        if (not self.public_fee_estimates or balance is None
-                or self._relationship not in {"associated", "unassociated"}):
-            return 0, False
-        operations = []
-        if self._relationship == "unassociated":
-            operations.append("associate_usdc")
-        if need_approval:
-            operations.append("approve_usdc")
-        if not operations:
-            return 0, True
-        try:
-            profile = self.dex.mirror.public_account_profile(self.wallet)
-        except (RpcError, OSError):
-            return 0, False
-        total = 0
-        complete = True
-        for operation in operations:
-            try:
-                estimate = prerequisite_fee_estimate(operation, self.dex, swap, self.dex.mirror, profile)
-            except (RpcError, OSError, ValueError):
-                complete = False
-                if self.logger:
-                    self.logger.warning("Hedera %s fee estimate unavailable", operation)
-            else:
-                total += estimate
-                if self.logger:
-                    self.logger.info("Hedera %s estimated fee=%d tinybars", operation, estimate)
-        return total, complete
-
     def _dex_leg(self, quote, side):
         swap = self.dex.prepare(side.upper(), quote, self.wallet)
         buy = side == "buy"
@@ -414,8 +358,6 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
         balance = self._dex_balance if snapshot and self.clock() < snapshot.expires else None
         allowance_cap = atomic(self.dex.settings.allowance_cap, USDC_SCALE)
         blocks, funding_unknown = [], []
-        if balance is not None and self._relationship in {"unassociated", "restricted"}:
-            blocks.append(f"USDC wallet relationship is {self._relationship}")
         if buy and (swap.usdc_limit > allowance_cap or (balance and balance.usdc_allowance > allowance_cap)):
             blocks.append("bounded USDC allowance policy exceeded")
         need_approval = buy and balance is not None and balance.usdc_allowance < swap.usdc_limit
@@ -426,7 +368,6 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
         except (RpcError, Unavailable, OSError, ValueError, TypeError):
             full = None
         hts = ZERO
-        estimated_total = None
         if full:
             evidence, estimated, maximum = full
             hts = evidence.hts_usdc
@@ -449,19 +390,12 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
             funding_unknown.append("association or complete native fee funding unknown")
             if need_approval:
                 funding_unknown.append("bounded approval required; cost unknown")
-            if self.public_fee_estimates:
-                with read_budget(min(0.8, max(0, quote.expires - self.clock() - 0.5))):
-                    prerequisites, prerequisites_complete = self._estimate_prerequisites(swap, need_approval, balance)
-                estimated_total = (estimated or 0) + prerequisites
-                if estimated is not None and estimated > atomic(self.dex.settings.fee_cap, HBAR_SCALE):
+            if self.public_fee_estimates and estimated is not None:
+                if estimated > atomic(self.dex.settings.fee_cap, HBAR_SCALE):
                     blocks.append("relay gas estimate exceeds the native fee cap")
-                if estimated is not None and prerequisites_complete and self._hts_empty:
-                    kind = Evidence.INDICATIVE
-                    notes = ("SaucerSwap relay gas proxy and HAPI prerequisite estimates; native swap fee unbounded",)
-                else:
-                    notes += ("Partial subtotal includes only available relay gas and HAPI fee estimates",)
+                notes += ("Partial subtotal includes the available relay gas estimate",)
         known = (quote.liquidity.usdc_fee(estimated) + hts if full
-                 else quote.liquidity.usdc_fee(estimated_total) if estimated_total else ZERO)
+                 else quote.liquidity.usdc_fee(estimated) if self.public_fee_estimates and estimated else ZERO)
         bounded = quote.liquidity.usdc_fee(maximum) + hts if full else ZERO
         required = [("HBAR", self.dex.settings.reserve + (ZERO if buy else quote.amount)
                      + (Decimal(maximum) / HBAR_SCALE if full else ZERO))]
