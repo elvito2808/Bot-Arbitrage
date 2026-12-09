@@ -1,6 +1,6 @@
 """Fixed-route source-derived quoting, with independently pinned deployed code."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -23,6 +23,26 @@ from .config import (
 )
 
 ABI = json.loads((Path(__file__).parent / "abi" / "exchange.json").read_text())
+
+
+POOL_FEE_BPS = 30
+PAPER_SLIPPAGE_BPS = 50
+
+
+def get_v2_amount_out_int(amount_in, reserve_in, reserve_out, fee_bps):
+    amount_in_with_fee = amount_in * (10000 - fee_bps) // 10000
+    denominator = reserve_in + amount_in_with_fee
+    if denominator == 0:
+        return 0
+    return amount_in_with_fee * reserve_out // denominator
+
+
+def get_v2_amount_in_int(amount_out, reserve_in, reserve_out, fee_bps):
+    numerator = reserve_in * amount_out
+    denominator = (reserve_out - amount_out) * (10000 - fee_bps) // 10000
+    if denominator <= 0:
+        return float("inf")
+    return numerator // denominator + 1
 
 
 def calldata(method, *args):
@@ -167,6 +187,27 @@ class NetSwap:
             raise RpcError("Worker disabled")
         return self._route_quote(PAIR, tuple((target, None) for target in (ROUTER, FACTORY, PAIR, METIS, M_USDT)))
 
+    def pool_quote(self):
+        """Price the configured Simulation pool from its current reserves."""
+        reserve0, reserve1, _ = self._call(PAIR, "latest", "getReserves")
+        native, stable = (reserve0, reserve1) if int(METIS, 16) < int(M_USDT, 16) else (reserve1, reserve0)
+        amount = native_units(self.settings.amount)
+        buy = get_v2_amount_in_int(amount, stable, native, POOL_FEE_BPS)
+        sell = get_v2_amount_out_int(amount, native, stable, POOL_FEE_BPS)
+        if not isinstance(buy, int) or stable <= 0 or sell <= 0:
+            raise RpcError("NetSwap pool cannot quote the configured volume")
+        received = self.clock()
+        quote = Quote(amount, buy, sell, native, stable, POOL_FEE_BPS // 10, "latest", "",
+                      received, received + self.settings.quote_validity)
+        if self.logger:
+            self.logger.info("METIS volume %s; buy %s, sell %s m.USDT/METIS",
+                             self.settings.amount, quote.buy_price, quote.sell_price)
+        return quote
+
+    def anchor_fee_quote(self, quote):
+        block, block_hash = self._head()
+        return replace(quote, block=block, block_hash=block_hash)
+
     def _route_quote(self, pair, contracts):
         self._chain()
         expires = self.clock() + self.settings.quote_validity
@@ -306,16 +347,16 @@ class NetSwap:
         return self._prepare_intent(side, quote, account)
 
     def prepare_observation(self, side, quote, account):
-        """Build Simulation terms; the Worker rechecks the block before evaluation."""
+        """Build Simulation terms with fixed 0.5% slippage."""
         self._require_fresh(quote)
-        return self._prepare_intent(side, quote, account)
+        return self._prepare_intent(side, quote, account, slippage_bps=PAPER_SLIPPAGE_BPS)
 
-    def _prepare_intent(self, side, quote, account):
+    def _prepare_intent(self, side, quote, account, *, slippage_bps=None):
         if not self.settings.enabled or quote.amount != native_units(self.settings.amount):
             raise RpcError("quote no longer matches Worker settings")
         expiry = int(self.wall_clock()) + self.settings.deadline
         account = address(account)
-        bps = self.settings.slippage_bps
+        bps = self.settings.slippage_bps if slippage_bps is None else slippage_bps
         if side == "BUY":
             limit = quote.buy * (10000 + bps) // 10000
             data = calldata("swapTokensForExactMetis", quote.amount, limit, [M_USDT, METIS], account, expiry)

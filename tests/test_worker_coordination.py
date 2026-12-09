@@ -265,26 +265,34 @@ class MetisSimulationTest(unittest.TestCase):
     def test_public_metis_zero_balance_keeps_both_quote_comparisons(self):
         self.relay.native = 0
         cycle = self.worker(public_observation=True).tick()
-        self.assertEqual(self.relay.methods.count("eth_getBlockByNumber"), 5)
+        self.assertEqual(self.relay.methods.count("eth_getBlockByNumber"), 2)
+        self.assertNotIn("eth_getCode", self.relay.methods)
         self.assertNotIn("eth_estimateGas", self.relay.methods)
         for _, result in cycle.directions:
             self.assertEqual(result.status, "partial")
             self.assertEqual(result.funding, "insufficient")
             self.assertIn("NetSwap gas estimation skipped due to insufficient on-chain balance", result.reasons)
 
-    def test_public_metis_preserves_final_block_validation(self):
+    def test_public_metis_uses_only_pool_reserves_and_fixed_slippage(self):
+        from dex.netswap.client import ABI, calldata
+        from dex.netswap.config import PAIR
+        from eth_abi import encode
+
+        def pool_only(method, *args):
+            self.assertEqual(method, "eth_call")
+            self.assertEqual(args, ({"to": PAIR, "data": "0x" + calldata("getReserves").hex()}, "latest"))
+            return "0x" + encode(ABI["getReserves"][1],
+                                 (87_277_265_000, 49_470_389 * 10**15, 1)).hex()
+
+        self.dex.rpc = pool_only
         worker = self.worker(public_observation=True)
-        self.relay.native = 0
-        original = self.dex._hash
-
-        def changed(block):
-            return "0x" + "77" * 32 if fetched.call_count == 5 else original(block)
-
-        with patch.object(self.dex, "_hash", side_effect=changed) as fetched:
+        with patch.object(worker, "_refresh_periodic"), patch.object(worker, "_network_estimate", return_value=(None, False)):
             cycle = worker.tick()
-        for _, result in cycle.directions:
-            self.assertEqual(result.status, "unknown")
-            self.assertIn("NetSwap final quote validation failed (NetSwap quoted block hash changed)", result.reasons)
+        quote = cycle.dex_quote
+        self.assertEqual((quote.buy, quote.sell), (88_566_568, 87_858_454))
+        self.assertEqual(self.dex.prepare_observation("BUY", quote, WALLET).limit, 89_009_400)
+        self.assertEqual(self.dex.prepare_observation("SELL", quote, WALLET).limit, 87_419_162)
+        self.assertEqual([result.status for _, result in cycle.directions], ["partial", "partial"])
 
     def test_integrated_cycles_overlap_with_one_account_read(self):
         barrier = Barrier(2)
