@@ -43,8 +43,8 @@ class MarketRelay(Relay):
             return hex(self.pending if args[1] == "pending" else self.confirmed)
         if method == "eth_call":
             query, block = args
-            assert block == self.height
             data = bytes.fromhex(query["data"][2:])
+            assert block == self.height or (block == "latest" and data == calldata("getReserves"))
             if data == calldata("getPair", METIS, M_USDT):
                 return "0x" + encode(["address"], [PAIR]).hex()
             if query["to"] == GAS_PRICE_ORACLE:

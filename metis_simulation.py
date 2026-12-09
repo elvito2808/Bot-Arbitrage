@@ -41,11 +41,16 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
     def _amount(self, quote):
         return Decimal(quote.amount) / NATIVE_SCALE
 
+    def _connect_for_quote(self):
+        if not self.public_observation:
+            super()._connect_for_quote()
+
     def _read_quote(self):
-        return self.dex.observe_market() if self.public_observation else super()._read_quote()
+        return self.dex.pool_quote() if self.public_observation else super()._read_quote()
 
     def _require_current(self, quote):
-        self.dex.require_current(quote)
+        if not self.public_observation:
+            self.dex.require_current(quote)
 
     def _quote_failure(self, error):
         if isinstance(error, (NetSwapQuoteUnavailable, TransportError)):
@@ -76,6 +81,8 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         if not self.public_observation or not allowance_known:
             return None, False
         try:
+            if quote.block == "latest":
+                quote = self.dex.anchor_fee_quote(quote)
             confirmed, pending = self.dex.observe_nonce(self.wallet, quote)
         except (RpcError, OSError):
             return None, False
@@ -164,7 +171,7 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         volume = self._amount(quote)
         return Leg(self.venue, self.base, "m.USDT", side, volume, volume,
                    Decimal(quote.buy if buy else quote.sell) / STABLE_SCALE,
-                   limit, observed_cost, bounded_cost, None, None, tuple(required), "Router",
+                   limit, observed_cost, bounded_cost, None, None, tuple(required), "pool reserves" if self.public_observation else "Router",
                    quote.received, quote.expires, evidence, notes, ("pool fee and price impact",),
                    tuple(unknown), tuple(blocks), quote.block, bound_available,
                    (("METIS", Decimal(observed if fees is not None else estimate) / NATIVE_SCALE),)

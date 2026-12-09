@@ -177,6 +177,11 @@ class IntegratedSimulationWorker(HbarWorker):
     def _amount(self, quote):
         return quote.amount
 
+    def _connect_for_quote(self):
+        if not self._connected:
+            self.dex.connect()
+            self._connected = True
+
     def _read_quote(self):
         return self.dex.quote()
 
@@ -257,9 +262,7 @@ class IntegratedSimulationWorker(HbarWorker):
         try:
             self._refresh_periodic()
             try:
-                if not self._connected:
-                    self.dex.connect()
-                    self._connected = True
+                self._connect_for_quote()
                 quote = self._read_quote()
             except (RpcError, OSError, ValueError) as error:
                 self._connected = False

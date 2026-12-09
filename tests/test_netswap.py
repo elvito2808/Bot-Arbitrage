@@ -48,7 +48,7 @@ class Relay:
         self.methods.append(method)
         if method == "eth_call":
             request, block = args
-            assert block == BLOCK
+            assert block == BLOCK or (block == "latest" and request["data"] == "0x" + calldata("getReserves").hex())
             return self.call(request)
         return {
             "eth_chainId": hex(self.chain),
