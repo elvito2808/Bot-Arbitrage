@@ -8,6 +8,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from main_bot import run_workers
+from paper_trading import PaperLedger, paper_summary, read_balances
+from paper_fee_samples import read_samples
+from dex.saucerswap import SaucerSwap
+from dex.saucerswap.rpc import ABI, calldata
 from simulation_reporting import SimulationReport
 from tools.simulation_24h import main as run_24h, totals
 from workers import reload_values
@@ -72,6 +76,62 @@ class SimulationReportingTests(unittest.TestCase):
             self.assertEqual(restart["exit_code"], 1)
             second.terminate.assert_called_once()
             self.assertEqual(start.call_count, 2)
+
+    def test_paper_inventory_is_atomic_limited_and_preserved_on_restart(self):
+        def leg(venue, side, target, gross, stable, costs, stamp):
+            return SimpleNamespace(venue=venue, base="HBAR", side=side, target=Decimal(target),
+                                   gross=Decimal(gross), stable=stable, asset_costs=costs, notes=(),
+                                   required=(), funding_blocks=(), source="snapshot",
+                                   source_timestamp=stamp, expires=10)
+
+        buy = leg("SaucerSwap", "buy", "1000", "45", "USDC", (("HBAR", Decimal("1")),), "0x3")
+        sell = leg("KuCoin", "sell", "1000", "47", "USDT", (("USDT", Decimal("0.05")),), 150)
+        result = SimpleNamespace(estimated_profit=Decimal("1.9"), profit=None)
+        with TemporaryDirectory() as directory:
+            config = Path(directory) / "balance.json"
+            config.write_text(json.dumps({"SaucerSwap": {"HBAR": "10", "USDC": "45"},
+                                          "NetSwap": {"METIS": "0", "m.USDT": "0"},
+                                          "KuCoin": {"HBAR": "2000", "METIS": "0", "USDT": "0"}}))
+            path = Path(directory) / "paper.sqlite3"
+            initial = read_balances(config)
+            ledger = PaperLedger(path, initial)
+            self.assertEqual(ledger.trade("HBAR", "buy", buy, sell, result, Decimal(".15"), lambda: 1),
+                             "filled_dry_run")
+            ledger = PaperLedger(path, initial)
+            self.assertEqual(ledger.trade("HBAR", "buy", buy, sell, result, Decimal(".15"), lambda: 1),
+                             "already_recorded")
+            sell.source_timestamp = 151
+            self.assertEqual(ledger.trade("HBAR", "buy", buy, sell, result, Decimal(".15"), lambda: 1),
+                             "insufficient_paper_funds")
+            report = paper_summary(path)
+            self.assertEqual(report["balances"]["SaucerSwap"], {"HBAR": "1009", "USDC": "0"})
+            self.assertEqual(report["balances"]["KuCoin"]["USDT"], "46.95")
+            daily, = report["daily_utc"].values()
+            self.assertEqual((daily["trades"], daily["pnl_usdt"]), (1, Decimal("1.9")))
+
+    def test_reference_fee_checks_success_and_swap_route(self):
+        rpc = Mock()
+        dex = SaucerSwap(rpc)
+        identity, block_hash = "0x" + "34" * 32, "0x" + "56" * 32
+        method = "swapTokensForExactETH"
+        tx = {"hash": identity, "to": dex.router, "blockHash": block_hash, "blockNumber": "0x2",
+              "input": calldata(method, 1000, 4500, [dex.usdc, dex.whbar], dex.router, 300)}
+        receipt = {"transactionHash": identity, "blockHash": block_hash, "blockNumber": "0x2",
+                   "status": "0x1", "gasUsed": hex(100_000), "effectiveGasPrice": hex(10**8)}
+        rpc.side_effect = lambda method, *_: {"eth_getTransactionByHash": tx, "eth_getTransactionReceipt": receipt,
+                                            "eth_getBlockByNumber": {"number": "0x2", "hash": block_hash}}[method]
+
+        def estimate():
+            return read_samples(dex, "buy", [identity], router=dex.router, methods={"buy": method}, abi=ABI,
+                                selector=lambda _: bytes.fromhex(tx["input"][2:10]),
+                                route={"buy": (dex.usdc, dex.whbar)}, path_index={"buy": 2})
+
+        self.assertEqual(estimate(), (1000, 1))
+        receipt["status"] = "0x0"
+        self.assertIsNone(estimate())
+        receipt["status"] = "0x1"
+        tx["input"] = calldata(method, 1000, 4500, [dex.whbar, dex.usdc], dex.router, 300)
+        self.assertIsNone(estimate())
 
     def test_soak_profile_uses_1000_hbar_and_simulation_mode(self):
         root = Path(__file__).resolve().parents[1]

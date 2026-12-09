@@ -6,7 +6,8 @@ from decimal import Decimal
 from arbitrage import BalanceSnapshot, Evidence, Leg, Result, ZERO, evaluate
 from dex.saucerswap.config import HBAR_SCALE, USDC_SCALE, atomic
 from dex.saucerswap.execution import Fee
-from dex.saucerswap.rpc import RpcError, TransportError
+from dex.saucerswap.rpc import ABI as HEDERA_ABI, RpcError, TransportError, calldata as hedera_calldata
+from paper_fee_samples import read_samples
 from network_read import read_budget
 from execution_model import Policy
 from kucoin.client import FeePolicy, UnverifiedFeeTax, bounded_side
@@ -62,6 +63,9 @@ class IntegratedSimulationWorker(HbarWorker):
         self._execution_reload = None
         self._runtime_stop = None
         self.simulation_report = None
+        self.paper_ledger = None
+        self.paper_fee_hashes = {}
+        self._paper_fee_samples = {}
 
     def bind_execution(self, coordinator):
         if coordinator.worker != self.base:
@@ -227,7 +231,17 @@ class IntegratedSimulationWorker(HbarWorker):
                    quote.gross, bound, quote.fee_usdt, fee_bound, quote.fee_currency, quote.fee,
                    tuple(required), book.source, book.received, quote.expires, kind,
                    tuple(notes), ("base-denominated fee reflected in gross size",)
-                   if selected_policy.currency == "base" else (), tuple(unknown), (), book.exchange_ms, known_policy or not self.public_fee_estimates)
+                   if selected_policy.currency == "base" else (), tuple(unknown), (), book.exchange_ms, known_policy or not self.public_fee_estimates,
+                   () if selected_policy.currency == "base" else ((quote.fee_currency, quote.fee),))
+
+    def _refresh_paper_samples(self, **contract):
+        for side, hashes in self.paper_fee_hashes.items():
+            if side not in self._paper_fee_samples:
+                reference = read_samples(self.dex, side, hashes, **contract)
+                if reference is not None:
+                    self._paper_fee_samples[side] = reference
+                    if self.logger:
+                        self.logger.info("Dry-Run %s fee reference validated from %d receipts", side, reference[1])
 
     def _quote_failure(self, error):
         return str(error) if isinstance(error, TransportError) else "read or validation failed"
@@ -275,6 +289,7 @@ class IntegratedSimulationWorker(HbarWorker):
                     dex.clear()
                     reasons.append(f"{self.venue} final quote validation failed ({self._quote_failure(error)})")
             assessments = []
+            paper_candidates = []
             for label, buy, sell in (
                 (f"{self.venue} buy / KuCoin sell", dex.get("buy"), market.get("sell")),
                 (f"KuCoin buy / {self.venue} sell", market.get("buy"), dex.get("sell")),
@@ -303,6 +318,15 @@ class IntegratedSimulationWorker(HbarWorker):
                 if self.simulation_report is not None:
                     self.simulation_report.assessment(self.base, label, buy, sell, result, self.dex.settings.profit_threshold)
                 assessments.append((label, result))
+                estimate = result.estimated_profit if result.estimated_profit is not None else result.profit
+                if self.paper_ledger is not None and estimate is not None and estimate > self.dex.settings.profit_threshold:
+                    paper_candidates.append((estimate, label, buy, sell, result))
+            for _, label, buy, sell, result in sorted(paper_candidates, key=lambda item: item[0], reverse=True):
+                status = self.paper_ledger.trade(self.base, label, buy, sell, result,
+                                                 self.dex.settings.profit_threshold, self.clock)
+                self.simulation_report.append("paper_decisions.jsonl", worker=self.base, direction=label, status=status)
+                if status == "filled_dry_run":
+                    break
             return SimulationCycle(quote, tuple(assessments))
         finally:
             if self.logger:
@@ -327,6 +351,15 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
         self._dex_balance = balance
         if self.public_fee_estimates:
             self._hts = self.dex.observe_hts(self.wallet)
+        if self.paper_fee_hashes:
+            methods = {"buy": "swapTokensForExactETH", "sell": "swapExactETHForTokens"}
+            self._refresh_paper_samples(
+                router=self.dex.router, methods=methods, abi=HEDERA_ABI,
+                selector=lambda side: bytes.fromhex(hedera_calldata(methods[side], *(
+                    (0, 0, [], self.wallet, 0) if side == "buy" else (0, [], self.wallet, 0)))[2:10]),
+                route={"buy": (self.dex.usdc, self.dex.whbar), "sell": (self.dex.whbar, self.dex.usdc)},
+                path_index={"buy": 2, "sell": 1},
+            )
         return {"HBAR": Decimal(balance.hbar_units) / HBAR_SCALE,
                 "USDC": Decimal(balance.usdc_units) / USDC_SCALE}
 
@@ -417,9 +450,22 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
             if need_approval:
                 funding_unknown.append("bounded approval required; cost unknown")
             if self.public_fee_estimates and estimated is not None:
+                if (self.paper_ledger is not None and hts_observation is not None
+                        and hts_observation.usdc_fees == ((), (), ())
+                        and hts_observation.whbar_fees == ((), (), ())
+                        and (buy and balance is not None and not need_approval
+                             or not buy and hts_observation.usdc_associated is True)):
+                    kind = Evidence.INDICATIVE
+                    notes += ("Dry-Run swap gas estimated by Hedera RPC; no additional token fee observed",)
                 if estimated > atomic(self.dex.settings.fee_cap, HBAR_SCALE):
                     blocks.append("relay gas estimate exceeds the native fee cap")
                 notes += ("Partial subtotal includes the available relay gas estimate",)
+            reference = self._paper_fee_samples.get(side)
+            if (kind == Evidence.PARTIAL and reference is not None and hts_observation is not None
+                    and hts_observation.usdc_fees == ((), (), ()) and hts_observation.whbar_fees == ((), (), ())):
+                estimated, samples = reference
+                kind = Evidence.INDICATIVE
+                notes = (f"Dry-Run swap gas uses {samples} historical EVM receipts; paper wallet starts ready",)
         known = (quote.liquidity.usdc_fee(estimated) + hts if full
                  else quote.liquidity.usdc_fee(estimated) if self.public_fee_estimates and estimated else ZERO)
         bounded = quote.liquidity.usdc_fee(maximum) + hts if full else ZERO
@@ -430,7 +476,8 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
         leg = Leg(DEX, "HBAR", "USDC", side, quote.amount, quote.amount, observed, bound,
                   known, bounded, None, None, tuple(required), "Router", quote.received, quote.expires,
                   kind, notes, ("pool fee and price impact",), tuple(funding_unknown), tuple(blocks),
-                  quote.block, bool(full) or not self.public_fee_estimates)
+                  quote.block, bool(full) or not self.public_fee_estimates,
+                  (("HBAR", Decimal(estimated) / HBAR_SCALE), ("USDC", hts)) if kind != Evidence.PARTIAL else None)
         if self.logger:
             self.logger.debug("SaucerSwap %s block=%s reserve_hbar=%s reserve_usdc=%s bound=%s "
                               "known_cost=%s bounded_cost=%s relay_or_native_tinybars=%s expiry=%s",

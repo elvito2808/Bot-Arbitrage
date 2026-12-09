@@ -6,3 +6,5 @@ logs/
 /rpc.local.toml
 
 /simulation-runs/
+
+/paper-balances.json

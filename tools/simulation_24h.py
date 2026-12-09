@@ -10,6 +10,8 @@ import sys
 from threading import Event
 from time import monotonic
 
+from paper_trading import paper_summary, read_balances
+from paper_fee_samples import load_hashes
 from simulation_reporting import append_event, summary
 
 
@@ -19,22 +21,40 @@ def main():
     parser.add_argument("--metis-settings", type=Path, default=Path("examples/metis.json"))
     parser.add_argument("--kucoin-balances", action="store_true")
     parser.add_argument("--report-only", action="store_true")
+    parser.add_argument("--days", type=int, default=1)
+    parser.add_argument("--paper-balances", type=Path)
+    parser.add_argument("--paper-fee-samples", type=Path)
     args = parser.parse_args()
     directory = args.directory.resolve()
     if args.report_only:
         print(json.dumps(totals(directory), indent=2, default=str))
         return 0
+    if args.days < 1:
+        parser.error("--days must be positive")
+    if args.paper_fee_samples and not args.paper_balances:
+        parser.error("--paper-fee-samples requires --paper-balances")
+    if args.paper_balances:
+        try:
+            read_balances(args.paper_balances)
+            if args.paper_fee_samples:
+                load_hashes(args.paper_fee_samples)
+        except ValueError as error:
+            parser.error(str(error))
     # A fresh directory prevents two supervisors from mixing independent runs.
     directory.mkdir(parents=True, exist_ok=False)
     stop = Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     started = monotonic()
-    deadline = started + 24 * 60 * 60
+    deadline = started + args.days * 24 * 60 * 60
     command = [sys.executable, "-m", "main_bot", "--integrated", "--simulation-report-dir", str(directory),
                "--settings", "examples/hbar-24h.json", "--metis-settings", str(args.metis_settings)]
     if args.kucoin_balances:
         command.append("--kucoin-balances")
+    if args.paper_balances:
+        command.extend(("--paper-balances", str(args.paper_balances.resolve())))
+    if args.paper_fee_samples:
+        command.extend(("--paper-fee-samples", str(args.paper_fee_samples.resolve())))
     sequence = restarts = 0
     with (directory / "process.log").open("a", encoding="utf-8") as output:
         while not stop.is_set() and monotonic() < deadline:
@@ -73,15 +93,18 @@ def main():
                 break
             restarts += 1
     report = {"started_attempts": sequence, "restart_attempts": restarts,
-              "completed_24h": monotonic() >= deadline and not stop.is_set(),
+              "completed_24h": args.days == 1 and monotonic() >= deadline and not stop.is_set(),
+              "completed_requested_duration": monotonic() >= deadline and not stop.is_set(),
               "elapsed_seconds": round(monotonic() - started, 3), **totals(directory)}
     (directory / "summary.json").write_text(json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8")
     return 0
 
 
 def totals(directory):
+    directory = Path(directory)
     workers = summary(directory)
     return {
+        "dry_run": paper_summary(directory / "paper.sqlite3"),
         "opportunities": sum(row["opportunities"] for row in workers.values()),
         "candidates_missing_costs": sum(row["candidates_missing_costs"] for row in workers.values()),
         "sum_independent_estimated_profit_usdt": sum(
