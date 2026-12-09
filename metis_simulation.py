@@ -3,8 +3,8 @@
 from decimal import Decimal
 
 from arbitrage import Evidence, Leg, ZERO
-from dex.netswap.client import Intent, NetSwapQuoteUnavailable, calldata
-from dex.netswap.config import M_USDT, NATIVE_SCALE, ROUTER, STABLE_SCALE, native_units
+from dex.netswap.client import ABI, Intent, NetSwapQuoteUnavailable, calldata
+from dex.netswap.config import METIS, M_USDT, NATIVE_SCALE, ROUTER, STABLE_SCALE, native_units
 from dex.netswap.execution import require_bounded_fee
 from dex.saucerswap.config import atomic
 from dex.saucerswap.rpc import RpcError, TransportError
@@ -26,6 +26,15 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         self._connected = True
         with read_budget(3):
             self._dex_balance = balance = self.dex.balances(self.wallet)
+        if self.paper_fee_hashes:
+            methods = {"buy": "swapTokensForExactMetis", "sell": "swapExactMetisForTokens"}
+            self._refresh_paper_samples(
+                router=ROUTER, methods=methods, abi=ABI,
+                selector=lambda side: calldata(methods[side], *(
+                    (0, 0, [], self.wallet, 0) if side == "buy" else (0, [], self.wallet, 0)))[:4],
+                route={"buy": (M_USDT, METIS), "sell": (METIS, M_USDT)}, path_index={"buy": 2, "sell": 1},
+                finalized=self.dex.finalized_transaction,
+            )
         return {"METIS": Decimal(balance.native) / NATIVE_SCALE,
                 "m.USDT": Decimal(balance.stable) / STABLE_SCALE}
 
@@ -119,10 +128,16 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         if fees is None and not known_insufficient:
             with read_budget(min(1.2, max(0, quote.expires - self.clock() - 0.5))):
                 estimate, complete = self._network_estimate(quote, intent, approval, not buy or balance is not None)
+        reference = self._paper_fee_samples.get(side) if fees is None and not complete else None
+        if reference is not None:
+            estimate, samples = reference
+            complete = True
         if complete:
             observed_cost = Decimal(quote.stable_fee(estimate)) / STABLE_SCALE
             evidence = Evidence.INDICATIVE
             notes = ("NetSwap read-only L1/L2 fee estimate; enforceable fee bound unavailable",)
+            if reference is not None:
+                notes = (f"Dry-Run swap fee uses {samples} historical Metis receipts; paper wallet starts ready",)
             unknown.append("complete METIS fee funding cannot be bounded")
         elif fees is None:
             evidence = Evidence.PARTIAL
@@ -151,4 +166,6 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
                    Decimal(quote.buy if buy else quote.sell) / STABLE_SCALE,
                    limit, observed_cost, bounded_cost, None, None, tuple(required), "Router",
                    quote.received, quote.expires, evidence, notes, ("pool fee and price impact",),
-                   tuple(unknown), tuple(blocks), quote.block, bound_available)
+                   tuple(unknown), tuple(blocks), quote.block, bound_available,
+                   (("METIS", Decimal(observed if fees is not None else estimate) / NATIVE_SCALE),)
+                   if fees is not None or complete else None)

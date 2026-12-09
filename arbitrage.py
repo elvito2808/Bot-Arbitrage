@@ -41,6 +41,7 @@ class Leg:
     funding_blocks: tuple[str, ...] = ()
     source_timestamp: str | int | None = None
     bound_available: bool = True
+    asset_costs: tuple[tuple[str, Decimal], ...] | None = None
 
 
 @dataclass(frozen=True)

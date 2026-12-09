@@ -23,6 +23,8 @@ from kucoin.config import Settings as KuCoinSettings
 from kucoin.transport import ClassicRest, Credentials
 from logging_utils import worker_logging
 from workers import HbarWorker, reload_values
+from paper_trading import PaperLedger, read_balances
+from paper_fee_samples import load_hashes
 from simulation_reporting import SimulationErrorHandler, SimulationReport
 
 
@@ -131,6 +133,8 @@ def main(*, execution_factory=None):
     parser.add_argument("--kucoin-balances", action="store_true", help="enable Classic read-only balances")
 
     parser.add_argument("--simulation-report-dir", type=Path, help="persist read-only Simulation results")
+    parser.add_argument("--paper-balances", type=Path, help="initial Dry-Run venue balances JSON")
+    parser.add_argument("--paper-fee-samples", type=Path)
     options = parser.parse_args()
     integrated = options.integrated or options.integrated_hbar or options.integrated_metis
     if sum((options.integrated, options.integrated_hbar, options.integrated_metis, options.metis_only)) > 1:
@@ -143,6 +147,20 @@ def main(*, execution_factory=None):
         parser.error("--simulation-report-dir requires public Simulation workers")
     load_dotenv()
     report = SimulationReport(options.simulation_report_dir) if options.simulation_report_dir else None
+
+    ledger = None
+    hashes = {}
+    if options.paper_fee_samples and not options.paper_balances:
+        parser.error("--paper-fee-samples requires --paper-balances")
+    if options.paper_balances:
+        if report is None:
+            parser.error("--paper-balances requires --simulation-report-dir")
+        try:
+            if options.paper_fee_samples:
+                hashes = load_hashes(options.paper_fee_samples)
+            ledger = PaperLedger(report.directory / "paper.sqlite3", read_balances(options.paper_balances))
+        except ValueError as error:
+            parser.error(str(error))
 
     specs = []
     if integrated:
@@ -181,6 +199,8 @@ def main(*, execution_factory=None):
             worker = build(log)
             if report:
                 worker.simulation_report = report
+                worker.paper_ledger = ledger
+                worker.paper_fee_hashes = hashes.get(worker.base, {})
             if integrated and execution_factory is not None:
                 worker.bind_execution(execution_factory(worker, trades))
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
