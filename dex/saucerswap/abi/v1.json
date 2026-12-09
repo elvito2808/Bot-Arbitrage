@@ -1,4 +1,6 @@
 {
+  "isAssociated": [[], ["bool"]],
+  "getTokenCustomFees": [["address"], ["int64", "(int64,address,bool,bool,address)[]", "(int64,int64,int64,int64,bool,address)[]", "(int64,int64,int64,address,bool,address)[]"]],
   "factory": [[], ["address"]],
   "getPair": [["address", "address"], ["address"]],
   "token0": [[], ["address"]],

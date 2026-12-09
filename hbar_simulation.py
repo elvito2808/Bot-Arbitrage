@@ -311,13 +311,17 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
         super().__init__(dex, wallet, market, **kwargs)
         self.native_costs = native_costs
         self.relay_fee_diagnostic = relay_fee_diagnostic
+        self._hts = None
 
     def _read_dex_balance(self):
+        self._hts = None
         self.dex.connect()
         self._connected = True
         with read_budget(3):
             balance = self.dex.balances(self.wallet)
         self._dex_balance = balance
+        if self.public_fee_estimates:
+            self._hts = self.dex.observe_hts(self.wallet)
         return {"HBAR": Decimal(balance.hbar_units) / HBAR_SCALE,
                 "USDC": Decimal(balance.usdc_units) / USDC_SCALE}
 
@@ -385,9 +389,26 @@ class IntegratedHbarWorker(IntegratedSimulationWorker):
                     pass
             maximum = None
             kind = Evidence.PARTIAL
-            notes = ("SaucerSwap native/HTS and prerequisite costs unknown"
+            notes = ("SaucerSwap complete native and prerequisite costs unknown"
                      + ("; relay gas estimate shown separately" if estimated is not None else ""),)
-            funding_unknown.append("association or complete native fee funding unknown")
+            hts_observation = self._hts if balance is not None else None
+            if hts_observation is not None:
+                for symbol, schedule in (("USDC", hts_observation.usdc_fees), ("WHBAR", hts_observation.whbar_fees)):
+                    if schedule is None:
+                        notes += (f"{symbol} HTS custom fee schedule unknown",)
+                    elif any(schedule):
+                        notes += (f"{symbol} HTS custom fees present; swap cost not valued",)
+                    else:
+                        notes += (f"{symbol} HTS custom fee schedule empty",)
+            else:
+                notes += ("SaucerSwap HTS custom fee schedules unknown",)
+            funding_unknown.append("complete native fee funding unknown")
+            if not buy:
+                associated = hts_observation.usdc_associated if hts_observation is not None else None
+                if associated is False:
+                    funding_unknown.append("USDC association or automatic association eligibility required")
+                elif associated is None:
+                    funding_unknown.append("USDC association unknown")
             if need_approval:
                 funding_unknown.append("bounded approval required; cost unknown")
             if self.public_fee_estimates and estimated is not None:

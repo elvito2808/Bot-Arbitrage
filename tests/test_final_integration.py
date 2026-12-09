@@ -56,6 +56,41 @@ class MarketRelay(Relay):
 
 
 class FinalIntegrationTest(unittest.TestCase):
+    def test_hedera_hts_reads_wallet_and_both_token_rules_through_rpc(self):
+        from dex.saucerswap.rpc import calldata as hedera_calldata
+
+        hts = "0x0000000000000000000000000000000000000167"
+        fee_types = ["int64", "(int64,address,bool,bool,address)[]",
+                     "(int64,int64,int64,int64,bool,address)[]", "(int64,int64,int64,address,bool,address)[]"]
+        fractional = ((1, 100, 0, 0, False, ACCOUNT),)
+        rpc = Mock(side_effect=[
+            "0x" + encode(["bool"], [False]).hex(),
+            "0x" + encode(fee_types, [22, (), fractional, ()]).hex(),
+            "0x" + encode(fee_types, [22, (), (), ()]).hex(),
+        ])
+        dex = SaucerSwap(rpc)
+        result = dex.observe_hts(ACCOUNT, "0x9")
+        self.assertIs(result.usdc_associated, False)
+        self.assertEqual(result.usdc_fees, ((), fractional, ()))
+        self.assertEqual(result.whbar_fees, ((), (), ()))
+        self.assertEqual([call.args for call in rpc.call_args_list], [
+            ("eth_call", {"from": ACCOUNT, "to": dex.usdc, "data": "0x4d8fdd6d"}, "0x9"),
+            ("eth_call", {"from": ACCOUNT, "to": hts, "data": hedera_calldata("getTokenCustomFees", dex.usdc)}, "0x9"),
+            ("eth_call", {"from": ACCOUNT, "to": hts, "data": hedera_calldata("getTokenCustomFees", dex.whbar)}, "0x9"),
+        ])
+
+    def test_hedera_hts_bad_or_unsuccessful_reads_remain_unknown(self):
+        fee_types = ["int64", "(int64,address,bool,bool,address)[]",
+                     "(int64,int64,int64,int64,bool,address)[]", "(int64,int64,int64,address,bool,address)[]"]
+        dex = SaucerSwap(Mock(side_effect=[
+            "0x", "0x" + encode(fee_types, [1, (), (), ()]).hex(),
+            "0x" + encode(fee_types, [22, (), (), ()]).hex(),
+        ]))
+        result = dex.observe_hts(ACCOUNT)
+        self.assertIsNone(result.usdc_associated)
+        self.assertIsNone(result.usdc_fees)
+        self.assertEqual(result.whbar_fees, ((), (), ()))
+
     def test_rpc_config_uses_local_file_and_validates_https(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "rpc.local.toml"
@@ -172,6 +207,8 @@ class FinalIntegrationTest(unittest.TestCase):
         class BalanceRelay(HederaRelay):
             def __call__(self, method, *args):
                 if method == "eth_call" and args[1] == "latest":
+                    if args[0].get("from") is not None:
+                        raise RpcError("HTS not available on synthetic relay")
                     args = (args[0], "0x9")
                 return super().__call__(method, *args)
 

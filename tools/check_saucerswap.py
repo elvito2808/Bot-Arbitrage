@@ -56,7 +56,8 @@ def main():
                  Decimal(balances.usdc_units) / USDC_SCALE)
         log.debug("USDC allowance atomic=%d", balances.usdc_allowance)
         log.info("Total buy %s USDC, total sell %s USDC", quote.buy_total, quote.sell_total)
-        complete = True
+        hts = dex.observe_hts(wallet, quote.block)
+        complete = all(item is not None for item in (hts.usdc_associated, hts.usdc_fees, hts.whbar_fees))
         for side in ("BUY", "SELL"):
             try:
                 with read_budget(dex.settings.quote_validity):
