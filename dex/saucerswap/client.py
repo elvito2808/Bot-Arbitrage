@@ -83,7 +83,7 @@ def ceil_div(numerator, denominator):
 
 class SaucerSwap:
     def __init__(self, rpc, settings=Settings(), deployment=Deployment(), *,
-                 verified_pool_alias=None, mirror=None, clock=monotonic, wall_clock=time, logger=None):
+                 clock=monotonic, wall_clock=time, logger=None):
         self.rpc = rpc
         self.settings = settings
         self.deployment = deployment
@@ -91,9 +91,7 @@ class SaucerSwap:
         self.factory = long_zero(deployment.factory)
         self.whbar = long_zero(deployment.whbar)
         self.usdc = long_zero(deployment.usdc)
-        self.pool = address(verified_pool_alias) if verified_pool_alias else long_zero(deployment.pool)
-        self.mirror = mirror
-        self._resolve_pool = mirror is not None and not verified_pool_alias
+        self.pool = address(deployment.pool_evm)
         self.clock = clock
         self.wall_clock = wall_clock
         self.logger = logger
@@ -119,12 +117,7 @@ class SaucerSwap:
         if factory != self.factory:
             raise RpcError("router factory identity mismatch")
         if pair != self.pool:
-            if not self._resolve_pool or pair != self.mirror.contract_alias(self.deployment.pool):
-                raise RpcError("fixed pool identity mismatch")
-            self.pool = pair
-            self._resolve_pool = False
-            if self.logger:
-                self.logger.info("Hedera Mirror Node matched pool %s to %s", self.deployment.pool, pair)
+            raise RpcError("fixed pool identity mismatch")
         pair_factory, token0, token1, scale0, scale1, reserves = self._calls(block, (
             (self.pool, "factory"), (self.pool, "token0"), (self.pool, "token1"),
             (self.whbar, "decimals"), (self.usdc, "decimals"), (self.pool, "getReserves"),

@@ -35,7 +35,7 @@ class Relay:
         self.hashes = iter(())
         deployment = Deployment()
         factory = long_zero(deployment.factory)
-        pool = long_zero(deployment.pool)
+        pool = deployment.pool_evm
         router = long_zero(deployment.router)
         whbar = long_zero(deployment.whbar)
         usdc = long_zero(deployment.usdc)

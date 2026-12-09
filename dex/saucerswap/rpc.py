@@ -4,12 +4,10 @@ from contextvars import ContextVar
 import json
 import logging
 from pathlib import Path
-from http.client import HTTPException, HTTPSConnection
+from http.client import HTTPException
 import socket
 import ssl
 from time import monotonic
-from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, build_opener
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -45,29 +43,7 @@ class TransportError(RpcError):
     """Application-generated network diagnostic with no response text or URL."""
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-class IPv4HTTPS(HTTPSHandler):
-    def https_open(self, request):
-        def connection(*args, **options):
-            conn = HTTPSConnection(*args, **options)
-            conn._create_connection = lambda addr, timeout, source: dial(*addr, timeout, ipv4=True)
-            return conn
-        return self.do_open(connection, request, context=self._context)
-
-
-def https_opener(ipv4):
-    return build_opener(NoRedirect(), IPv4HTTPS()) if ipv4 else build_opener(NoRedirect())
-
-
 def failure_reason(error):
-    if isinstance(error, HTTPError):
-        return f"HTTP {error.code}"
-    if isinstance(error, URLError):
-        error = error.reason
     if isinstance(error, InterruptedError):
         return "shutdown requested"
     if isinstance(error, TimeoutError):
@@ -222,7 +198,7 @@ class ReadOnlyRpc:
         "eth_getTransactionByHash", "eth_getTransactionReceipt",
     })
 
-    def __init__(self, url, timeout=5, *, ipv4=False, trace_logger=None):
+    def __init__(self, url, timeout=5, *, ipv4=True, trace_logger=None):
         self._timeout = timeout
         self._trace_logger = trace_logger
         self._session = RpcSession(ipv4, trace_logger is not None)

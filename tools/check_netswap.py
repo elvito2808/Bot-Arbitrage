@@ -1,13 +1,13 @@
 """Owner-only read-only NetSwap diagnostic after all development stages."""
 
 import argparse
-import os
 
 from dotenv import load_dotenv
 
 from dex.netswap import NetSwap
 from dex.saucerswap.rpc import ReadOnlyRpc, RpcError
-from main_bot import _ipv4_options, _metis_worker
+from config import rpc_endpoint
+from main_bot import _metis_worker
 from logging_utils import worker_logging
 from network_read import read_budget
 
@@ -24,8 +24,7 @@ def main():
     try:
         if args.rpc_only:
             log.info("Checking Metis chain ID")
-            rpc = ReadOnlyRpc(os.getenv("METIS_RPC_URL", ""), trace_logger=log if args.trace_rpc else None,
-                              **_ipv4_options("METIS_RPC_IPV4"))
+            rpc = ReadOnlyRpc(rpc_endpoint("metis"), trace_logger=log if args.trace_rpc else None)
             NetSwap(rpc, None, logger=log).connect()
             return 0
         worker = _metis_worker(log, trace_logger=log) if args.trace_rpc else _metis_worker(log)

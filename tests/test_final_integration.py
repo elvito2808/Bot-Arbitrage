@@ -1,22 +1,21 @@
-from base64 import b64encode
 from decimal import Decimal
 import os
 from threading import Barrier
+from tempfile import TemporaryDirectory
+from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
 from Crypto.Hash import keccak
 from eth_abi import decode, encode
-from hiero_sdk_python.hapi.services import transaction_pb2
 import rlp
 
+from config import RPC_ENDPOINTS, rpc_endpoint
 from dex.netswap import NetSwap
 from dex.netswap.client import Intent, calldata
 from dex.netswap.config import FACTORY, GAS_PRICE_ORACLE, METIS, M_USDT, PAIR, ROUTER, SHANGHAI_BLOCK
 from dex.saucerswap import SaucerSwap
 from dex.saucerswap import SaucerSwap
-from dex.saucerswap.mirror import PublicMirror
-from dex.saucerswap.native import prerequisite_fee_estimate
 from dex.saucerswap.rpc import RpcError
 from hbar_simulation import IntegratedHbarWorker
 from kucoin.client import KuCoin, UnverifiedFeeTax
@@ -57,6 +56,18 @@ class MarketRelay(Relay):
 
 
 class FinalIntegrationTest(unittest.TestCase):
+    def test_rpc_config_uses_local_file_and_validates_https(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "rpc.local.toml"
+            with patch("config.LOCAL_RPC_CONFIG", path):
+                self.assertEqual(rpc_endpoint("hedera"), RPC_ENDPOINTS["hedera"])
+                path.write_text('[rpc]\nhedera = "https://custom.example/private"\n')
+                self.assertEqual(rpc_endpoint("hedera"), "https://custom.example/private")
+                self.assertEqual(rpc_endpoint("metis"), RPC_ENDPOINTS["metis"])
+                path.write_text('[rpc]\nhedera = "http://custom.example/private"\n')
+                with self.assertRaisesRegex(ValueError, "^configure a valid HTTPS RPC URL$"):
+                    rpc_endpoint("hedera")
+
     def test_source_derived_pair_is_only_available_to_market_observation(self):
         def digest(data):
             return keccak.new(digest_bits=256, data=data).digest()
@@ -94,51 +105,14 @@ class FinalIntegrationTest(unittest.TestCase):
                 with self.assertRaises(RpcError):
                     dex.observe_nonce(WALLET, quote)
 
-    def test_mirror_checks_contract_id_relationship_and_pagination(self):
-        mirror = PublicMirror()
-        mirror._get = Mock(return_value={"contract_id": "0.0.1462797", "deleted": False, "evm_address": WALLET})
-        self.assertEqual(mirror.contract_alias("0.0.1462797"), WALLET)
-        with self.assertRaises(RpcError):
-            mirror.contract_alias("0.0.1462798")
-        for rows, expected in (
-            ([], "unassociated"),
-            ([{"token_id": "0.0.456858", "freeze_status": "FROZEN", "kyc_status": "GRANTED"}], "restricted"),
-            ([{"token_id": "0.0.456858", "freeze_status": "UNFROZEN", "kyc_status": "GRANTED"}], "associated"),
-        ):
-            mirror._get.return_value = {"tokens": rows, "links": {"next": None}}
-            self.assertEqual(mirror.relationship(ACCOUNT, "0.0.456858"), expected)
-        mirror._get.return_value["links"]["next"] = "/api/v1/x"
-        with self.assertRaises(RpcError):
-            mirror.relationship(ACCOUNT, "0.0.456858")
-
-    def test_mirror_does_not_treat_an_incomplete_hts_schedule_as_empty(self):
-        mirror = PublicMirror()
-        schedule = {"fixed_fees": [], "fractional_fees": []}
-        mirror._get = Mock(return_value={"token_id": "0.0.456858", "type": "FUNGIBLE_COMMON",
-                                         "custom_fees": schedule})
-        self.assertFalse(mirror.token_fee_schedule_present("0.0.456858"))
-        schedule["fractional_fees"].append({"net_of_transfers": True})
-        self.assertTrue(mirror.token_fee_schedule_present("0.0.456858"))
-        del schedule["fixed_fees"]
-        with self.assertRaises(RpcError):
-            mirror.token_fee_schedule_present("0.0.456858")
-
-    def test_pool_alias_requires_mirror_to_match_factory_at_fixed_entity(self):
+    def test_saucerswap_uses_configured_evm_pool_and_rejects_factory_mismatch(self):
         relay = HederaRelay()
-        mirror = Mock()
-        dex = SaucerSwap(relay, mirror=mirror)
-        original = dex.pool
-        for (contract, selector), value in tuple(relay.calls.items()):
-            if contract == original:
-                relay.calls[WALLET, selector] = value
-        relay.set_contract(dex.factory, "getPair", WALLET)
-        mirror.contract_alias.return_value = ACCOUNT
-        with self.assertRaises(RpcError):
-            dex.quote()
-        self.assertEqual(dex.pool, original)
-        mirror.contract_alias.return_value = WALLET
+        dex = SaucerSwap(relay)
+        self.assertEqual(dex.pool, "0xdb34c1ef944883f0e5a2fc18b6c1978b088bd31d")
         self.assertEqual(dex.quote().hbar_units, 10_000 * 10**8)
-        self.assertEqual(dex.pool, WALLET)
+        relay.set_contract(dex.factory, "getPair", WALLET)
+        with self.assertRaisesRegex(RpcError, "fixed pool identity mismatch"):
+            dex.quote()
 
     def test_kucoin_account_tax_keeps_direction_incomplete(self):
         rest = Mock()
@@ -182,47 +156,6 @@ class FinalIntegrationTest(unittest.TestCase):
         with patch.object(dex, "estimate_network_fee", side_effect=[(10, 1), RpcError("state unavailable")]):
             self.assertEqual(worker._network_estimate(quote, swap, approval, True), (10, False))
 
-    def test_hbar_prerequisite_packet_and_tinycent_conversion(self):
-        mirror = PublicMirror()
-        mirror._get = Mock(return_value={"current_rate": {
-            "cent_equivalent": 31, "hbar_equivalent": 5, "expiration_time": 2000,
-        }})
-        mirror._json = Mock(return_value={"total": 300})
-        dex = SaucerSwap(HederaRelay(), wall_clock=lambda: 1000)
-        swap = dex.prepare("BUY", dex.quote(), ACCOUNT)
-        profile = ("0.0.1001", "ED25519", bytes(range(32)))
-        self.assertEqual(prerequisite_fee_estimate("approve_usdc", dex, swap, mirror, profile), 49)
-        request = mirror._json.call_args
-        self.assertEqual(request.args, ("network/fees?mode=STATE",))
-        packet = transaction_pb2.Transaction.FromString(request.kwargs["data"])
-        self.assertEqual(packet.sigMap.sigPair[0].ed25519, bytes(64))
-        self.assertTrue(transaction_pb2.TransactionBody.FromString(packet.bodyBytes)
-                        .HasField("cryptoApproveAllowance"))
-        mirror._json.return_value = {"total": 0}
-        with self.assertRaises(RpcError):
-            prerequisite_fee_estimate("associate_usdc", dex, swap, mirror, profile)
-
-    def test_hbar_mirror_consensus_and_runtime_mismatch(self):
-        mirror = PublicMirror()
-        nonce = "0.0.1001-1234567890-000000006"
-        record = {"transaction_id": nonce, "transaction_hash": b64encode(bytes(48)).decode(),
-                  "consensus_timestamp": "1234567890.000000007", "charged_tx_fee": 12,
-                  "result": "SUCCESS", "nonce": 0, "scheduled": False}
-        mirror._get = Mock(return_value={"transactions": [record]})
-        self.assertEqual(mirror.consensus_transaction(nonce)[2:], ("SUCCESS", 12))
-        mirror._get.return_value["transactions"].append(record)
-        with self.assertRaises(RpcError):
-            mirror.consensus_transaction(nonce)
-        dex = SaucerSwap(Mock(return_value="0x6001"))
-        mirror._get.side_effect = lambda path: {
-            "contract_id": path.split("/")[1], "evm_address": WALLET, "deleted": False,
-            "runtime_bytecode": "0x6001",
-        }
-        self.assertEqual(mirror.deployment_evidence(dex, "0x9").pool.evm_address, dex.pool)
-        dex.rpc.return_value = "0x6002"
-        with self.assertRaises(RpcError):
-            mirror.deployment_evidence(dex, "0x9")
-
     def test_kucoin_optional_regional_tax_only_omitted_under_verified_policy(self):
         payload = {"symbol": "METIS-USDT", "side": "buy", "type": "limit", "size": "1", "price": "10"}
         intent = {"payload": payload, "fee_currency": "USDT", "maximum_quote": "10.1",
@@ -257,11 +190,10 @@ class FinalIntegrationTest(unittest.TestCase):
             stop.set()
 
         with patch.dict(os.environ, {
-            "HEDERA_RPC_URL": "https://hedera.example", "HEDERA_ACCOUNT_ADDRESS": ACCOUNT,
-            "METIS_RPC_URL": "https://metis.example", "METIS_ACCOUNT_ADDRESS": WALLET,
+            "HEDERA_ACCOUNT_ADDRESS": ACCOUNT, "METIS_ACCOUNT_ADDRESS": WALLET,
         }, clear=True), patch("sys.argv", ["main_bot", "--integrated"]), patch("main_bot.load_dotenv"), patch(
             "main_bot.ReadOnlyRpc", side_effect=relays.__getitem__
-        ), patch("main_bot.PublicMirror", return_value=Mock(relationship=Mock(return_value="associated"))), patch(
+        ), patch("main_bot.rpc_endpoint", side_effect=lambda network: f"https://{network}.example"), patch(
             "main_bot.worker_logging", return_value=(Mock(), Mock())
         ), patch("main_bot._market", return_value=market), patch("main_bot.signal.signal"), patch.object(
             IntegratedHbarWorker, "run", run
