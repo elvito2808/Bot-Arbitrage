@@ -521,3 +521,9 @@ Owner decisions 68–85 approved; binding detailed policy and W01–W15 in [Code
 - تماس‌های Mirror Node از Worker و ابزارهای تشخیص حذف شدند. Association، برنامهٔ سفارشی HTS و کارمزد کامل HAPI بدون مشاهدهٔ معتبر نامعلوم باقی می‌مانند. تخمین در دسترس گس Relay همچنان برای HBAR گزارش می‌شود.
 - RPCها از `config.py` و در صورت وجود `rpc.local.toml` محلی خوانده می‌شوند. IPv4 برای هر دو RPC و REST/WS کوکوین پیش‌فرض است. Normal غیرفعال است.
 - ۱۷۱ آزمون آفلاین با منع ساخت سوکت موفق شدند.
+
+
+### 2026-12-09 — خواندن Association و کارمزد HTS از RPC
+
+- به درخواست مالک، `isAssociated()` روی توکن USDC با `from` برابر کیف پول و `getTokenCustomFees(address)` برای USDC و WHBAR روی سرویس HTS `0x167` از طریق `eth_call` خوانده می‌شوند. پاسخ کوتاه، نامعتبر یا کد HTS غیر از SUCCESS به معنی «نامعلوم» است.
+- Worker HBAR و ابزار تشخیص نتیجه را گزارش می‌کنند. خواندن قواعد به معنی محاسبهٔ هزینهٔ قطعی swap یا فعال‌شدن Normal نیست. Mirror Node دوباره افزوده نشد. ۱۷۳ آزمون با منع ساخت سوکت موفق شدند. قابلیت RPC انتخابی در VPS توسط مالک آزموده می‌شود.

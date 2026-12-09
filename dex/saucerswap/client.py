@@ -6,10 +6,19 @@ import re
 from time import monotonic, time
 
 from .config import (
-    CHAIN_ID, HBAR_SCALE, USDC_SCALE, WEIBARS_PER_TINYBAR, Deployment, Settings,
+    CHAIN_ID, HBAR_SCALE, HTS_SUCCESS, HTS_SYSTEM_CONTRACT, USDC_SCALE, WEIBARS_PER_TINYBAR, Deployment, Settings,
     address, atomic, long_zero,
 )
+from network_read import read_budget
+
 from .rpc import ABI, RpcError, calldata, decode_contract_result, quantity, rpc_reads
+
+
+@dataclass(frozen=True)
+class HtsObservation:
+    usdc_associated: bool | None
+    usdc_fees: tuple | None
+    whbar_fees: tuple | None
 
 
 @dataclass(frozen=True)
@@ -150,6 +159,46 @@ class SaucerSwap:
             decode_contract_result("balanceOf", stable),
             decode_contract_result("allowance", allowance),
         )
+
+    def usdc_association(self, wallet, block="latest"):
+        raw = self.rpc("eth_call", {
+            "from": address(wallet), "to": self.usdc, "data": calldata("isAssociated"),
+        }, block)
+        return decode_contract_result("isAssociated", raw)
+
+    def token_custom_fees(self, token, wallet, block="latest"):
+        raw = self.rpc("eth_call", {
+            "from": address(wallet), "to": HTS_SYSTEM_CONTRACT,
+            "data": calldata("getTokenCustomFees", address(token)),
+        }, block)
+        status, fixed, fractional, royalty = decode_contract_result("getTokenCustomFees", raw)
+        if status != HTS_SUCCESS:
+            raise RpcError(f"getTokenCustomFees returned HTS status {status}")
+        return fixed, fractional, royalty
+
+    def observe_hts(self, wallet, block="latest"):
+        def observe(label, operation):
+            try:
+                with read_budget(1):
+                    return operation()
+            except (RpcError, OSError) as error:
+                if self.logger:
+                    detail = str(error) if isinstance(error, RpcError) else "network read failed"
+                    self.logger.warning("Hedera %s unknown (%s)", label, detail)
+                return None
+
+        associated = observe("USDC association", lambda: self.usdc_association(wallet, block))
+        if associated is not None and self.logger:
+            self.logger.info("Hedera USDC association=%s", "associated" if associated else "not associated")
+        schedules = []
+        for label, token in (("USDC", self.usdc), ("WHBAR", self.whbar)):
+            schedule = observe(f"{label} HTS custom fee schedule", lambda: self.token_custom_fees(token, wallet, block))
+            schedules.append(schedule)
+            if schedule is not None and self.logger:
+                self.logger.info("Hedera %s HTS custom fees fixed=%d fractional=%d royalty=%d",
+                                 label, *(len(group) for group in schedule))
+                self.logger.debug("Hedera %s HTS custom fee schedule=%s", label, schedule)
+        return HtsObservation(associated, *schedules)
 
     def quote(self):
         if not self.settings.enabled:
