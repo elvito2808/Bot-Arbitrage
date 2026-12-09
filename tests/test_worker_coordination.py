@@ -262,6 +262,30 @@ class MetisSimulationTest(unittest.TestCase):
         self.relay.code = "0x6002"
         self.assertTrue(all(result.status == "unknown" for _, result in self.worker().tick().directions))
 
+    def test_public_metis_zero_balance_keeps_both_quote_comparisons(self):
+        self.relay.native = 0
+        cycle = self.worker(public_observation=True).tick()
+        self.assertEqual(self.relay.methods.count("eth_getBlockByNumber"), 5)
+        self.assertNotIn("eth_estimateGas", self.relay.methods)
+        for _, result in cycle.directions:
+            self.assertEqual(result.status, "partial")
+            self.assertEqual(result.funding, "insufficient")
+            self.assertIn("NetSwap gas estimation skipped due to insufficient on-chain balance", result.reasons)
+
+    def test_public_metis_preserves_final_block_validation(self):
+        worker = self.worker(public_observation=True)
+        self.relay.native = 0
+        original = self.dex._hash
+
+        def changed(block):
+            return "0x" + "77" * 32 if fetched.call_count == 5 else original(block)
+
+        with patch.object(self.dex, "_hash", side_effect=changed) as fetched:
+            cycle = worker.tick()
+        for _, result in cycle.directions:
+            self.assertEqual(result.status, "unknown")
+            self.assertIn("NetSwap final quote validation failed (NetSwap quoted block hash changed)", result.reasons)
+
     def test_integrated_cycles_overlap_with_one_account_read(self):
         barrier = Barrier(2)
         relay = HederaRelay()
