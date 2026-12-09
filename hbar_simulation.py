@@ -61,6 +61,7 @@ class IntegratedSimulationWorker(HbarWorker):
         self.execution = None
         self._execution_reload = None
         self._runtime_stop = None
+        self.simulation_report = None
 
     def bind_execution(self, coordinator):
         if coordinator.worker != self.base:
@@ -297,6 +298,8 @@ class IntegratedSimulationWorker(HbarWorker):
                                      result.bounded_subtotal if result.status == "partial" else None,
                                      self.dex.settings.profit_threshold, result.estimated_above_threshold,
                                      result.funding, "; ".join(result.reasons))
+                if self.simulation_report is not None:
+                    self.simulation_report.assessment(self.base, label, buy, sell, result, self.dex.settings.profit_threshold)
                 assessments.append((label, result))
             return SimulationCycle(quote, tuple(assessments))
         finally:

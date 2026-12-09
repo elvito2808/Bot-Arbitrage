@@ -23,6 +23,7 @@ from kucoin.config import Settings as KuCoinSettings
 from kucoin.transport import ClassicRest, Credentials
 from logging_utils import worker_logging
 from workers import HbarWorker, reload_values
+from simulation_reporting import SimulationErrorHandler, SimulationReport
 
 
 def _metis_worker(logger, *, trace_logger=None):
@@ -71,13 +72,20 @@ def _join(threads, timeout):
     return all(not thread.is_alive() for thread in threads)
 
 
-def run_workers(workers, stop, *, auxiliaries=(), wake_reload=(), shutdown_timeout=15):
+def run_workers(workers, stop, *, auxiliaries=(), wake_reload=(), shutdown_timeout=15, on_worker_failure=None):
     def run(worker):
         try:
             worker.run(stop)
-        except Exception:
+            if on_worker_failure is not None and not stop.is_set():
+                raise RuntimeError("Worker exited before shutdown")
+        except Exception as error:
             if getattr(worker, "logger", None):
-                worker.logger.error("Worker stopped after an unexpected failure")
+                worker.logger.error("Worker stopped after an unexpected failure (%s)", type(error).__name__)
+            if on_worker_failure is not None:
+                try:
+                    on_worker_failure(worker, error)
+                finally:
+                    stop.set()
 
     threads = [Thread(target=run, args=(worker,), daemon=True) for worker in workers]
     running = []
@@ -122,6 +130,7 @@ def main(*, execution_factory=None):
     parser.add_argument("--integrated-metis", action="store_true", help="read-only NetSwap and KuCoin METIS")
     parser.add_argument("--kucoin-balances", action="store_true", help="enable Classic read-only balances")
 
+    parser.add_argument("--simulation-report-dir", type=Path, help="persist read-only Simulation results")
     options = parser.parse_args()
     integrated = options.integrated or options.integrated_hbar or options.integrated_metis
     if sum((options.integrated, options.integrated_hbar, options.integrated_metis, options.metis_only)) > 1:
@@ -130,7 +139,10 @@ def main(*, execution_factory=None):
         parser.error("use --integrated for both settings files")
     if options.kucoin_balances and not integrated:
         parser.error("--kucoin-balances requires an integrated worker")
+    if options.simulation_report_dir and (not integrated or execution_factory is not None):
+        parser.error("--simulation-report-dir requires public Simulation workers")
     load_dotenv()
+    report = SimulationReport(options.simulation_report_dir) if options.simulation_report_dir else None
 
     specs = []
     if integrated:
@@ -161,9 +173,14 @@ def main(*, execution_factory=None):
             specs.append(("METIS", METIS_CHAIN_ID, _metis_worker, options.metis_settings))
     active = []
     for name, chain_id, build, path in specs:
-        log, trades = worker_logging(name, chain_id=chain_id)
+        log_options = {"directory": report.directory / "logs"} if report else {}
+        log, trades = worker_logging(name, chain_id=chain_id, **log_options)
+        if report:
+            log.logger.addHandler(SimulationErrorHandler(report))
         try:
             worker = build(log)
+            if report:
+                worker.simulation_report = report
             if integrated and execution_factory is not None:
                 worker.bind_execution(execution_factory(worker, trades))
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
@@ -171,7 +188,9 @@ def main(*, execution_factory=None):
             continue
         if _reload(worker, path, log, initial=True):
             active.append((worker, path, log))
-    if not active:
+    if not active or (report and len(active) != len(specs)):
+        if report:
+            report.append("errors.jsonl", event="restart_trigger", reason="requested Worker could not start")
         return 2
 
     stop = Event()
@@ -197,12 +216,22 @@ def main(*, execution_factory=None):
         auxiliary.append(Thread(target=market.run, args=(stop, _FeedLog([log for _, _, log in active])),
                                 kwargs={"symbols": tuple(worker.symbol for worker, _, _ in active)},
                                 daemon=True))
+    worker_failed = Event()
+
+    def on_worker_failure(worker, error):
+        worker_failed.set()
+        report.append("errors.jsonl", event="restart_trigger", worker=worker.base,
+                      reason="unexpected Worker failure", error_type=type(error).__name__)
+
+    recovery = {"on_worker_failure": on_worker_failure} if report else {}
     if not run_workers([worker for worker, _, _ in active], stop, auxiliaries=auxiliary,
-                       wake_reload=reload_events):
+                       wake_reload=reload_events, **recovery):
         for _, _, log in active:
             log.error("Shutdown deadline reached with an unfinished read-only task")
+        if report:
+            report.append("errors.jsonl", event="restart_trigger", reason="Worker shutdown deadline reached")
         return 1
-    return 0
+    return 1 if worker_failed.is_set() else 0
 
 
 if __name__ == "__main__":
