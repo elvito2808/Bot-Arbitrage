@@ -26,6 +26,8 @@ from kucoin.worker import QuoteWorker
 from logging_utils import worker_logging
 from main_bot import main, run_workers
 from metis_simulation import IntegratedMetisWorker
+from paper_trading import PaperLedger, paper_summary
+from simulation_reporting import SimulationReport
 from test_kucoin import HBAR, METIS, Rest
 from test_netswap import PAIR, WALLET, Relay
 from test_saucerswap import ACCOUNT, Relay as HederaRelay
@@ -264,14 +266,25 @@ class MetisSimulationTest(unittest.TestCase):
 
     def test_public_metis_zero_balance_keeps_both_quote_comparisons(self):
         self.relay.native = 0
-        cycle = self.worker(public_observation=True).tick()
-        self.assertEqual(self.relay.methods.count("eth_getBlockByNumber"), 2)
-        self.assertNotIn("eth_getCode", self.relay.methods)
-        self.assertNotIn("eth_estimateGas", self.relay.methods)
+        worker = self.worker(public_observation=True)
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "paper.sqlite3"
+            worker.simulation_report = SimulationReport(Path(directory))
+            worker.paper_ledger = PaperLedger(database, {
+                "NetSwap": {"METIS": D(0), "m.USDT": D(500)},
+                "KuCoin": {"METIS": D(50), "USDT": D(0)},
+            })
+            cycle = worker.tick()
+            report = paper_summary(database)
+            day, = report["daily_utc"].values()
+            self.assertEqual(day["trades"], 1)
+            self.assertEqual(day["pnl_usdt"], cycle.directions[0][1].estimated_profit)
+            self.assertEqual(report["balances"]["NetSwap"]["METIS"], "50")
+        self.assertEqual(self.relay.methods, ["eth_call"])
         for _, result in cycle.directions:
-            self.assertEqual(result.status, "partial")
-            self.assertEqual(result.funding, "insufficient")
-            self.assertIn("NetSwap gas estimation skipped due to insufficient on-chain balance", result.reasons)
+            self.assertEqual(result.status, "estimated")
+            self.assertIsNotNone(result.estimated_profit)
+            self.assertTrue(any("gas excluded" in reason for reason in result.reasons))
 
     def test_public_metis_uses_only_pool_reserves_and_fixed_slippage(self):
         from dex.netswap.client import ABI, calldata
@@ -292,7 +305,7 @@ class MetisSimulationTest(unittest.TestCase):
         self.assertEqual((quote.buy, quote.sell), (88_566_568, 87_858_454))
         self.assertEqual(self.dex.prepare_observation("BUY", quote, WALLET).limit, 89_009_400)
         self.assertEqual(self.dex.prepare_observation("SELL", quote, WALLET).limit, 87_419_162)
-        self.assertEqual([result.status for _, result in cycle.directions], ["partial", "partial"])
+        self.assertEqual([result.status for _, result in cycle.directions], ["estimated", "estimated"])
 
     def test_integrated_cycles_overlap_with_one_account_read(self):
         barrier = Barrier(2)

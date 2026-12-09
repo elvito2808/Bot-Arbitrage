@@ -21,6 +21,10 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         self.fee_observation = fee_observation
         self.public_observation = public_observation
 
+    def _refresh_periodic(self):
+        if not self.public_observation:
+            super()._refresh_periodic()
+
     def _read_dex_balance(self):
         self.dex.connect()
         self._connected = True
@@ -105,10 +109,25 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         known = sum(total for total, _ in estimates) if estimates else None
         return known, len(estimates) == len(steps)
 
+    def _pool_leg(self, quote, side):
+        intent = self.dex.prepare_observation(side.upper(), quote, self.wallet)
+        buy = side == "buy"
+        limit = Decimal(intent.limit) / STABLE_SCALE
+        volume = self._amount(quote)
+        required = (("m.USDT", limit),) if buy else (("METIS", volume),)
+        return Leg(self.venue, self.base, "m.USDT", side, volume, volume,
+                   Decimal(quote.buy if buy else quote.sell) / STABLE_SCALE,
+                   limit, ZERO, ZERO, None, None, required, "pool reserves",
+                   quote.received, quote.expires, Evidence.INDICATIVE,
+                   ("NetSwap Dry-Run result before network fees (gas excluded)",),
+                   ("pool fee and price impact",), (), (), quote.block, False, ())
+
     def _dex_leg(self, quote, side):
+        if self.public_observation:
+            return self._pool_leg(quote, side)
+
         settings = self.dex.settings
-        prepare = self.dex.prepare_observation if self.public_observation else self.dex.prepare
-        intent = prepare(side.upper(), quote, self.wallet)
+        intent = self.dex.prepare(side.upper(), quote, self.wallet)
         buy = side == "buy"
         frame = self._snapshots.get(self.venue)
         balance = self._dex_balance if frame and self.clock() < frame.expires else None
@@ -126,34 +145,16 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         fees = self._fees(quote, intent, approval, not buy or balance is not None)
         observed_cost = bounded_cost = ZERO
         maximum = 0
-        bound_available = fees is not None or not self.public_observation
-        estimate, complete = None, False
-        known_insufficient = balance is not None and (
-            balance.native == 0 or (buy and balance.stable < quote.buy)
-            or (not buy and balance.native < intent.value)
-        )
-        if fees is None and not known_insufficient:
-            with read_budget(min(1.2, max(0, quote.expires - self.clock() - 0.5))):
-                estimate, complete = self._network_estimate(quote, intent, approval, not buy or balance is not None)
-        reference = self._paper_fee_samples.get(side) if fees is None and not complete else None
+        reference = self._paper_fee_samples.get(side) if fees is None else None
         if reference is not None:
             estimate, samples = reference
-            complete = True
-        if complete:
             observed_cost = Decimal(quote.stable_fee(estimate)) / STABLE_SCALE
             evidence = Evidence.INDICATIVE
-            notes = ("NetSwap read-only L1/L2 fee estimate; enforceable fee bound unavailable",)
-            if reference is not None:
-                notes = (f"Dry-Run swap fee uses {samples} historical Metis receipts; paper wallet starts ready",)
+            notes = (f"Dry-Run swap fee uses {samples} historical Metis receipts; paper wallet starts ready",)
             unknown.append("complete METIS fee funding cannot be bounded")
         elif fees is None:
             evidence = Evidence.PARTIAL
             notes = ("NetSwap complete L1/L2 swap and prerequisite fee bounds unavailable",)
-            if self.public_observation and known_insufficient:
-                notes += ("NetSwap gas estimation skipped due to insufficient on-chain balance",)
-            if estimate is not None:
-                observed_cost = Decimal(quote.stable_fee(estimate)) / STABLE_SCALE
-                notes += ("Partial subtotal includes the available Metis operation fee estimates",)
             unknown.append("complete METIS fee funding unknown")
         else:
             observed, maximum = fees
@@ -161,9 +162,6 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
             bounded_cost = Decimal(quote.stable_fee(maximum)) / STABLE_SCALE
             evidence = Evidence.INDICATIVE
             notes = ("NetSwap L1/L2 estimated and bounded fees include required approval",)
-        if self.public_observation and self.dex.deployment is None:
-            notes += ("NetSwap deployed bytecode lacks independent corroboration",)
-            unknown.append("independent deployment evidence unavailable")
         limit = Decimal(intent.limit) / STABLE_SCALE
         required = [("METIS", settings.reserve + Decimal(intent.value + maximum) / NATIVE_SCALE)]
         if buy:
@@ -171,8 +169,8 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         volume = self._amount(quote)
         return Leg(self.venue, self.base, "m.USDT", side, volume, volume,
                    Decimal(quote.buy if buy else quote.sell) / STABLE_SCALE,
-                   limit, observed_cost, bounded_cost, None, None, tuple(required), "pool reserves" if self.public_observation else "Router",
+                   limit, observed_cost, bounded_cost, None, None, tuple(required), "Router",
                    quote.received, quote.expires, evidence, notes, ("pool fee and price impact",),
-                   tuple(unknown), tuple(blocks), quote.block, bound_available,
+                   tuple(unknown), tuple(blocks), quote.block, True,
                    (("METIS", Decimal(observed if fees is not None else estimate) / NATIVE_SCALE),)
-                   if fees is not None or complete else None)
+                   if fees is not None or reference is not None else None)
