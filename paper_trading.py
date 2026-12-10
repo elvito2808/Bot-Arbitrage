@@ -1,8 +1,10 @@
 """Persistent Dry-Run inventory for observed, fee-priced, two-leg opportunities."""
 
 from contextlib import closing
+import csv
 from datetime import datetime, timezone
 from decimal import Decimal, localcontext
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
@@ -36,13 +38,18 @@ def read_balances(path):
 
 
 class PaperLedger:
-    def __init__(self, path, balances):
+    def __init__(self, path, balances, *, reset_on_shortfall=False):
         self.path = path
+        self.reset_on_shortfall = reset_on_shortfall
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS paper_inventory (id INTEGER PRIMARY KEY, balances TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS paper_trades (observation TEXT PRIMARY KEY, "
                        "day TEXT NOT NULL, worker TEXT NOT NULL, pnl TEXT NOT NULL, detail TEXT NOT NULL)")
-            db.execute("INSERT OR IGNORE INTO paper_inventory VALUES (1, ?)", (json.dumps(balances, default=str),))
+            db.execute("CREATE TABLE IF NOT EXISTS paper_initial_inventory "
+                       "(id INTEGER PRIMARY KEY, balances TEXT NOT NULL)")
+            initial = json.dumps(balances, default=str)
+            db.execute("INSERT OR IGNORE INTO paper_inventory VALUES (1, ?)", (initial,))
+            db.execute("INSERT OR IGNORE INTO paper_initial_inventory VALUES (1, ?)", (initial,))
 
     @staticmethod
     def _apply(inventory, leg):
@@ -77,20 +84,22 @@ class PaperLedger:
             if db.execute("SELECT 1 FROM paper_trades WHERE observation = ?", (observation,)).fetchone():
                 return "already_recorded"
             raw, = db.execute("SELECT balances FROM paper_inventory WHERE id = 1").fetchone()
-            inventory = {venue: {asset: Decimal(value) for asset, value in balances.items()}
-                         for venue, balances in json.loads(raw).items()}
-            # Reuse the existing prefunding constraints, including the native reserve.
-            for leg in (dex, cex):
-                required = {}
-                for asset, amount in leg.required:
-                    required[asset] = required.get(asset, ZERO) + amount
-                if any(inventory[leg.venue].get(asset, ZERO) < value for asset, value in required.items()):
-                    return "insufficient_paper_funds"
-                if not self._apply(inventory, leg):
-                    return "insufficient_paper_funds"
+            inventory = self._fill(raw, (dex, cex))
+            reset = None
+            if inventory is None and self.reset_on_shortfall:
+                initial, = db.execute("SELECT balances FROM paper_initial_inventory WHERE id = 1").fetchone()
+                inventory = self._fill(initial, (dex, cex))
+                if inventory is not None:
+                    reset = {"time": datetime.now(timezone.utc).isoformat(),
+                             "before": json.loads(raw), "restored": json.loads(initial)}
+            if inventory is None:
+                return "insufficient_paper_funds"
+            if min(buy.expires, sell.expires) <= clock():
+                return "expired"
             stamp = datetime.now(timezone.utc)
             detail = {
                 "time": stamp.isoformat(), "direction": direction, "volume": str(buy.target),
+                "balance_reset": reset,
                 "legs": [{"venue": leg.venue, "side": leg.side, "gross": leg.gross,
                           "stable": leg.stable, "costs": leg.asset_costs,
                           "quote_source": leg.source, "notes": leg.notes} for leg in (dex, cex)],
@@ -100,6 +109,38 @@ class PaperLedger:
             db.execute("UPDATE paper_inventory SET balances = ? WHERE id = 1",
                        (json.dumps(inventory, default=str),))
         return "filled_dry_run"
+
+
+    @classmethod
+    def _fill(cls, raw, legs):
+        inventory = {venue: {asset: Decimal(value) for asset, value in balances.items()}
+                     for venue, balances in json.loads(raw).items()}
+        for leg in legs:
+            required = {}
+            for asset, amount in leg.required:
+                required[asset] = required.get(asset, ZERO) + amount
+            if any(inventory[leg.venue].get(asset, ZERO) < value for asset, value in required.items()):
+                return None
+            if not cls._apply(inventory, leg):
+                return None
+        return inventory
+
+
+def write_trades_csv(path, output):
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        writer = csv.writer(output)
+        writer.writerow(("time_utc", "worker", "direction", "volume", "dry_run_hash",
+                         "pnl_usdt", "balance_reset_utc", "balances_before_reset", "balances_restored"))
+        for observation, worker, pnl, raw in db.execute(
+            "SELECT observation, worker, pnl, detail FROM paper_trades ORDER BY rowid"
+        ):
+            detail = json.loads(raw)
+            reset = detail.get("balance_reset") or {}
+            identity = sha256(f"{detail['time']}\n{observation}".encode()).hexdigest()
+            writer.writerow((detail["time"], worker, detail["direction"], detail["volume"],
+                             f"dry-{identity}", pnl, reset.get("time"),
+                             json.dumps(reset["before"]) if reset else "",
+                             json.dumps(reset["restored"]) if reset else ""))
 
 
 def paper_summary(path):

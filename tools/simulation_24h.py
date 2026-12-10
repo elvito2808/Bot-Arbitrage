@@ -10,7 +10,7 @@ import sys
 from threading import Event
 from time import monotonic
 
-from paper_trading import paper_summary, read_balances
+from paper_trading import paper_summary, read_balances, write_trades_csv
 from paper_fee_samples import load_hashes
 from simulation_reporting import append_event, summary
 
@@ -20,12 +20,20 @@ def main():
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--metis-settings", type=Path, default=Path("examples/metis.json"))
     parser.add_argument("--kucoin-balances", action="store_true")
-    parser.add_argument("--report-only", action="store_true")
+    reports = parser.add_mutually_exclusive_group()
+    reports.add_argument("--report-only", action="store_true")
+    reports.add_argument("--trades-csv", action="store_true", help="print completed Dry-Run trades as CSV")
     parser.add_argument("--days", type=int, default=1)
     parser.add_argument("--paper-balances", type=Path)
     parser.add_argument("--paper-fee-samples", type=Path)
     args = parser.parse_args()
     directory = args.directory.resolve()
+    if args.trades_csv:
+        path = directory / "paper.sqlite3"
+        if not path.is_file():
+            parser.error(f"Dry-Run database missing: {path}")
+        write_trades_csv(path, sys.stdout)
+        return 0
     if args.report_only:
         print(json.dumps(totals(directory), indent=2, default=str))
         return 0

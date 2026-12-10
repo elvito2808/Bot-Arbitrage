@@ -1,4 +1,6 @@
+import csv
 from decimal import Decimal
+from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from main_bot import run_workers
-from paper_trading import PaperLedger, paper_summary, read_balances
+from paper_trading import PaperLedger, paper_summary, read_balances, write_trades_csv
 from paper_fee_samples import read_samples
 from dex.saucerswap import SaucerSwap
 from dex.saucerswap.rpc import ABI, calldata
@@ -108,6 +110,28 @@ class SimulationReportingTests(unittest.TestCase):
             self.assertEqual(report["balances"]["KuCoin"]["USDT"], "46.95")
             daily, = report["daily_utc"].values()
             self.assertEqual((daily["trades"], daily["pnl_usdt"]), (1, Decimal("1.9")))
+
+            changed = initial | {"SaucerSwap": {"HBAR": Decimal(0), "USDC": Decimal(0)}}
+            ledger = PaperLedger(path, changed, reset_on_shortfall=True)
+            self.assertEqual(ledger.trade("HBAR", "buy", buy, sell, result, Decimal(".15"), lambda: 1),
+                             "filled_dry_run")
+            self.assertEqual(ledger.trade("HBAR", "buy", buy, sell, result, Decimal(".15"), lambda: 1),
+                             "already_recorded")
+            sell.source_timestamp = 152
+            buy.gross = Decimal(46)
+            self.assertEqual(ledger.trade("HBAR", "buy", buy, sell, result, Decimal(".15"), lambda: 1),
+                             "insufficient_paper_funds")
+            self.assertEqual(paper_summary(path)["balances"], report["balances"])
+            output = StringIO()
+            write_trades_csv(path, output)
+            first, second = csv.DictReader(StringIO(output.getvalue()))
+            self.assertEqual(first["balance_reset_utc"], "")
+            self.assertTrue(second["balance_reset_utc"])
+            self.assertEqual(second["pnl_usdt"], "1.9")
+            self.assertNotEqual(first["dry_run_hash"], second["dry_run_hash"])
+            self.assertEqual(json.loads(second["balances_restored"])["SaucerSwap"]["USDC"], "45")
+            self.assertEqual(json.loads(second["balances_before_reset"])["SaucerSwap"]["USDC"], "0")
+
 
     def test_reference_fee_checks_success_and_swap_route(self):
         rpc = Mock()
