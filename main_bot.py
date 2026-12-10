@@ -133,6 +133,8 @@ def main(*, execution_factory=None):
     parser.add_argument("--kucoin-balances", action="store_true", help="enable Classic read-only balances")
 
     parser.add_argument("--simulation-report-dir", type=Path, help="persist read-only Simulation results")
+    parser.add_argument("--paper-reset-balances", action="store_true",
+                        help="restore initial Dry-Run balances when an eligible trade cannot be funded")
     parser.add_argument("--paper-balances", type=Path, help="initial Dry-Run venue balances JSON")
     parser.add_argument("--paper-fee-samples", type=Path)
     options = parser.parse_args()
@@ -150,6 +152,8 @@ def main(*, execution_factory=None):
 
     ledger = None
     hashes = {}
+    if options.paper_reset_balances and not options.paper_balances:
+        parser.error("--paper-reset-balances requires --paper-balances")
     if options.paper_fee_samples and not options.paper_balances:
         parser.error("--paper-fee-samples requires --paper-balances")
     if options.paper_balances:
@@ -158,7 +162,8 @@ def main(*, execution_factory=None):
         try:
             if options.paper_fee_samples:
                 hashes = load_hashes(options.paper_fee_samples)
-            ledger = PaperLedger(report.directory / "paper.sqlite3", read_balances(options.paper_balances))
+            ledger = PaperLedger(report.directory / "paper.sqlite3", read_balances(options.paper_balances),
+                                 reset_on_shortfall=options.paper_reset_balances)
         except ValueError as error:
             parser.error(str(error))
 
