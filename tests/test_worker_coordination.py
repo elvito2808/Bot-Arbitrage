@@ -432,7 +432,7 @@ class LifecycleTest(unittest.TestCase):
             "main_bot._market", return_value=market
         ) as init, patch("main_bot._hbar_worker"), patch("main_bot._metis_worker"), patch(
             "main_bot.IntegratedHbarWorker", return_value=hbar
-        ) as hbar_init, patch("main_bot.IntegratedMetisWorker", return_value=metis) as metis_init, patch(
+        ) as hbar_init, patch("main_bot.DualPairMetisWorker", return_value=metis) as metis_init, patch(
             "main_bot.signal.signal"
         ):
             self.assertEqual(main(), 0)

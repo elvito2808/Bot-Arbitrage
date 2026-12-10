@@ -21,3 +21,10 @@
 5. آزمون داخلی با منع ساخت socket و دادهٔ مصنوعی برای قیمت، آستانه، انقضا، خطای یک جفت، موجودی مشترک و سقف ثبت. اجرای عملیاتی فقط‌خواندنی روی VPS بر عهدهٔ مالک است. Normal غیرفعال است و امضا، سفارش، انتقال، approve یا تراکنش واقعی انجام نمی‌شود.
 
 نتیجهٔ پیاده‌سازی و آزمون در ROADMAP ثبت شود.
+
+
+## شواهد قراردادی و وضعیت پذیرش
+
+- در ۲۰۲۶-۱۲-۱۰، آدرس m.USDC در [فهرست رسمی بریج Metis](https://github.com/MetisProtocol/metis-bridge-resources/blob/98a1bba0589f9b64cca1a82fd9804aeba793ee92/metis-l2-token-list.json) تطبیق داده شد.
+- محاسبهٔ آفلاین CREATE2 با Factory رسمی `0x70f51d68d16e8f9e418441280342bd43ac9dff9f`، ترتیب `METIS, m.USDC` و هش `966d65068a6a30f10fd1fa814258637a34e059081d79daa94f3e2b6cec48e810` به آدرس مصوب استخر می‌رسد. [Router رسمی NetSwap](https://github.com/Netswap/exchange-contracts/blob/5422a4deb405b42827120702999bd41f029d6f6b/contracts/NetSwapRouter.sol)
+- Factory رسمی کارمزد آغازین ۳ به‌ازای هزار و قابلیت تغییر آن را نشان می‌دهد. Simulation در مسیر m.USDC با خواندن فقط‌خواندنی زنجیره، Factory، ترتیب توکن‌ها، اعشار ۱۸/۶ و مقدار جاری `feeRate` سازگاری را کنترل می‌کند. این کنترل در تست آفلاین با دادهٔ مصنوعی انجام شد. احراز bytecode استقرار و رفتار RPC واقعی در VPS انجام نشده است. [Factory رسمی NetSwap](https://github.com/Netswap/exchange-contracts/blob/5422a4deb405b42827120702999bd41f029d6f6b/contracts/NetswapFactory.sol)

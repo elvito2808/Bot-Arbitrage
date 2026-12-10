@@ -13,7 +13,7 @@ import rlp
 from config import RPC_ENDPOINTS, rpc_endpoint
 from dex.netswap import NetSwap
 from dex.netswap.client import Intent, calldata
-from dex.netswap.config import FACTORY, GAS_PRICE_ORACLE, METIS, M_USDT, PAIR, ROUTER, SHANGHAI_BLOCK
+from dex.netswap.config import FACTORY, GAS_PRICE_ORACLE, METIS, M_USDT, PAIR, ROUTER, SHANGHAI_BLOCK, M_USDC, USDC_PAIR
 from dex.saucerswap import SaucerSwap
 from dex.saucerswap import SaucerSwap
 from dex.saucerswap.rpc import RpcError
@@ -212,12 +212,20 @@ class FinalIntegrationTest(unittest.TestCase):
                     args = (args[0], "0x9")
                 return super().__call__(method, *args)
 
+        class MetisRelay(MarketRelay):
+            def __call__(self, method, *args):
+                if method == "eth_call" and args[0]["to"] == USDC_PAIR:
+                    raise RpcError("synthetic USDC pool unavailable")
+                if method == "eth_call" and args[0]["to"] == M_USDC:
+                    return self.call(args[0])
+                return super().__call__(method, *args)
+
         class Market(KuCoin):
             def run(self, stop, logger=None, *, symbols=None):
                 stop.wait(3)
 
         market = Market(rest=Rest(now), wall=now)
-        relays = {"https://hedera.example": BalanceRelay(), "https://metis.example": MarketRelay()}
+        relays = {"https://hedera.example": BalanceRelay(), "https://metis.example": MetisRelay()}
         barrier = Barrier(2, timeout=3)
         cycles = {}
 
@@ -240,7 +248,11 @@ class FinalIntegrationTest(unittest.TestCase):
         for _, result in cycles["HBAR"].directions:
             self.assertEqual(result.status, "partial")
             self.assertIsNone(result.estimated_profit)
-        for _, result in cycles["METIS"].directions:
+        self.assertEqual(len(cycles["METIS"].directions), 4)
+        for label, result in cycles["METIS"].directions:
+            if "m.USDC" in label:
+                self.assertEqual(result.status, "unknown")
+                continue
             self.assertEqual(result.status, "estimated")
             self.assertIsNotNone(result.estimated_profit)
             self.assertIsNone(result.bounded_profit)

@@ -251,6 +251,32 @@ class IntegratedSimulationWorker(HbarWorker):
     def _quote_failure(self, error):
         return str(error) if isinstance(error, TransportError) else "read or validation failed"
 
+    def _assess(self, worker, label, buy, sell, threshold, reasons):
+        result = evaluate(buy, sell, self._snapshots, threshold, clock=self.clock)
+        if result.status == "unknown" and reasons:
+            result = Result("unknown", None, None, None, None, None, "unknown", tuple(reasons) + result.reasons)
+        if self.logger:
+            for leg in (buy, sell):
+                if leg and self.clock() < leg.expires:
+                    self.logger.info("%s %s %s net_volume=%s gross_total=%s %s gross_unit_price=%s source=%s",
+                                     leg.venue, leg.side, leg.base, leg.target, leg.gross, leg.stable,
+                                     leg.gross / leg.gross_base, leg.source)
+        if result.expires is not None and self.clock() >= result.expires:
+            result = Result("unknown", None, None, None, None, None, "unknown",
+                            ("quote expired before reporting",))
+        if self.logger:
+            self.logger.info("%s status=%s evidence=%s profit=%s estimated_profit=%s bounded_profit=%s partial_subtotal=%s "
+                             "bounded_subtotal=%s threshold=%s estimate_above_threshold=%s "
+                             "independent_funding=%s reasons=%s",
+                             label, result.status, result.evidence, result.profit, result.estimated_profit, result.bounded_profit,
+                             result.subtotal if result.status == "partial" else None,
+                             result.bounded_subtotal if result.status == "partial" else None,
+                             threshold, result.estimated_above_threshold,
+                             result.funding, "; ".join(result.reasons))
+        if self.simulation_report is not None:
+            self.simulation_report.assessment(worker, label, buy, sell, result, threshold)
+        return result
+
     def _cycle(self):
         if self.mode != "Simulation":
             raise ValueError("integrated workers support Simulation only")
@@ -297,29 +323,7 @@ class IntegratedSimulationWorker(HbarWorker):
                 (f"{self.venue} buy / KuCoin sell", dex.get("buy"), market.get("sell")),
                 (f"KuCoin buy / {self.venue} sell", market.get("buy"), dex.get("sell")),
             ):
-                result = evaluate(buy, sell, self._snapshots, self.dex.settings.profit_threshold, clock=self.clock)
-                if result.status == "unknown" and reasons:
-                    result = Result("unknown", None, None, None, None, None, "unknown", tuple(reasons) + result.reasons)
-                if self.logger:
-                    for leg in (buy, sell):
-                        if leg and self.clock() < leg.expires:
-                            self.logger.info("%s %s %s net_volume=%s gross_total=%s %s gross_unit_price=%s source=%s",
-                                             leg.venue, leg.side, leg.base, leg.target, leg.gross, leg.stable,
-                                             leg.gross / leg.gross_base, leg.source)
-                if result.expires is not None and self.clock() >= result.expires:
-                    result = Result("unknown", None, None, None, None, None, "unknown",
-                                    ("quote expired before reporting",))
-                if self.logger:
-                    self.logger.info("%s status=%s evidence=%s profit=%s estimated_profit=%s bounded_profit=%s partial_subtotal=%s "
-                                     "bounded_subtotal=%s threshold=%s estimate_above_threshold=%s "
-                                     "independent_funding=%s reasons=%s",
-                                     label, result.status, result.evidence, result.profit, result.estimated_profit, result.bounded_profit,
-                                     result.subtotal if result.status == "partial" else None,
-                                     result.bounded_subtotal if result.status == "partial" else None,
-                                     self.dex.settings.profit_threshold, result.estimated_above_threshold,
-                                     result.funding, "; ".join(result.reasons))
-                if self.simulation_report is not None:
-                    self.simulation_report.assessment(self.base, label, buy, sell, result, self.dex.settings.profit_threshold)
+                result = self._assess(self.base, label, buy, sell, self.dex.settings.profit_threshold, reasons)
                 assessments.append((label, result))
                 estimate = result.estimated_profit if result.estimated_profit is not None else result.profit
                 if self.paper_ledger is not None and estimate is not None and estimate > self.dex.settings.profit_threshold:

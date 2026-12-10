@@ -18,8 +18,8 @@ from dex.saucerswap.evidence import runtime_hash
 from dex.saucerswap.rpc import ReadOnlyRpc, RpcError, quantity, rpc_reads
 
 from .config import (
-    CHAIN_ID, FACTORY, GAS_PRICE_ORACLE, METIS, M_USDT, NATIVE_SCALE,
-    PAIR, ROUTER, SHANGHAI_BLOCK, STABLE_SCALE, Settings, native_units,
+    CHAIN_ID, FACTORY, GAS_PRICE_ORACLE, METIS, M_USDC, M_USDT, NATIVE_SCALE,
+    PAIR, ROUTER, SHANGHAI_BLOCK, STABLE_SCALE, USDC_PAIR, Settings, native_units,
 )
 
 ABI = json.loads((Path(__file__).parent / "abi" / "exchange.json").read_text())
@@ -189,20 +189,47 @@ class NetSwap:
 
     def pool_quote(self):
         """Price the configured Simulation pool from its current reserves."""
-        reserve0, reserve1, _ = self._call(PAIR, "latest", "getReserves")
-        native, stable = (reserve0, reserve1) if int(METIS, 16) < int(M_USDT, 16) else (reserve1, reserve0)
-        amount = native_units(self.settings.amount)
+        started = self.clock()
+        reserves = self._call(PAIR, "latest", "getReserves")
+        return self._pool_quote(reserves, M_USDT, "m.USDT", self.settings, started)
+
+    def usdc_pool_quote(self, settings):
+        started = self.clock()
+        self._chain()
+        with_reserves = (
+            (USDC_PAIR, "getReserves"), (USDC_PAIR, "factory"),
+            (USDC_PAIR, "token0"), (USDC_PAIR, "token1"),
+            (METIS, "decimals"), (M_USDC, "decimals"), (FACTORY, "feeRate"),
+        )
+        reserves, factory, token0, token1, native_decimals, stable_decimals, fee = self._calls(
+            "latest", with_reserves
+        )
+        if (factory, token0, token1, native_decimals, stable_decimals, fee) != (
+            FACTORY, METIS, M_USDC, 18, 6, POOL_FEE_BPS // 10
+        ):
+            raise RpcError("unexpected NetSwap m.USDC pool metadata")
+        return self._pool_quote(reserves, M_USDC, "m.USDC", settings, started)
+
+    def _pool_quote(self, reserves, stable_token, stable_symbol, settings, started):
+        reserve0, reserve1, _ = reserves
+        native, stable = (reserve0, reserve1) if int(METIS, 16) < int(stable_token, 16) else (reserve1, reserve0)
+        amount = native_units(settings.amount)
         buy = get_v2_amount_in_int(amount, stable, native, POOL_FEE_BPS)
         sell = get_v2_amount_out_int(amount, native, stable, POOL_FEE_BPS)
         if not isinstance(buy, int) or stable <= 0 or sell <= 0:
             raise RpcError("NetSwap pool cannot quote the configured volume")
         received = self.clock()
         quote = Quote(amount, buy, sell, native, stable, POOL_FEE_BPS // 10, "latest", "",
-                      received, received + self.settings.quote_validity)
+                      received, started + settings.quote_validity)
         if self.logger:
-            self.logger.info("METIS volume %s; buy %s, sell %s m.USDT/METIS",
-                             self.settings.amount, quote.buy_price, quote.sell_price)
+            self.logger.info("METIS volume %s; buy %s, sell %s %s/METIS",
+                             settings.amount, quote.buy_price, quote.sell_price, stable_symbol)
+            self.logger.debug("METIS/%s buy=%d sell=%d reserves=%d/%d fee_bps=%d received=%s expires=%s",
+                              stable_symbol, buy, sell, native, stable, POOL_FEE_BPS, received, quote.expires)
         return quote
+
+    def usdc_balance(self, account):
+        return self._call(M_USDC, "latest", "balanceOf", address(account))
 
     def anchor_fee_quote(self, quote):
         block, block_hash = self._head()

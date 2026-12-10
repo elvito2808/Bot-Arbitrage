@@ -12,9 +12,11 @@ STABLE_SCALE = 10**6
 ROUTER = "0x1e876cce41b7b844fde09e38fa1cf00f213bff56"
 FACTORY = "0x70f51d68d16e8f9e418441280342bd43ac9dff9f"
 METIS = "0xdeaddeaddeaddeaddeaddeaddeaddeaddead0000"
+M_USDC = "0xea32a96608495e54156ae48931a7c20f0dcc1a21"
 M_USDT = "0xbb06dca3ae6887fabf931640f67cab3e3a16f4dc"
 # CREATE2 with the pair init-code hash published in NetSwapRouter.sol.
 PAIR = "0x3d60afecf67e6ba950b499137a72478b2ca7c5a1"
+USDC_PAIR = "0x5ae3ee7fbb3cb28c17e7adc3a6ae605ae2465091"
 GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000f"
 SHANGHAI_BLOCK = 18_118_000
 

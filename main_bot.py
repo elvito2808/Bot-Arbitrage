@@ -17,7 +17,7 @@ from dex.saucerswap import SaucerSwap
 from config import rpc_endpoint
 from dex.saucerswap.rpc import ReadOnlyRpc
 from hbar_simulation import IntegratedHbarWorker
-from metis_simulation import IntegratedMetisWorker
+from metis_simulation import DualPairMetisWorker, IntegratedMetisWorker
 from kucoin.client import KuCoin
 from kucoin.config import Settings as KuCoinSettings
 from kucoin.transport import ClassicRest, Credentials
@@ -186,8 +186,10 @@ def main(*, execution_factory=None):
             ),
                           options.settings))
         if not options.integrated_hbar:
+            metis_class = DualPairMetisWorker if execution_factory is None else IntegratedMetisWorker
+            observation = {} if execution_factory is None else {"public_observation": True}
             specs.append(("METIS", METIS_CHAIN_ID,
-                          lambda log: build_integrated(_metis_worker, IntegratedMetisWorker, log, public_observation=True),
+                          lambda log: build_integrated(_metis_worker, metis_class, log, **observation),
                           options.metis_settings))
     else:
         if not options.metis_only:
