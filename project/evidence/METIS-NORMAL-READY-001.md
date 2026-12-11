@@ -1,3 +1,5 @@
+> Historical checkpoint. For current METIS operation use [the owner override](METIS-OWNER-SIMPLIFY-001.md). Its fee, authorization and settlement rules supersede conflicting procedures below.
+
 # METIS-NORMAL-READY-001 | Offline delivery, Normal HOLD
 
 [Owner scope](../missions/METIS-NORMAL-READY-001.md) · [Prior decisions and setup](METIS-PRODUCTION-001.md) · [Pair identities and derivation](METIS-DUAL-PAIR-CORR-001.md)

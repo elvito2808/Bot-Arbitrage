@@ -1,8 +1,8 @@
 # Bot-Arbitrage — Project Roadmap / نقشه راه
 
-## METIS-NORMAL-READY-001 — PR 13
+## METIS-OWNER-SIMPLIFY-001 — PR 13
 
-[Offline implementation and acceptance matrix](project/evidence/METIS-NORMAL-READY-001.md) · 209 tests passed. Both METIS pairs use hypothetical Dry-Run funding. Normal remains on HOLD pending enforceable L1 bounds, verified site evidence and separate owner authorization. Owner multi-day unfunded validation and acceptance precede merge.
+[Owner override and offline evidence](project/evidence/METIS-OWNER-SIMPLIFY-001.md) · 216 tests passed. Both METIS pairs use 0.1% KuCoin USDT and 0.3% aggregate NetSwap/Metis assumptions. The service uses direct venue observations and single-attempt legs. Normal stays inactive pending separate owner authorization. This entry supersedes conflicting METIS gates and retry instructions below.
 
 > **مرجع اصلی و الزامی پروژه.** هر گفتگوی جدید، هر عامل کدنویسی و هر مرحله اجرا باید **قبل از هر اقدام** آخرین نسخه این فایل را از شاخه `main` بخواند و با تصمیمات، وضعیت و موارد باز آن هماهنگ شود.
 >
