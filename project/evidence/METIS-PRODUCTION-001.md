@@ -99,3 +99,27 @@ systemctl --no-pager status metis-bot.service
 Create /var/lib/metis-bot owned by metis-bot before standalone diagnostics if systemd has not created it yet. Run diagnostics as the service user so log files remain writable. Use a suitably authorized local operator for systemctl controls and root-managed config edits. Inspect logs/METIS/arbitrage_bot.log, trades.log and errors.log under the state directory. Record connection, exact volume, funding, measured costs, quote age/expiry, outcome and stop behavior. Check menu 5 then 10 for history. Restart the Dry-Run service and verify inventory resets to configuration and historical totals persist. Redact keys, private account data and endpoints from shared evidence.
 
 For rollback, stop and disable metis-bot.service, retain the current state/journals and logs, restore the reviewed prior code/unit/config and run systemctl daemon-reload. Keep the prior service stopped until its own operating authorization and account/journal reconciliation are confirmed. Never restore a stale journal over newer actions, release an unresolved hold manually or retry an uncertain order. Use the original client identity or transaction hash for read-only lookup.
+
+## METIS-PRODUCTION-CORR-001 — NetSwap bounded-fee diagnostics
+
+Project Agent 0 identified the undefined `fees` reference at baseline `a5b6c26c11b8cf621506d52e082ed0e2e735520c`. Codex reproduced it with the new regression and verified correction commit `ce62baa72ad7df2b629eabec219ea54282bb8cf9`. Agent 0's independent review found the defect. Independent rerun and acceptance of this correction are pending. [Corrective instruction](https://github.com/elvito2808/Bot-Arbitrage/pull/13#issuecomment-7620284086)
+
+| Socket-denied run | Codex result |
+| --- | --- |
+| Baseline plus new regression, before fix | 192 tests run, two subtest errors. Successful BUY and SELL plans each reached the logger and raised `NameError: name 'fees' is not defined`. |
+| Corrected implementation | 192 tests passed in 4.698 seconds, zero failures or errors. |
+
+The logger now takes each fee from the validated `(intent, fee)` steps used by the plan. The regression captures DEBUG records for successful BUY and SELL plans and checks distinct L2 gas cost, L1 estimate and L1 ceiling values, the converted maximum cost in m.USDT and the returned profit. The suite also verifies rejection of insufficient or excessive allowance, missing L1 bounds and insufficient native reserve. Inspection of the nearby planner, execution adapter and coordinator identified a stale approval-success branch in the synthetic transport. The fixture now asserts that a submitted packet targets the swap router.
+
+Verification commands from the worktree:
+
+```sh
+env -i HOME=/workspace/work PATH=../venv/bin:/usr/bin PYTHONPATH=. ../venv/bin/python tools/run_offline_tests.py
+../venv/bin/python -m compileall -q .
+../venv/bin/pip check
+../corr-lint/bin/pyflakes dex/netswap/execution.py tests/test_netswap.py dex_execution.py trade_execution.py
+git diff --check HEAD^ HEAD
+XDG_RUNTIME_DIR=/workspace/work/unit-runtime systemd-analyze --user verify ../unit-check/metis-bot.service
+```
+
+All post-fix checks passed. Pyflakes also detected the undefined name before the fix. Unit verification used the temporary interpreter-path substitution documented above. Production holds still include independent deployment/ABI evidence, enforceable Metis L1 fee bounds, account-specific KuCoin fee policy, complete settlement attribution, VPS verification and separate real authorization. All venue tests used offline fixtures.

@@ -551,3 +551,5 @@ Owner decisions 68–85 approved; binding detailed policy and W01–W15 in [Code
 ### METIS-PRODUCTION-001 — offline service checkpoint
 
 The protected-PR delivery adds a METIS-only Dry-Run service, CLI, fee-aware paper accounting, independent balance polling and proposed Ubuntu unit. Baseline 181 tests and implementation 191 tests passed under socket denial. Real Normal, VPS verification, enforceable Metis L1 fee bounds and complete account settlement remain on hold. [Decision evidence and owner procedure](project/evidence/METIS-PRODUCTION-001.md)
+
+METIS-PRODUCTION-CORR-001 corrected the NetSwap fee diagnostic after Agent 0 found a successful-plan logging failure. Codex reproduced it on BUY and SELL and passed all 192 socket-denied tests after correction. Independent acceptance and production verification remain pending. [Correction evidence](project/evidence/METIS-PRODUCTION-001.md#metis-production-corr-001--netswap-bounded-fee-diagnostics)
