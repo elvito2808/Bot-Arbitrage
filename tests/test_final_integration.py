@@ -15,7 +15,6 @@ from dex.netswap import NetSwap
 from dex.netswap.client import Intent, calldata
 from dex.netswap.config import FACTORY, GAS_PRICE_ORACLE, METIS, M_USDT, PAIR, ROUTER, SHANGHAI_BLOCK
 from dex.saucerswap import SaucerSwap
-from dex.saucerswap import SaucerSwap
 from dex.saucerswap.rpc import RpcError
 from hbar_simulation import IntegratedHbarWorker
 from kucoin.client import KuCoin, UnverifiedFeeTax
@@ -103,7 +102,7 @@ class FinalIntegrationTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "^configure a valid HTTPS RPC URL$"):
                     rpc_endpoint("hedera")
 
-    def test_source_derived_pair_is_only_available_to_market_observation(self):
+    def test_source_derived_pair_available_without_manifest(self):
         def digest(data):
             return keccak.new(digest_bits=256, data=data).digest()
 
@@ -113,8 +112,7 @@ class FinalIntegrationTest(unittest.TestCase):
         relay = MarketRelay()
         dex = NetSwap(relay, None)
         self.assertEqual(dex.observe_market().buy, relay.buy)
-        with self.assertRaises(RpcError):
-            dex.quote()
+        self.assertEqual(dex.quote().buy, relay.buy)
         relay.code = "0x"
         with self.assertRaises(RpcError):
             dex.observe_market()

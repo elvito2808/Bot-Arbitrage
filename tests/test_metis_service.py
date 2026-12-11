@@ -1,6 +1,5 @@
 from dataclasses import replace
 from decimal import Decimal
-from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -44,13 +43,9 @@ class MissionTest(unittest.TestCase):
         self.balances = {"NetSwap": {"METIS": "500", "m.USDT": "5000"},
                          "KuCoin": {"METIS": "500", "USDT": "5000"}}
         self.path = self.root / "paper.sqlite3"
-        self.policy = self.root / "account-fees.json"
-        self.policy.write_text(json.dumps(dict(symbol="METIS-USDT", fee_currency="quote", tax_free=True,
-            ceiling_rounding=True, discount_disabled=True, expires_unix=2000000000,
-            api_key_sha256=sha256(b"synthetic-key").hexdigest())))
         self.ledger = PaperLedger(self.path, self.balances, new_session=True)
         self.worker = metis_service.MissionWorker(self.dex, WALLET, self.market, self.ledger,
-                                                  Mock(), Mock(), self.policy)
+                                                  Mock(), Mock())
         self.stop = Event()
         self.config = self.root / "service.json"
         self.config.write_text('{"mode":"Dry-Run"}')
@@ -84,15 +79,17 @@ class MissionTest(unittest.TestCase):
         self.worker.refresh()
         self.assertIsNotNone(self.worker.frame)
 
-    def test_unknown_cost_or_unmatched_account_and_stop_prevent_fill(self):
+    def test_fixed_cost_without_matching_account_and_stop_prevents_new_fill(self):
         self.worker.refresh()
         with patch.object(self.dex, "estimate_network_fee", side_effect=RpcError("unknown")):
             self.worker.assess(self.stop)
         with patch.object(self.rest, "credentials", Mock(key="different")):
             self.worker.assess(self.stop)
+        history = paper_summary(self.path)["daily_utc"]
+        self.assertTrue(history)
         self.stop.set()
         self.worker.assess(self.stop)
-        self.assertFalse(paper_summary(self.path)["daily_utc"])
+        self.assertEqual(paper_summary(self.path)["daily_utc"], history)
 
     def test_snapshot_reuse_expiry_and_exact_volume(self):
         self.dex.settings = replace(self.dex.settings, quote_validity=10)
@@ -107,7 +104,7 @@ class MissionTest(unittest.TestCase):
     def test_owner_defaults_atomic_edit_and_boot_gate(self):
         settings, retry = metis_service.config(self.config)
         self.assertEqual((settings.interval, retry, settings.balance_interval, settings.quote_validity,
-                          settings.max_loss, settings.second_leg_retries), (5, 5, 30, 10, Decimal(".15"), 3))
+                          settings.max_loss, settings.second_leg_retries), (5, 5, 30, 10, Decimal(".15"), 0))
         metis_cli.edit(self.config, "amount", "40")
         self.assertEqual(metis_service.config(self.config)[0].amount, 40)
         with self.assertRaises(ValueError):

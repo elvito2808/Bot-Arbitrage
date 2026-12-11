@@ -1,4 +1,4 @@
-"""Fixed-route source-derived quoting, with independently pinned deployed code."""
+"""Fixed-route source-derived quoting, with optional runtime pins."""
 
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -75,6 +75,11 @@ class Quote:
     received: float
     expires: float
     stable_token: str = M_USDT
+
+    def owner_cost(self, side):
+        # Factory fee is already in Router amounts. Never rebate an expensive pool.
+        gross = Decimal(self.buy if side == "buy" else self.sell) / STABLE_SCALE
+        return gross * max(0, 3 - self.fee_rate) / 1000
 
     def stable_fee(self, wei):
         return ceil_div(wei * self.stable_reserve, self.native_reserve)
@@ -179,24 +184,15 @@ class NetSwap:
         return balances
 
     def quote(self):
-        if not self.settings.enabled or self.deployment is None:
-            raise RpcError("Worker disabled or independent NetSwap deployment evidence missing")
-        if self.stable_token == M_USDC:
-            if self.deployment.usdc_pair_hash is None:
-                raise RpcError("independent m.USDC deployment evidence missing")
-            return self._route_quote(USDC_PAIR, ((ROUTER, self.deployment.router_hash),
-                (FACTORY, self.deployment.factory_hash), (METIS, self.deployment.metis_hash),
-                (M_USDC, self.deployment.usdc_token_hash), (USDC_PAIR, self.deployment.usdc_pair_hash)))
-        return self._route_quote(self.deployment.pair, self.deployment.contracts())
-
-    def observe_market(self):
-        """Read the deterministic route for Simulation without certifying deployed bytecode."""
-        if self.deployment is not None:
-            return self.quote()
         if not self.settings.enabled:
             raise RpcError("Worker disabled")
+        if self.deployment and self.stable_token == M_USDT:
+            return self._route_quote(self.deployment.pair, self.deployment.contracts())
         pair = USDC_PAIR if self.stable_token == M_USDC else PAIR
         return self._route_quote(pair, tuple((target, None) for target in (ROUTER, FACTORY, pair, METIS, self.stable_token)))
+
+    def observe_market(self):
+        return self.quote()
 
     def pool_quote(self):
         """Price the configured Simulation pool from its current reserves."""

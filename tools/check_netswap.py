@@ -2,7 +2,6 @@
 
 import argparse
 from pathlib import Path
-from metis_paper_gas import PaperGas
 from dex.netswap.config import M_USDC
 
 from dotenv import load_dotenv
@@ -22,7 +21,6 @@ def main():
     modes.add_argument("--transaction", help="read the canonical finalized record for an existing transaction")
     parser.add_argument("--trace-rpc", action="store_true", help="show sanitized RPC network phase timings")
     parser.add_argument("--log-dir", type=Path, default=Path("logs"))
-    parser.add_argument("--paper-gas", type=Path, default=Path("/etc/metis-bot/paper-gas.json"))
     args = parser.parse_args()
     load_dotenv()
     log, _ = worker_logging("METIS", level="DEBUG", chain_id=1088, directory=args.log_dir)
@@ -55,18 +53,16 @@ def main():
         except RpcError as error:
             log.error("Metis wallet read unavailable: %s", error)
             estimates_complete = False
-        gas = PaperGas(args.paper_gas)
         secondary = NetSwap(worker.dex.rpc, worker.dex.deployment, worker.dex.settings, stable_token=M_USDC)
         for stable, dex in (("m.USDT", worker.dex), ("m.USDC", secondary)):
             for side in ("BUY", "SELL"):
                 try:
                     with read_budget(dex.settings.quote_validity):
                         quote = dex.observe_market()
-                        intent = dex.prepare(side, quote, worker.wallet)
-                        total, source, expires = gas.estimate(dex, quote, intent, worker.wallet)
-                    log.info("%s %s amount=%s buy=%s sell=%s fee_wei=%s provenance=%s ttl_remaining=%s",
-                             stable, side, dex.settings.amount, quote.buy_price, quote.sell_price, total,
-                             source, expires - dex.clock())
+                        dex.prepare(side, quote, worker.wallet)
+                    log.info("%s %s amount=%s buy=%s sell=%s owner residual=%s (0.3%% aggregate)",
+                             stable, side, dex.settings.amount, quote.buy_price, quote.sell_price,
+                             quote.owner_cost(side.lower()))
                 except (RpcError, OSError, ValueError, KeyError) as error:
                     log.error("%s %s diagnostic incomplete (%s)", stable, side, type(error).__name__)
                     estimates_complete = False
@@ -74,9 +70,9 @@ def main():
         log.error("METIS diagnostic incomplete: %s", error)
         return 1
     except (OSError, ValueError, KeyError, TypeError):
-        log.error("METIS diagnostic incomplete; verify deployment evidence and read-only settings")
+        log.error("METIS diagnostic incomplete; verify addresses and read-only settings")
         return 1
-    log.info("Read-only diagnostics finished; fee bounds require separate evidence")
+    log.info("Read-only diagnostics finished; configured costs are assumptions")
     return 0 if estimates_complete else 1
 
 

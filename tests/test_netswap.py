@@ -178,7 +178,7 @@ class NetSwapTest(unittest.TestCase):
         with self.assertRaisesRegex(RpcError, "expired"):
             self.dex.prepare("SELL", quote, WALLET)
         self.dex.deployment = None
-        with self.assertRaisesRegex(RpcError, "evidence missing"):
+        with self.assertRaisesRegex(RpcError, "unexpected Router"):
             self.dex.quote()
 
     def test_successful_plan_logs_bounded_fees_for_each_side(self):

@@ -223,7 +223,7 @@ def settle(row, fills, intent, *, allow_terminal_partial=False):
                           and number(row.get("fee"), zero=True) == fees[currency]
                           and number(row.get("tax", missing_tax), zero=True) == 0)
         requested, target = Decimal(payload["size"]), Decimal(intent["net"])
-        complete = size == requested and net == target and within_bound and policy_matches
+        complete = size == requested and net == target and (within_bound or intent.get("owner_fixed") is True) and policy_matches
         if complete:
             status = "FULL_FILL"
         elif allow_terminal_partial and policy_matches and 0 < size < requested and 0 < net < target:

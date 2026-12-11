@@ -32,7 +32,7 @@ def edit(path, field, value, *, mode_change=False):
             if value.lower() not in {"true", "false"}:
                 raise ValueError("enabled must be true or false")
             value = value.lower() == "true"
-        elif field in {"interval", "retry_interval", "balance_interval", "second_leg_retries"}:
+        elif field in {"interval", "retry_interval", "balance_interval"}:
             value = int(value)
         elif field == "mode" and mode_change:
             if value not in {"Normal", "Dry-Run"}:
@@ -88,7 +88,7 @@ def history():
         return
     with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
         rows = db.execute("SELECT id,state,realized FROM arb_trades WHERE worker IN ('METIS','METIS/m.USDC')").fetchall()
-    terminal = {"COMPLETE", "FIRST_FAILED", "ABORTED"}
+    terminal = {"COMPLETE", "FIRST_FAILED", "ABORTED", "FAILED", "INCOMPLETE_FINAL"}
     exact = [Decimal(pnl) for _, state, pnl in rows if state in terminal and pnl is not None]
     print("Attributed actual net subtotal (USDT)", sum(exact, Decimal(0)))
     print("Unresolved operations", [key for key, state, _ in rows if state not in terminal])

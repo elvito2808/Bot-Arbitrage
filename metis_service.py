@@ -1,17 +1,14 @@
-"""Owner-operated METIS Dry-Run service. All venue transports are read-only."""
+"""METIS service. Dry-Run is read-only and Normal requires explicit owner authorization."""
 import argparse
 from contextlib import contextmanager
 import fcntl
 import os
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from hashlib import sha256
 import json
-from math import isfinite
 from pathlib import Path
 import signal
 from threading import Event, Lock, Thread
-from time import time
 
 from arbitrage import BalanceSnapshot, Evidence, Leg, ZERO, evaluate
 from dex.netswap.config import M_USDC, Settings, NATIVE_SCALE, STABLE_SCALE
@@ -23,7 +20,6 @@ from kucoin.client import FeePolicy, price_side
 from kucoin.transport import Unavailable
 from logging_utils import worker_logging
 from main_bot import _metis_worker, _market
-from metis_paper_gas import PaperGas
 from metis_simulation import IntegratedMetisWorker
 from network_read import read_budget
 from paper_trading import PaperLedger, read_balances
@@ -42,7 +38,7 @@ def config(path, *, allow_held=False):
     if not isinstance(raw, dict):
         raise ValueError("configuration must be a JSON object")
     if raw.get("mode") != "Dry-Run" and not (allow_held and raw.get("mode") == "Normal"):
-        raise ValueError("Normal on hold pending reconciliation, provider evidence and authorization")
+        raise ValueError("Normal on hold pending reconciliation, authorization")
     allowed = {"mode", "amount", "interval", "retry_interval", "balance_interval", "profit_threshold",
                "max_loss", "second_leg_retries", "enabled", "usdc"}
     if raw.keys() - allowed:
@@ -51,6 +47,7 @@ def config(path, *, allow_held=False):
     if type(retry) is not int or retry < 1:
         raise ValueError("invalid retry interval")
     mode = raw.pop("mode")
+    raw["second_leg_retries"] = 0  # Accept legacy files without enabling retries.
     usdc = raw.pop("usdc", None)
     if usdc is not None and (not isinstance(usdc, dict) or usdc.keys() - {"amount", "enabled", "profit_threshold"}):
         raise ValueError("invalid usdc settings")
@@ -72,10 +69,9 @@ class Snapshot:
 
 
 class MissionWorker(IntegratedMetisWorker):
-    def __init__(self, dex, wallet, market, ledger, trades, logger, fee_policy):
+    def __init__(self, dex, wallet, market, ledger, trades, logger):
         super().__init__(dex, wallet, market, logger=logger)
-        self.ledger, self.trades, self.fee_policy = ledger, trades, fee_policy
-        self.gas = PaperGas(fee_policy.with_name("paper-gas.json"))
+        self.ledger, self.trades = ledger, trades
         self.observed = None
         self.snapshots = {}
         self.refresh_lock = Lock()
@@ -159,44 +155,29 @@ class MissionWorker(IntegratedMetisWorker):
         intent = dex.prepare(side.upper(), quote, self.wallet)
         if side == "buy" and intent.limit > dex.settings.allowance_cap * STABLE_SCALE:
             raise RpcError("swap exceeds simulated allowance policy")
-        fee, provenance, fee_expiry = self.gas.estimate(dex, quote, intent, self.wallet)
-        native = Decimal(fee) / NATIVE_SCALE
-        if native > dex.settings.fee_cap:
-            raise RpcError("Metis network fee estimate exceeds configured cap")
-        required = (("METIS", dex.settings.reserve + native + Decimal(intent.value) / NATIVE_SCALE),)
+        required = (("METIS", dex.settings.reserve + Decimal(intent.value) / NATIVE_SCALE),)
+        cost = quote.owner_cost(side)
         limit = Decimal(intent.limit) / STABLE_SCALE
         if side == "buy":
-            required += ((stable, limit),)
+            required += ((stable, limit + cost),)
         amount = self._amount(quote)
         gross = Decimal(quote.buy if side == "buy" else quote.sell) / STABLE_SCALE
         return Leg(self.venue, self.base, stable, side, amount, amount, gross, limit,
-                   Decimal(quote.stable_fee(fee)) / STABLE_SCALE, ZERO, None, None, required,
-                   "NetSwap router", quote.received, min(quote.expires, fee_expiry), Evidence.INDICATIVE,
-                   notes=(provenance, "simulated swap allowance and nonce",), embedded=("pool fee and price impact",),
-                   source_timestamp=quote.block_hash, bound_available=False, asset_costs=(("METIS", native),))
+                   cost, ZERO, None, None, required,
+                   "NetSwap router", quote.received, quote.expires, Evidence.INDICATIVE,
+                   notes=("owner 0.3% aggregate including embedded pool", "simulated swap allowance and nonce",), embedded=("pool fee and price impact",),
+                   source_timestamp=quote.block_hash, bound_available=False, asset_costs=((stable, cost),))
 
     def market_leg(self, snap, side, amount):
-        # The independently reviewed policy is scoped to the read-only account key.
-        # Only the Classic Spot quote-currency, ceiling-rounded case is supported.
-        policy = json.loads(self.fee_policy.read_text())
-        key = self.market.rest.credentials.key
-        until = policy.get("expires_unix") if isinstance(policy, dict) else None
-        observed, wall = self.clock(), time()
-        if (type(until) not in (int, float) or not isfinite(until) or until <= wall
-                or policy.get("api_key_sha256") != sha256(key.encode()).hexdigest()
-                or policy.get("symbol") != self.symbol or policy.get("fee_currency") != "quote"
-                or policy.get("ceiling_rounding") is not True or policy.get("tax_free") is not True
-                or policy.get("discount_disabled") is not True):
-            raise Unavailable("account fee policy unavailable")
         self.fee_policies[side] = FeePolicy("quote")
-        self.verified_account_fees = True
-        rate = self.market.taker_rate(self.symbol, side)
+        self.verified_account_fees = False
+        rate = Decimal("0.001")
         self.market.settings = replace(self.market.settings, fee=rate)
         try:
             leg = self._market_leg(snap.metadata, snap.book, side, amount)
         except Unavailable as error:
             raise RpcError("exact-volume depth or FOK bounds unavailable") from error
-        return replace(leg, expires=min(leg.expires, observed + (until - wall)))
+        return replace(leg, notes=("owner 0.1% USDT assumption",), funding_unknown=())
 
     def candidates(self, snapshots, frame, filled, market_legs):
         candidates = []
@@ -219,8 +200,8 @@ class MissionWorker(IntegratedMetisWorker):
                     if key not in market_legs:
                         try:
                             market_legs[key] = self.market_leg(snap, other, dex.settings.amount)
-                        except (Unavailable, FileNotFoundError) as error:
-                            self.logger.warning("Account fee evidence unavailable for %s: %s", other, type(error).__name__)
+                        except Unavailable as error:
+                            self.logger.warning("KuCoin depth unavailable for %s: %s", other, type(error).__name__)
                             market_legs[key] = None
                     market = market_legs[key]
                     if market is None:
@@ -241,14 +222,14 @@ class MissionWorker(IntegratedMetisWorker):
                               / STABLE_SCALE)
                     self.logger.info("METIS/%s %s amount=%s gross_buy=%s gross_sell=%s gross_spread=%s "
                                      "pool_fee_and_rounding=%s price_impact=%s fee_per_1000=%s KuCoin_fee=%s "
-                                     "estimated_gas=%s pre_gas=%s post_gas=%s funding=%s reasons=%s (1:1 estimate)",
+                                     "owner_incremental_cost=%s before_residual=%s owner_net=%s funding=%s reasons=%s (1:1 estimate)",
                                      stable, side, leg.target, buy.gross, sell.gross, gross, abs(leg.gross - no_fee),
                                      abs(no_fee - spot), q.fee_rate, market.observed_cost, leg.observed_cost,
                                      pre_gas, result.estimated_profit, result.funding, result.reasons)
                     if result.estimated_above_threshold and result.funding == "sufficient":
                         candidates.append((result.estimated_profit, stable, side, buy, sell, result))
                 except (TransportError, OSError, Unavailable):
-                    # An unavailable shared RPC, account fee policy or exchange invalidates the batch.
+                    # An unavailable shared RPC or exchange invalidates the batch.
                     raise
                 except (ValueError, KeyError, TypeError, ArithmeticError, RpcError) as error:
                     self.logger.warning("METIS/%s %s blocked (%s)", stable, side, error)
@@ -320,25 +301,22 @@ def reconciled_history(manifest):
     return journal
 
 
-def serve(settings_path, state, stop, *, ownership=lambda: False, site_factory=None):
+def serve(settings_path, state, stop, *, ownership=lambda: False):
     settings, retry = config(settings_path, allow_held=True)
     if settings.mode == "Normal":
         from metis_normal import serve_normal
-        return serve_normal(settings_path, settings, state, stop, ownership, site_factory=site_factory)
+        return serve_normal(settings_path, settings, state, stop, ownership)
     manifest = settings_path.with_name("journals.json")
     if manifest.exists():
         reconciled_history(manifest)
     log, trades = worker_logging("METIS", state / "logs", chain_id=1088)
     base = _metis_worker(log)
     market = _market(True)
-    if market.rest.credentials is None:
-        raise ValueError("read-only KuCoin credentials required")
     base.dex.settings = settings
     market.settings = replace(market.settings, freshness=10, balance_interval=settings.balance_interval)
     ledger = PaperLedger(state / "paper.sqlite3", read_balances(settings_path.with_name("balances.json")),
                          new_session=True)
-    worker = MissionWorker(base.dex, base.wallet, market, ledger, trades, log,
-                           settings_path.with_name("account-fees.json"))
+    worker = MissionWorker(base.dex, base.wallet, market, ledger, trades, log)
     ready = Event()
 
     def refresh_loop():

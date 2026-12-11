@@ -1,8 +1,6 @@
 """Approved reference scenarios exercised through the fee-aware service and real ABI codec."""
 from dataclasses import replace
 from decimal import Decimal
-from hashlib import sha256
-import json
 import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,8 +13,7 @@ from eth_utils import keccak
 
 from dex.netswap import Deployment, NetSwap
 from dex.netswap.client import ABI
-from dex.netswap.config import ROUTER, FACTORY, METIS, M_USDT, M_USDC, PAIR, USDC_PAIR, NATIVE_SCALE
-from dex.netswap.execution import bounded_steps
+from dex.netswap.config import FACTORY, METIS, M_USDT, M_USDC, PAIR, USDC_PAIR, NATIVE_SCALE
 from dex.saucerswap.rpc import ReadOnlyRpc, RpcError, TransportError
 from kucoin.client import KuCoin
 from kucoin.transport import Unavailable
@@ -91,15 +88,11 @@ class DualPairTests(unittest.TestCase):
         self.clock = lambda: self.now
         self.dex = NetSwap(self.relay, None, config(self.settings)[0], clock=self.clock)
         self.market = KuCoin(rest=Account(self.clock), clock=self.clock, wall=self.clock)
-        policy = self.root / "account-fees.json"
-        policy.write_text(json.dumps(dict(symbol="METIS-USDT", fee_currency="quote", tax_free=True,
-            ceiling_rounding=True, discount_disabled=True, expires_unix=2000000000,
-            api_key_sha256=sha256(b"synthetic-key").hexdigest())))
         self.path = self.root / "paper.sqlite3"
         self.inventory = {"NetSwap": {"METIS": "500", "m.USDT": "5000", "m.USDC": "5000"},
                           "KuCoin": {"METIS": "100", "USDT": "5000"}}
         self.worker = MissionWorker(self.dex, WALLET, self.market, PaperLedger(self.path, self.inventory),
-                                    Mock(), Mock(), policy)
+                                    Mock(), Mock())
         self.stop = Event()
         self.worker.refresh()
 
@@ -114,7 +107,7 @@ class DualPairTests(unittest.TestCase):
             derived = keccak(b"\xff" + bytes.fromhex(FACTORY[2:]) + keccak(tokens) + init_hash)[-20:]
             self.assertEqual("0x" + derived.hex(), pair)
             route = self.worker.routes[symbol]
-            for rate in (3, 5):
+            for rate in (0, 2, 3, 5):
                 self.relay.fee = rate
                 quote = route.observe_market()
                 self.assertEqual((quote.amount, quote.stable_token, quote.fee_rate), (50*NATIVE_SCALE, token, rate))
@@ -122,11 +115,11 @@ class DualPairTests(unittest.TestCase):
                     intent = route.prepare(side.upper(), quote, WALLET)
                     args = decode(ABI[method][0], intent.data[4:])
                     self.assertIn((token, METIS) if side == "buy" else (METIS, token), args)
-                    self.assertGreater(self.worker.dex_leg(symbol, quote, side).observed_cost, 0)
+                    leg = self.worker.dex_leg(symbol, quote, side)
+                    self.assertEqual(leg.observed_cost, leg.gross * max(3-rate, 0) / 1000)
+                    self.assertEqual(leg.asset_costs, ((symbol, leg.observed_cost),))
         with self.assertRaises(RpcError):
             self.dex.prepare("BUY", quote, WALLET)
-        with self.assertRaisesRegex(RpcError, "settlement evidence"):
-            bounded_steps(route, "BUY", quote, WALLET, None, None, 0)
 
     def test_profit_priority_shared_balance_no_reset_and_shared_depth(self):
         self.inventory["KuCoin"]["METIS"] = "50"
@@ -168,14 +161,14 @@ class DualPairTests(unittest.TestCase):
         self.worker.snapshots.clear()
         self.assertEqual(set(self.worker.quotes()), {"m.USDT"})
 
-    def test_shared_disconnect_and_missing_policy_halt_every_route(self):
+    def test_shared_disconnect_blocks_but_missing_policy_does_not(self):
         self.relay.failing = TransportError("shared transport unavailable")
         with self.assertRaises(TransportError):
             self.worker.assess(self.stop)
         self.relay.failing = None
-        self.worker.fee_policy.unlink()
+        self.assertFalse((self.root / "account-fees.json").exists())
         self.worker.assess(self.stop)
-        self.assertEqual(self.trades()["trades"], 0)
+        self.assertEqual(self.trades()["trades"], 2)
 
     def test_safe_reload_four_directions_and_route_logs(self):
         with self.assertRaises(ValueError):
@@ -191,8 +184,8 @@ class DualPairTests(unittest.TestCase):
         self.assertEqual({call.args[3] for call in prices.call_args_list}, {25, 50})
         for stable in ("m.USDT", "m.USDC"):
             for side in ("buy", "sell"):
-                self.assertTrue(any(f"METIS/{stable} {side}" in line and "pre_gas=" in line and
-                                    "post_gas=" in line and "pool_fee_and_rounding=" in line for line in logs.output))
+                self.assertTrue(any(f"METIS/{stable} {side}" in line and "before_residual=" in line and
+                                    "owner_net=" in line and "pool_fee_and_rounding=" in line for line in logs.output))
         edit(self.settings, "enabled", "false")
         self.worker.configure(config(self.settings)[0])
         self.assertEqual(set(self.worker.routes), {"m.USDC"})
@@ -233,12 +226,11 @@ class DualPairTests(unittest.TestCase):
         with self.assertRaises(TransportError):
             ReadOnlyRpc._result(error("upstream timeout"), 1, "eth_call")
 
-    def test_missing_secondary_pins_and_bad_metadata_fail_locally(self):
+    def test_optional_secondary_pins_and_bad_metadata_fails_locally(self):
         usdc = self.worker.routes["m.USDC"]
         digest = "0x" + keccak(bytes.fromhex(self.relay.code[2:])).hex()
         usdc.deployment = Deployment(PAIR, digest, digest, digest, digest, digest)
-        with self.assertRaisesRegex(RpcError, "evidence missing"):
-            usdc.observe_market()
+        self.assertEqual(usdc.observe_market().stable_token, M_USDC)
         usdc.deployment = replace(usdc.deployment, usdc_pair_hash=digest, usdc_token_hash=digest)
         quote = usdc.observe_market()
         self.assertEqual(quote.stable_token, M_USDC)
@@ -266,32 +258,45 @@ class DualPairTests(unittest.TestCase):
         self.assertEqual(paper_summary(self.path)["balances"]["KuCoin"]["METIS"], "0")
         self.assertEqual(set(self.trades()["workers"]), {"METIS", "METIS/m.USDC"})
 
-    def test_receipt_gas_estimate_without_funds_and_rejection_of_stale_sample(self):
-        dex = self.worker.routes["m.USDC"]
-        quote = dex.observe_market()
-        intent = dex.prepare("BUY", quote, WALLET)
-        identity = "0x" + "11" * 32
-        self.worker.gas.path.write_text(json.dumps({"m.USDC": {"buy": [identity]}}))
-        observed = Mock(succeeded=True, target=ROUTER, block_hash=quote.block_hash,
-                        network_fee=100000 * 10**9 + 25, separate_l1_fee=25)
-        rpc = dex.rpc
-        def historical(method, *args):
-            if method == "eth_getTransactionByHash":
-                return {"hash":identity, "blockHash":quote.block_hash, "blockNumber":quote.block,
-                        "gasPrice":hex(10**9), "input":"0x" + intent.data.hex()}
-            if method == "eth_getBlockByNumber":
-                return dict(rpc(method, *args), timestamp=hex(999))
-            return rpc(method, *args)
-        with patch.object(dex, "estimate_network_fee", side_effect=RpcError("insufficient funds")), patch.object(
-                dex, "finalized_transaction", return_value=observed), patch.object(dex, "rpc", historical), patch.object(
-                dex, "wall_clock", return_value=1000):
-            fee, source, expires = self.worker.gas.estimate(dex, quote, intent, WALLET)
-            self.assertEqual(fee, 125000 * 10**9 + 987)
-            self.assertIn(identity, source)
-            self.assertLessEqual(expires, quote.expires)
-            self.worker.gas.cache.clear()
-            with patch.object(dex, "wall_clock", return_value=1000 + 8 * 86400), self.assertRaises(RpcError):
-                self.worker.gas.estimate(dex, quote, intent, WALLET)
+    def test_owner_costs_no_fee_or_gas_reads(self):
+        with patch.object(self.market, "taker_rate", side_effect=AssertionError), patch.object(
+                NetSwap, "estimate_network_fee", side_effect=AssertionError):
+            for snap in self.worker.quotes().values():
+                for side in ("buy", "sell"):
+                    leg = self.worker.market_leg(snap, side, Decimal(50))
+                    self.assertEqual(leg.asset_costs, (("USDT", (leg.gross * Decimal(".001")).quantize(snap.metadata.quote_step, rounding="ROUND_CEILING")),))
+            self.worker.assess(self.stop)
+            self.assertEqual(self.trades()["trades"], 2)
+
+    def test_direct_normal_both_pairs_without_external_evidence(self):
+        from metis_normal import MetisPort
+        from dex_execution import NetSwapExecution
+        from kucoin.execution_adapter import KuCoinExecution
+        from test_kucoin import OrderPort
+
+        for dex in self.worker.routes.values():
+            port = MetisPort(dex, lambda: False, Mock())
+            signer = Mock()
+            adapter = NetSwapExecution(dex, WALLET, port, signer, None)
+            for side in ("buy", "sell"):
+                plan = adapter.plan(side, Decimal(50))
+                self.assertTrue(plan.current())
+                self.assertEqual(plan.net, 50)
+                quote = dex.quote()
+                limit = dex.prepare(side.upper(), quote, WALLET).limit
+                self.assertEqual(plan.cash_floor, Decimal(-limit if side == "buy" else limit) / 10**6)
+            signer.assert_not_called()
+        orders = OrderPort()
+        orders.fee = "0.047"
+        market = KuCoinExecution(self.market, orders, "1234", "METIS-USDT", None)
+        for side in ("buy", "sell"):
+            action = market.plan(side, Decimal(50)).prepare()
+            self.assertEqual(action.proof["rate"], "0.001")
+            self.assertEqual(action.proof["fee_currency"], "USDT")
+            action.send()
+            actual = market.reconcile(action.identity, action.proof, 10)
+            self.assertEqual(actual.fees, (("USDT", Decimal("0.047")),))
+        self.assertFalse(self.relay.encoded)
 
     def test_both_normal_routes_require_real_allowance_and_bound_fee(self):
         from dex.netswap.execution import Fee, NonceEvidence, intent_hash

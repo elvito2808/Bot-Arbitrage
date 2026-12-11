@@ -14,7 +14,7 @@ from arbitrage import _fresh, _money
 from balance_manager import BalanceManager, Requirement, Resource, startup_admitted
 from execution_journal import execution_ownership
 from execution_model import Actual, Policy, ZERO
-from settlement import Observation, reconcile
+from settlement import Observation, Position, reconcile
 
 
 @dataclass(frozen=True)
@@ -53,8 +53,9 @@ class ExecutionSession:
     def authorized(self):
         try:
             proof = self.activation()
-            return (self.ownership() is True and isinstance(proof, Activation) and proof.granted()
-                    and self.account_audit() is True and startup_admitted(self.journal.inspect)
+            granted = (proof is True if self.account_audit is None else
+                       isinstance(proof, Activation) and proof.granted() and self.account_audit() is True)
+            return (self.ownership() is True and granted and startup_admitted(self.journal.inspect)
                     and self.journal.settlement_history_complete())
         except Exception:
             return False
@@ -73,13 +74,13 @@ def owned_execution(journal, activation, account_audit, *, clock=monotonic):
 
 class TradeCoordinator:
     def __init__(self, session, worker, dex, market, read_available=None, *, trades=None, settlement=None):
+        self.paired = worker in {"METIS", "METIS/m.USDC"}
         self.session, self.worker, self.dex, self.market = session, worker, dex, market
         self.read_available, self.trades = read_available or self._venue_balances, trades
         self.settlement = settlement
         self._lock = Lock()
         self.stop_requested = lambda: False
         self.reload_requested = lambda: False
-        self._quoted_hedge = None
 
     @property
     def pending(self):
@@ -90,6 +91,8 @@ class TradeCoordinator:
             precision.prec = 100
             try:
                 trade = self.session.journal.trade(self.worker)
+                if trade and self.paired:
+                    return self._paired_result(trade, policy.timeout)
                 if trade:
                     return self._advance(trade, continue_trade, policy)
                 if not draining and not self._admission_paused() and self.session.can_admit():
@@ -136,6 +139,11 @@ class TradeCoordinator:
         return {key: values[key] for key in resources}
 
     def _position(self, resources):
+        if self.paired:
+            start = self.session.clock()
+            values = self._observe(resources)
+            return Observation({key: Position(value, ZERO, 0) for key, value in values.items()},
+                               start, start + 10, "venue-available", True).validate(resources, self.session.clock())
         if self.settlement is None:
             raise ValueError("authoritative settlement provider unavailable")
         observation = self.settlement.observe(frozenset(resources))
@@ -160,7 +168,7 @@ class TradeCoordinator:
         if first.cash_floor + second.cash_floor <= policy.threshold:
             return None
         requirements = first.requirements + second.requirements
-        if side == "sell":
+        if not self.paired and side == "sell":
             # Prefund quote headroom for a worse completion buy within the
             # frozen aggregate loss limit, including initial bounded fees.
             quote_funding = next((req for req in second.requirements if req.resource.asset == "USDT"), None)
@@ -190,9 +198,94 @@ class TradeCoordinator:
             finally:
                 session.balances.cancel(identity, self.worker)
             session.budgets[identity] = costs
-        if self.worker in {"METIS", "METIS/m.USDC"}:
-            self._quoted_hedge = (identity, second)
+        if self.paired:
+            return self._send_pair(identity, first, second, baseline, expiry)
         return self._send(journal.trade(self.worker), (), self.dex, self._joint(first, second), expiry)
+
+    def _send_pair(self, identity, first, second, baseline, expiry):
+        # Both plans are prepared before any submission. Recovery only reads durable identities.
+        session = self.session
+        try:
+            joint = self._joint(first, second)
+            if not self._send_allowed(joint, expiry, initial=True):
+                return "PAUSED"
+            position = self._position(frozenset(baseline.positions))
+            floors = defaultdict(Decimal)
+            for item in joint.requirements:
+                floors[item.resource] = max(floors[item.resource], item.protected)
+            if any(position.positions[key].available < value + floors[key]
+                   for key, value in _costs(joint.requirements).items()):
+                return "BLOCKED"
+            actions = (first.prepare(), second.prepare())
+            if not self._send_allowed(joint, expiry, initial=True):
+                return "PAUSED"
+            unknown = False
+            for seq, (adapter, plan, action) in enumerate(zip((self.dex, self.market), (first, second), actions)):
+                if not self._send_allowed(plan, expiry, initial=True):
+                    break
+                session.journal.intent(identity, seq, adapter.name, action.identity, plan.operation,
+                                       action.proof, position.record())
+                if self._admission_paused() or not session.authorized() or session.clock() >= expiry:
+                    return "UNKNOWN"
+                try:
+                    action.send()
+                except Exception:
+                    unknown = True
+                self._log(identity, "intent", action.identity, plan.operation, "pending", plan.net, (), None, seq)
+            return "UNKNOWN" if unknown else "PENDING"
+        except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError, KeyError):
+            return "BLOCKED"
+
+    def _paired_result(self, trade, timeout):
+        session, identity = self.session, trade["id"]
+        journal = session.journal
+        if session.ownership() is not True:
+            return "BLOCKED"
+        actions = journal.actions(identity)
+        if not actions:
+            return self._finish(trade, "ABORTED", ZERO)
+        results = {}
+        for action in actions:
+            venue = action["venue"]
+            adapter = self.dex if venue == self.dex.name else self.market
+            if venue != adapter.name or venue in results:
+                return "BLOCKED"
+            if action["actual"] is None:
+                start = session.clock()
+                try:
+                    actual = adapter.reconcile(action["identity"], json.loads(action["intent"]), timeout)
+                except (OSError, RuntimeError, ValueError, TypeError, ArithmeticError, KeyError):
+                    actual = None
+                if not isinstance(actual, Actual) or session.clock() - start >= timeout:
+                    results[venue] = None
+                    continue
+                journal.actual(identity, action["seq"], actual.record())
+                self._log(identity, "result", action["identity"], action["operation"], actual.status,
+                          actual.net, actual.fees, None, action["seq"])
+            else:
+                actual = Actual.read(json.loads(action["actual"]))
+            results[venue] = actual
+        if None in results.values():
+            return "UNKNOWN"
+        statuses = {venue: results[venue].status if venue in results else "not_submitted"
+                    for venue in (self.dex.name, self.market.name)}
+        if all(status == "success" for status in statuses.values()) and len({a.net for a in results.values()}) == 1:
+            outcome = "COMPLETE"
+        elif any(a.status != "failed" or a.net for a in results.values()):
+            outcome = "INCOMPLETE"
+        else:
+            outcome = "FAILED"
+        # Preserve legacy unresolved INCOMPLETE holds separately from final one-sided fills.
+        state = "INCOMPLETE_FINAL" if outcome == "INCOMPLETE" else outcome
+        with session.admission:
+            journal.finish(identity, state, None, {"venues": statuses, "outcome": outcome,
+                           "observed": {v: a.record() for v, a in results.items()}})
+            session.balances.invalidate(self._resources(trade))
+            session.balances.settle(identity, self.worker, "success" if outcome == "COMPLETE" else "failure",
+                                    reconciled=True)
+            session.budgets.pop(identity, None)
+        self._log(identity, "trade", "-", str(statuses), outcome, None, (), None, None)
+        return outcome
 
     def _advance(self, trade, continue_trade, runtime_policy):
         session, journal = self.session, self.session.journal
@@ -253,13 +346,7 @@ class TradeCoordinator:
                 return self._finish(trade, "FIRST_FAILED", pnl)
             self._check_remaining(trade, first.requirements + second.requirements, actuals)
             return self._send(trade, actions, self.dex, self._joint(first, second), min(first.expires, second.expires))
-        second = None
-        if self._quoted_hedge and self._quoted_hedge[0] == identity and not market_actuals:
-            candidate = self._quoted_hedge[1]
-            if candidate.net == residual and session.clock() < candidate.expires and candidate.current():
-                second = candidate
-        if second is None:
-            second = self.market.plan("sell" if side == "buy" else "buy", residual)
+        second = self.market.plan("sell" if side == "buy" else "buy", residual)
         self._valid_plan(second, residual)
         if pnl + second.cash_floor < -policy.max_loss:
             self._log(identity, "completion", "-", "loss bound", "BLOCKED", residual, (), None, len(market_actuals))

@@ -48,7 +48,7 @@ def execution_ownership():
 
 class ExecutionJournal:
     LEGACY = {"saucerswap": "transactions", "netswap": "netswap", "kucoin": "kucoin_orders"}
-    TERMINAL = ("COMPLETE", "FIRST_FAILED", "ABORTED")
+    TERMINAL = ("COMPLETE", "FIRST_FAILED", "ABORTED", "FAILED", "INCOMPLETE_FINAL")
     REQUIRED = {
         "saucerswap": {"id", "worker", "status", "fingerprint", "operation", "max_fee", "hbar_units", "usdc_limit"},
         "netswap": {"hash", "wallet", "nonce", "intent", "state"},
@@ -66,13 +66,15 @@ class ExecutionJournal:
         self.inspect()
         with self._connect(self.path) as db:
             db.executescript("""
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS arb_trades (
                     id TEXT PRIMARY KEY, worker TEXT NOT NULL, side TEXT NOT NULL,
                     policy TEXT NOT NULL, resources TEXT NOT NULL, state TEXT NOT NULL,
                     realized TEXT
                 );
-                CREATE UNIQUE INDEX IF NOT EXISTS arb_open_worker
-                    ON arb_trades(worker) WHERE state NOT IN ('COMPLETE','FIRST_FAILED','ABORTED');
+                DROP INDEX IF EXISTS arb_open_worker;
+                CREATE UNIQUE INDEX arb_open_worker
+                    ON arb_trades(worker) WHERE state NOT IN ('COMPLETE','FIRST_FAILED','ABORTED','FAILED','INCOMPLETE_FINAL');
                 CREATE TABLE IF NOT EXISTS arb_actions (
                     trade TEXT NOT NULL REFERENCES arb_trades(id), seq INTEGER NOT NULL,
                     venue TEXT NOT NULL, identity TEXT NOT NULL, operation TEXT NOT NULL,
@@ -81,7 +83,6 @@ class ExecutionJournal:
                 );
             """)
 
-            db.execute("BEGIN IMMEDIATE")
             for table, columns in (
                 ("arb_trades", ("baseline", "floors", "disposition")),
                 ("arb_actions", ("observation",)),
@@ -179,7 +180,7 @@ class ExecutionJournal:
 
     def settlement_history_complete(self):
         with self._connect(self.path) as db:
-            return db.execute("""SELECT 1 FROM arb_trades WHERE state IN ('COMPLETE','FIRST_FAILED','ABORTED')
+            return db.execute("""SELECT 1 FROM arb_trades WHERE state IN ('COMPLETE','FIRST_FAILED','ABORTED','FAILED','INCOMPLETE_FINAL')
                                  AND disposition IS NULL LIMIT 1""").fetchone() is None
 
     def start(self, identity, worker, side, policy, resources, baseline, floors):
@@ -193,12 +194,12 @@ class ExecutionJournal:
 
     def trade(self, worker):
         with self._connect(self.path) as db:
-            return db.execute("SELECT * FROM arb_trades WHERE worker=? AND state NOT IN (?,?,?)",
+            return db.execute("SELECT * FROM arb_trades WHERE worker=? AND state NOT IN (?,?,?,?,?)",
                               (worker, *self.TERMINAL)).fetchone()
 
     def open(self):
         with self._connect(self.path) as db:
-            return db.execute("SELECT * FROM arb_trades WHERE state NOT IN (?,?,?)",
+            return db.execute("SELECT * FROM arb_trades WHERE state NOT IN (?,?,?,?,?)",
                               self.TERMINAL).fetchall()
 
     def actions(self, trade):
@@ -237,7 +238,7 @@ class ExecutionJournal:
     def finish(self, trade, state, realized=None, disposition=None):
         with self._connect(self.path) as db:
             db.execute("BEGIN IMMEDIATE")
-            if state in {"COMPLETE", "FIRST_FAILED"} and (
+            if state in {"COMPLETE", "FIRST_FAILED", "FAILED", "INCOMPLETE_FINAL"} and (
                 not disposition or db.execute("SELECT 1 FROM arb_actions WHERE trade=? AND actual IS NULL",
                                               (trade,)).fetchone()
             ):

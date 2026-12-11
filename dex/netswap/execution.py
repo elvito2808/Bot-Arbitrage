@@ -81,9 +81,7 @@ def verified_nonce(port, wallet, quote):
     return evidence
 
 
-def bounded_steps(dex, side, quote, wallet, balances, estimate, nonce):
-    if quote.stable_token != M_USDT and (dex.deployment is None or dex.deployment.usdc_pair_hash is None):
-        raise RpcError("m.USDC execution requires route-specific deployment and settlement evidence")
+def bounded_steps(dex, side, quote, wallet, balances, estimate, nonce, *, direct=False):
     intent = dex.prepare(side, quote, wallet)
     if type(nonce) is not int or not 0 <= nonce < 2**64 - 2:
         raise RpcError("invalid native nonce")
@@ -96,8 +94,17 @@ def bounded_steps(dex, side, quote, wallet, balances, estimate, nonce):
         if balances.allowance < intent.limit:
             raise RpcError("insufficient m.USDT allowance for NetSwap buy")
     fee = estimate(intent, wallet, nonce, quote)
-    require_bounded_fee(fee, intent, wallet, nonce, quote, native_units(dex.settings.fee_cap))
-    maximum = fee.maximum
+    if direct:
+        if (not isinstance(fee, Fee) or fee.intent_hash != intent_hash(intent, wallet, nonce)
+                or fee.block_hash != quote.block_hash or type(fee.gas) is not int or fee.gas < 21000
+                or type(fee.gas_price) is not int or fee.gas_price <= 0):
+            raise RpcError("invalid transaction gas fields")
+        maximum = fee.gas * fee.gas_price
+        if maximum > native_units(dex.settings.fee_cap):
+            raise RpcError("transaction gas exceeds cap")
+    else:
+        require_bounded_fee(fee, intent, wallet, nonce, quote, native_units(dex.settings.fee_cap))
+        maximum = fee.maximum
     if balances.native < intent.value + native_units(dex.settings.reserve) + maximum:
         raise RpcError("insufficient METIS after principal, fee bounds and reserve")
     return ((intent, fee),), maximum
