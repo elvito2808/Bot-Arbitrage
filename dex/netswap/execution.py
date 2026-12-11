@@ -119,7 +119,7 @@ def plan_trade(dex, side, quote, wallet, balances, market, estimate, nonce, *, p
     if dex.logger:
         dex.logger.debug("%s execution gas and L1 bounds %s; network m.USDT=%s; profit=%s",
                          side, [(fee.gas * fee.gas_price, fee.l1_estimate, fee.l1_maximum)
-                                for fee in fees], network, profit)
+                                for _, fee in steps], network, profit)
     return Plan(steps, maximum, profit, min(quote.expires, market.expires))
 
 
