@@ -547,3 +547,7 @@ Owner decisions 68–85 approved; binding detailed policy and W01–W15 in [Code
 - موجودی فرضی از فایل تنظیمات مالک خوانده می‌شود و هر معاملهٔ دوطرفه همراه با تغییر اتمی موجودی، منبع قیمت، کارمزد برآوردی و سود در SQLite ثبت می‌شود. گزارش روزانهٔ UTC مسیر ارزیابی قیمت و دفتر معاملات فرضی را جدا نگه می‌دارد. راه‌اندازی مجدد فرایند دفتر را بازنشانی نمی‌کند.
 - برآورد هزینه از RPC یا نمونهٔ رسید موفق همان مسیر می‌آید. برآورد نامعلوم به صفر تبدیل نمی‌شود. پشتیبانی RPCهای VPS از خواندن رسیدهای نمونه باید در اجرای مالک بررسی شود. هیچ امضا، سفارش یا تراکنش واقعی ارسال نمی‌شود.
 - ۱۸۱ آزمون با منع ساخت سوکت موفق شدند.
+
+### METIS-PRODUCTION-001 — offline service checkpoint
+
+The protected-PR delivery adds a METIS-only Dry-Run service, CLI, fee-aware paper accounting, independent balance polling and proposed Ubuntu unit. Baseline 181 tests and implementation 191 tests passed under socket denial. Real Normal, VPS verification, enforceable Metis L1 fee bounds and complete account settlement remain on hold. [Decision evidence and owner procedure](project/evidence/METIS-PRODUCTION-001.md)
