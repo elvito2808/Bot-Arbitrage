@@ -1,5 +1,9 @@
 # Bot-Arbitrage — Project Roadmap / نقشه راه
 
+## METIS-VPS-CORR-001 — PR 13
+
+[Delivery evidence and owner VPS upgrade](project/evidence/METIS-VPS-CORR-001.md) · 226 offline tests passed. Install the shared tmpfiles lock before service startup. Both routes use 1800-second periodic refresh with immediate updates after successful or incomplete trades. Normal remains inactive. Owner validation precedes the final multi-day Dry-Run.
+
 ## METIS-OWNER-SIMPLIFY-001 — PR 13
 
 [Owner override and offline evidence](project/evidence/METIS-OWNER-SIMPLIFY-001.md) · 216 tests passed. Both METIS pairs use 0.1% KuCoin USDT and 0.3% aggregate NetSwap/Metis assumptions. The service uses direct venue observations and single-attempt legs. Normal stays inactive pending separate owner authorization. This entry supersedes conflicting METIS gates and retry instructions below.
