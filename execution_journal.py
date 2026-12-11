@@ -112,20 +112,27 @@ class ExecutionJournal:
                     status[name] = "incomplete_schema"
                     continue
                 if name == "netswap":
-                    status[name] = self._inspect_metis(db)
+                    status[name] = self._inspect_metis()
                     continue
                 rows = db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
                 # Prior schemas cannot prove cross-venue disposition or actual fees.
                 status[name] = "legacy_unlinked" if rows else "complete_resolved"
         return status
 
-    def _inspect_metis(self, db):
-        rows = db.execute("SELECT hash, wallet, nonce, intent, state FROM netswap").fetchall()
-        with self._connect(self.path) as trade_db:
-            exists = trade_db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='arb_actions'").fetchone()
+    def _inspect_metis(self):
+        # Match the writer's database order and keep a single rollback-journal
+        # snapshot across both the nonce claim and its linked action.
+        with self._connect(self.path) as db:
+            table = "main.netswap"
+            if self.path != self.paths["netswap"]:
+                db.execute("ATTACH DATABASE ? AS metis", (self.paths["netswap"].as_uri() + "?mode=ro",))
+                table = "metis.netswap"
+            db.execute("BEGIN")
+            exists = db.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='arb_actions'").fetchone()
+            rows = db.execute(f"SELECT hash, wallet, nonce, intent, state FROM {table}").fetchall()
             if not exists:
                 return "legacy_unlinked" if rows else "complete_resolved"
-            linked_count = trade_db.execute("SELECT count(*) FROM arb_actions WHERE venue='NetSwap'").fetchone()[0]
+            linked_count = db.execute("SELECT count(*) FROM main.arb_actions WHERE venue='NetSwap'").fetchone()[0]
             if linked_count > len(rows):
                 return "inconsistent_nonce_link"
             for row in rows:
@@ -135,7 +142,7 @@ class ExecutionJournal:
                 if not trade:
                     return "legacy_unlinked"
                 self._validate_nonce(identity, proof)
-                linked = trade_db.execute("""SELECT intent, actual FROM arb_actions
+                linked = db.execute("""SELECT intent, actual FROM main.arb_actions
                         WHERE trade=? AND venue='NetSwap' AND identity=?""", (trade, identity)).fetchone()
                 if (not linked or json.loads(linked["intent"]) != proof or wallet != proof["wallet"]
                         or nonce != str(proof["nonce"])):
@@ -144,7 +151,7 @@ class ExecutionJournal:
                 expected = ("SUCCESS" if actual["status"] == "success" else "FAILED") if actual else "UNKNOWN"
                 if state != expected:
                     return "inconsistent_nonce_link"
-        return "complete_resolved"
+            return "complete_resolved"
 
     def _metis_table(self, db):
         path = self.paths["netswap"]
