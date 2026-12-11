@@ -55,11 +55,14 @@ class ExecutionJournal:
         "kucoin": {"client_oid", "intent", "state", "order_id", "outcome"},
     }
 
-    def __init__(self, paths):
+    def __init__(self, paths, *, read_only=False):
+        self.read_only = read_only
         if set(paths) != set(self.LEGACY):
             raise ValueError("all existing venue journal paths are required")
         self.paths = {name: Path(path).resolve(strict=True) for name, path in paths.items()}
         self.path = self.paths["kucoin"]
+        if self.read_only:
+            return
         self.inspect()
         with self._connect(self.path) as db:
             db.executescript("""
@@ -88,10 +91,10 @@ class ExecutionJournal:
                     if column not in existing:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
 
-    @staticmethod
     @contextmanager
-    def _connect(path):
-        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
+    def _connect(self, path):
+        mode = "ro" if self.read_only else "rw"
+        with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA synchronous=FULL")

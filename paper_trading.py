@@ -38,7 +38,7 @@ def read_balances(path):
 
 
 class PaperLedger:
-    def __init__(self, path, balances, *, reset_on_shortfall=False):
+    def __init__(self, path, balances, *, reset_on_shortfall=False, new_session=False):
         self.path = path
         self.reset_on_shortfall = reset_on_shortfall
         with closing(sqlite3.connect(path)) as db, db:
@@ -48,8 +48,9 @@ class PaperLedger:
             db.execute("CREATE TABLE IF NOT EXISTS paper_initial_inventory "
                        "(id INTEGER PRIMARY KEY, balances TEXT NOT NULL)")
             initial = json.dumps(balances, default=str)
-            db.execute("INSERT OR IGNORE INTO paper_inventory VALUES (1, ?)", (initial,))
-            db.execute("INSERT OR IGNORE INTO paper_initial_inventory VALUES (1, ?)", (initial,))
+            insert = "INSERT OR REPLACE" if new_session else "INSERT OR IGNORE"
+            db.execute(f"{insert} INTO paper_inventory VALUES (1, ?)", (initial,))
+            db.execute(f"{insert} INTO paper_initial_inventory VALUES (1, ?)", (initial,))
 
     @staticmethod
     def _apply(inventory, leg):
@@ -67,7 +68,7 @@ class PaperLedger:
             balance[asset] = balance.get(asset, ZERO) + delta
         return True
 
-    def trade(self, worker, direction, buy, sell, result, threshold, clock):
+    def trade(self, worker, direction, buy, sell, result, threshold, clock, *, admitted=lambda: True):
         pnl = result.estimated_profit if result.estimated_profit is not None else result.profit
         if (pnl is None or pnl <= threshold or buy is None or sell is None
                 or buy.asset_costs is None or sell.asset_costs is None
@@ -96,6 +97,8 @@ class PaperLedger:
                 return "insufficient_paper_funds"
             if min(buy.expires, sell.expires) <= clock():
                 return "expired"
+            if not admitted():
+                return "blocked"
             stamp = datetime.now(timezone.utc)
             detail = {
                 "time": stamp.isoformat(), "direction": direction, "volume": str(buy.target),

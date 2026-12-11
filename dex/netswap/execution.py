@@ -22,8 +22,7 @@ from dex.saucerswap.execution import Status
 from dex.saucerswap.opportunity import MarketQuote
 from dex.saucerswap.rpc import RpcError
 
-from .client import Intent, calldata
-from .config import CHAIN_ID, M_USDT, ROUTER, STABLE_SCALE, native_units
+from .config import CHAIN_ID, ROUTER, STABLE_SCALE, native_units
 
 
 @dataclass(frozen=True)
@@ -89,25 +88,17 @@ def bounded_steps(dex, side, quote, wallet, balances, estimate, nonce):
     if any(type(value) is not int or value < 0 for value in (balances.native, balances.stable, balances.allowance)):
         raise RpcError("invalid balances or allowance")
     cap = atomic(dex.settings.allowance_cap, STABLE_SCALE)
-    intents = [intent]
     if side == "BUY":
         if intent.limit > min(cap, balances.stable) or balances.allowance > cap:
             raise RpcError("USDT balance or bounded allowance policy prevents buy")
         if balances.allowance < intent.limit:
-            approval = Intent("APPROVE", M_USDT, calldata("approve", ROUTER, intent.limit),
-                              0, intent.limit, intent.deadline)
-            intents.insert(0, approval)
-    fees = []
-    fee_cap = native_units(dex.settings.fee_cap)
-    for index, step in enumerate(intents):
-        step_nonce = nonce + index
-        fee = estimate(step, wallet, step_nonce, quote)
-        require_bounded_fee(fee, step, wallet, step_nonce, quote, fee_cap)
-        fees.append(fee)
-    maximum = sum(fee.maximum for fee in fees)
+            raise RpcError("insufficient m.USDT allowance for NetSwap buy")
+    fee = estimate(intent, wallet, nonce, quote)
+    require_bounded_fee(fee, intent, wallet, nonce, quote, native_units(dex.settings.fee_cap))
+    maximum = fee.maximum
     if balances.native < intent.value + native_units(dex.settings.reserve) + maximum:
         raise RpcError("insufficient METIS after principal, fee bounds and reserve")
-    return tuple(zip(intents, fees)), maximum
+    return ((intent, fee),), maximum
 
 
 def plan_trade(dex, side, quote, wallet, balances, market, estimate, nonce, *, prior_fees=0):
@@ -134,6 +125,8 @@ def plan_trade(dex, side, quote, wallet, balances, market, estimate, nonce, *, p
 
 def sign_intent(intent, fee, wallet, nonce, load_key):
     """Sign the exact preflighted legacy EIP-155 transaction."""
+    if intent.operation not in {"BUY", "SELL"} or intent.target != ROUTER:
+        raise RpcError("only NetSwap swaps may be signed")
     if fee.intent_hash != intent_hash(intent, wallet, nonce):
         raise RpcError("transaction differs from fee-checked intent")
     try:
@@ -274,51 +267,43 @@ class Execution:
 
     def _attempt(self, side):
         self._require_authorized()
-        spent, approval_sent = 0, False
-        while True:
-            quote = self.dex.quote()
-            if self.market is None or self.reservations is None or not self.reservations.available(side, quote.amount):
-                raise RpcError("shared market or reservation data unavailable")
-            balance = self.dex.balances(self.wallet, quote.block)
-            nonce_evidence = verified_nonce(self.port, self.wallet, quote)
-            nonce = nonce_evidence.confirmed
-            plan = plan_trade(self.dex, side, quote, self.wallet, balance, self.market(quote.amount),
-                              self.port.estimate, nonce, prior_fees=spent)
-            if plan.profit <= self.dex.settings.profit_threshold:
-                raise RpcError("profit is not strictly above the Worker threshold")
-            intent, fee = plan.steps[0]
-            if approval_sent and intent.operation == "APPROVE":
-                raise RpcError("confirmed allowance is not reflected in the refreshed snapshot")
-            self.dex.require_current(quote, intent)
-            self._require_authorized()
-            tx_hash, packet = sign_intent(intent, fee, self.wallet, nonce, self._key)
-            self.dex.require_current(quote, intent)
-            if (self.dex.clock() >= plan.expires
-                    or verified_nonce(self.port, self.wallet, quote) != nonce_evidence):
-                raise RpcError("market opportunity expired before submission")
-            self._require_authorized()
-            if not self.reservations.reserve(tx_hash, side, quote.amount):
-                raise RpcError("shared balance reservation rejected")
-            try:
-                self.journal.begin(tx_hash, self.wallet, nonce, intent, fee)
-            except Exception:
-                # A concurrent attempt with the same hash can own the reservation.
-                pending = self.pending()
-                if pending is None or pending[0] != tx_hash:
-                    self.reservations.release(tx_hash)
-                raise
-            if verified_nonce(self.port, self.wallet, quote) != nonce_evidence:
-                raise RpcError("METIS nonce changed after durable intent")
-            self._require_authorized()
+        quote = self.dex.quote()
+        if self.market is None or self.reservations is None or not self.reservations.available(side, quote.amount):
+            raise RpcError("shared market or reservation data unavailable")
+        balance = self.dex.balances(self.wallet, quote.block)
+        nonce_evidence = verified_nonce(self.port, self.wallet, quote)
+        nonce = nonce_evidence.confirmed
+        plan = plan_trade(self.dex, side, quote, self.wallet, balance, self.market(quote.amount),
+                          self.port.estimate, nonce)
+        if plan.profit <= self.dex.settings.profit_threshold:
+            raise RpcError("profit is not strictly above the Worker threshold")
+        intent, fee = plan.steps[0]
+        self.dex.require_current(quote, intent)
+        self._require_authorized()
+        tx_hash, packet = sign_intent(intent, fee, self.wallet, nonce, self._key)
+        self.dex.require_current(quote, intent)
+        if (self.dex.clock() >= plan.expires
+                or verified_nonce(self.port, self.wallet, quote) != nonce_evidence):
+            raise RpcError("market opportunity expired before submission")
+        self._require_authorized()
+        if not self.reservations.reserve(tx_hash, side, quote.amount):
+            raise RpcError("shared balance reservation rejected")
+        try:
+            self.journal.begin(tx_hash, self.wallet, nonce, intent, fee)
+        except Exception:
+            # A concurrent attempt with the same hash can own the reservation.
+            pending = self.pending()
+            if pending is None or pending[0] != tx_hash:
+                self.reservations.release(tx_hash)
+            raise
+        if verified_nonce(self.port, self.wallet, quote) != nonce_evidence:
+            raise RpcError("METIS nonce changed after durable intent")
+        self._require_authorized()
+        if self.dex.logger:
+            self.dex.logger.info("METIS %s transaction %s", intent.operation, tx_hash)
+        try:
+            self.port.submit(packet)
+        except Exception:
             if self.dex.logger:
-                self.dex.logger.info("METIS %s transaction %s", intent.operation, tx_hash)
-            try:
-                self.port.submit(packet)
-            except Exception:
-                if self.dex.logger:
-                    self.dex.logger.warning("METIS %s submission uncertain", tx_hash)
-            result = self.reconcile()
-            if intent.operation != "APPROVE" or not isinstance(result, Receipt) or result.status != Status.SUCCESS:
-                return result
-            approval_sent = True
-            spent += result.fee
+                self.dex.logger.warning("METIS %s submission uncertain", tx_hash)
+        return self.reconcile()

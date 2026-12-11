@@ -20,7 +20,7 @@ from dex.saucerswap.rpc import RpcError
 from hbar_simulation import IntegratedHbarWorker
 from kucoin.client import KuCoin, UnverifiedFeeTax
 from kucoin.orders import settle
-from main_bot import main
+from main_bot import _run_workers_cli
 from metis_simulation import IntegratedMetisWorker
 from test_kucoin import Rest
 from test_netswap import Relay, WALLET
@@ -235,7 +235,7 @@ class FinalIntegrationTest(unittest.TestCase):
         ), patch("main_bot._market", return_value=market), patch("main_bot.signal.signal"), patch.object(
             IntegratedHbarWorker, "run", run
         ), patch.object(IntegratedMetisWorker, "run", run):
-            self.assertEqual(main(), 0)
+            self.assertEqual(_run_workers_cli(metis_only=False), 0)
         self.assertEqual(set(cycles), {"HBAR", "METIS"})
         for _, result in cycles["HBAR"].directions:
             self.assertEqual(result.status, "partial")

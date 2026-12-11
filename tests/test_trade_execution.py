@@ -126,6 +126,22 @@ class TradeTest(unittest.TestCase):
     def outcomes(self, *results):
         return [("success", None, cash, fee) for cash, fee in results]
 
+    def test_metis_uses_original_fok_or_refreshes_expired_quote(self):
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                dex = Venue("NetSwap", "METIS", self.events, self.clock)
+                dex.nonce = int(expired)
+                market = Venue("KuCoin", "METIS", self.events, self.clock)
+                bot = self.coordinator("METIS", dex, market)
+                dex.results = self.outcomes(("-100", ".1"))
+                market.results = self.outcomes(("101", ".1"))
+                self.assertEqual(bot.cycle(self.policy), "PENDING")
+                if expired:
+                    self.now += 6
+                self.assertEqual(bot.cycle(self.policy), "PENDING")
+                self.assertEqual(len(market.plans), 2 if expired else 1)
+                self.assertEqual(bot.cycle(self.policy), "COMPLETE")
+
     def test_all_directions_dex_first_and_actual_pnl(self):
         for venue, worker in (("SaucerSwap", "HBAR"), ("NetSwap", "METIS")):
             for side in ("buy", "sell"):

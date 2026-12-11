@@ -79,6 +79,7 @@ class TradeCoordinator:
         self._lock = Lock()
         self.stop_requested = lambda: False
         self.reload_requested = lambda: False
+        self._quoted_hedge = None
 
     @property
     def pending(self):
@@ -104,8 +105,12 @@ class TradeCoordinator:
         return None
 
     def _plans(self, side, policy):
+        started = self.session.clock()
         first = self.dex.plan(side, policy.amount)
         second = self.market.plan("sell" if side == "buy" else "buy", policy.amount)
+        if self.worker == "METIS":
+            expiry = min(started + 10, first.expires, second.expires)
+            first, second = replace(first, expires=expiry), replace(second, expires=expiry)
         self._valid_plan(first, policy.amount)
         self._valid_plan(second, policy.amount)
         return first, second
@@ -185,6 +190,8 @@ class TradeCoordinator:
             finally:
                 session.balances.cancel(identity, self.worker)
             session.budgets[identity] = costs
+        if self.worker == "METIS":
+            self._quoted_hedge = (identity, second)
         return self._send(journal.trade(self.worker), (), self.dex, self._joint(first, second), expiry)
 
     def _advance(self, trade, continue_trade, runtime_policy):
@@ -246,7 +253,13 @@ class TradeCoordinator:
                 return self._finish(trade, "FIRST_FAILED", pnl)
             self._check_remaining(trade, first.requirements + second.requirements, actuals)
             return self._send(trade, actions, self.dex, self._joint(first, second), min(first.expires, second.expires))
-        second = self.market.plan("sell" if side == "buy" else "buy", residual)
+        second = None
+        if self._quoted_hedge and self._quoted_hedge[0] == identity and not market_actuals:
+            candidate = self._quoted_hedge[1]
+            if candidate.net == residual and session.clock() < candidate.expires and candidate.current():
+                second = candidate
+        if second is None:
+            second = self.market.plan("sell" if side == "buy" else "buy", residual)
         self._valid_plan(second, residual)
         if pnl + second.cash_floor < -policy.max_loss:
             self._log(identity, "completion", "-", "loss bound", "BLOCKED", residual, (), None, len(market_actuals))

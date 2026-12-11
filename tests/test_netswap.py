@@ -181,13 +181,12 @@ class NetSwapTest(unittest.TestCase):
             self.dex.quote()
 
     def test_fee_bounds_approval_reserve_and_no_second_pool_fee(self):
-        self.relay.allowance = 0
         plan = self.plan("BUY")
-        self.assertEqual([intent.operation for intent, _ in plan.steps], ["APPROVE", "BUY"])
+        self.assertEqual([intent.operation for intent, _ in plan.steps], ["BUY"])
         quote = self.dex.quote()
-        expected = Decimal("479") - Decimal(plan.steps[1][0].limit + quote.stable_fee(plan.maximum)) / 10**6
+        expected = Decimal("479") - Decimal(plan.steps[0][0].limit + quote.stable_fee(plan.maximum)) / 10**6
         self.assertEqual(plan.profit, expected)
-        self.assertEqual(plan.maximum, 4 * 10**14)
+        self.assertEqual(plan.maximum, 2 * 10**14)
         self.relay.native = 51 * NATIVE_SCALE
         with self.assertRaisesRegex(RpcError, "reserve"):
             self.plan("SELL")
@@ -221,15 +220,14 @@ class NetSwapTest(unittest.TestCase):
             self.plan("BUY", market)
         self.key.assert_not_called()
 
-    def test_signed_approval_then_fresh_swap(self):
+    def test_low_allowance_blocks_buy_without_signing(self):
         self.relay.allowance = 0
-        result = self.executor().attempt("BUY")
-        self.assertEqual(result.status, Status.SUCCESS)
-        self.assertEqual(self.port.timeout, 30)
-        self.assertEqual([tx.nonce for _, tx in self.port.sent], [0, 1])
-        self.assertEqual([tx.to.hex() for _, tx in self.port.sent], [M_USDT[2:], ROUTER[2:]])
-        self.assertEqual(self.relay.methods.count("eth_blockNumber"), 4)
+        with self.assertRaisesRegex(RpcError, "allowance"):
+            self.executor().attempt("BUY")
+        self.key.assert_not_called()
+        self.assertFalse(self.port.sent)
         self.assertIsNone(self.journal.pending(WALLET))
+        self.assertEqual(self.plan("SELL").steps[0][0].operation, "SELL")
 
     def test_timeout_restart_mismatch_and_duplicate_reconciliation(self):
         self.port.status = None

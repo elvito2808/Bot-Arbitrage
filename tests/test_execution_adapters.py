@@ -240,15 +240,11 @@ class NetSwapAdapterTest(unittest.TestCase):
 
     def test_approval_separate_and_incomplete_fee_precedes_signing(self):
         self.relay.allowance = 0
-        plan = self.adapter.plan("buy", D(50))
-        self.assertEqual(plan.operation, "approve")
-        action = plan.prepare()
-        action.send()
-        packet = Transaction.from_bytes(self.port.submit.call_args.args[0])
-        self.assertEqual(packet.to.hex(), M_USDT[2:])
-        router, amount = decode(("address", "uint256"), packet.data[4:])
-        self.assertEqual(router, ROUTER)
-        self.assertEqual(amount, self.relay.buy * 10001 // 10000)
+        with self.assertRaisesRegex(RpcError, "allowance"):
+            self.adapter.plan("buy", D(50))
+        self.port.submit.assert_not_called()
+        self.key.assert_not_called()
+        self.relay.allowance = 5000 * 10**6
         original = self.port.estimate.side_effect
         self.port.estimate.side_effect = lambda *args: replace(original(*args), l1_maximum=None)
         self.key.reset_mock()

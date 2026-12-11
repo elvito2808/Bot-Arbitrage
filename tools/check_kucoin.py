@@ -5,7 +5,7 @@ import argparse
 from dotenv import load_dotenv
 
 from kucoin.client import KuCoin
-from kucoin.config import SYMBOLS, Settings
+from kucoin.config import Settings
 from kucoin.transport import ClassicRest, Credentials, Unavailable
 from kucoin.worker import QuoteWorker
 from logging_utils import worker_logging
@@ -24,7 +24,7 @@ def main():
         return 2
     client = KuCoin(settings, rest)
     complete = True
-    for symbol in SYMBOLS:
+    for symbol in ("METIS-USDT",):
         log, _ = worker_logging(symbol.split("-")[0], level="DEBUG", chain_id="N/A")
         try:
             QuoteWorker(client, symbol, private_balances=args.balances, logger=log).tick()

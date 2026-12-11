@@ -122,7 +122,7 @@ class _FeedLog:
             log.debug(message)
 
 
-def main(*, execution_factory=None):
+def _run_workers_cli(*, execution_factory=None, metis_only=True):
     parser = argparse.ArgumentParser(description="Run HBAR and optionally METIS in Simulation")
     parser.add_argument("--settings", type=Path, help="HBAR JSON settings")
     parser.add_argument("--metis-settings", type=Path, help="METIS JSON settings")
@@ -138,6 +138,13 @@ def main(*, execution_factory=None):
     parser.add_argument("--paper-balances", type=Path, help="initial Dry-Run venue balances JSON")
     parser.add_argument("--paper-fee-samples", type=Path)
     options = parser.parse_args()
+    if metis_only:
+        if options.integrated_hbar or options.settings:
+            parser.error("HBAR disabled for this release")
+        if options.integrated:
+            options.integrated, options.integrated_metis = False, True
+        if not options.integrated_metis:
+            options.metis_only = True
     integrated = options.integrated or options.integrated_hbar or options.integrated_metis
     if sum((options.integrated, options.integrated_hbar, options.integrated_metis, options.metis_only)) > 1:
         parser.error("choose one worker selection switch")
@@ -257,6 +264,10 @@ def main(*, execution_factory=None):
             report.append("errors.jsonl", event="restart_trigger", reason="Worker shutdown deadline reached")
         return 1
     return 1 if worker_failed.is_set() else 0
+
+
+def main(*, execution_factory=None):
+    return _run_workers_cli(execution_factory=execution_factory)
 
 
 if __name__ == "__main__":

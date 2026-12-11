@@ -149,13 +149,15 @@ class NetSwapExecution:
         nonce = evidence.confirmed
         steps, maximum = bounded_steps(dex, side.upper(), quote, self.wallet, balances, self.port.estimate, nonce)
         intent, fee = steps[0]
-        operation = "approve" if intent.operation == "APPROVE" else "swap"
+        operation = "swap"
         buy = side == "buy"
         limit = Decimal(steps[-1][0].limit) / STABLE_SCALE
         rate = _valuation(self.valuation, self.base, quote, dex.clock())
 
         def current():
             dex.require_current(quote, intent)
+            if buy and not intent.limit <= dex.balances(self.wallet).allowance <= dex.settings.allowance_cap * STABLE_SCALE:
+                return False
             return verified_nonce(self.port, self.wallet, quote) == evidence
 
         def prepare():
