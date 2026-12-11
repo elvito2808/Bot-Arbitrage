@@ -6,12 +6,11 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from eth_abi import decode
 from eth_account._utils.legacy_transactions import Transaction
 from hiero_sdk_python.crypto.private_key import PrivateKey
 
 from dex.netswap import Deployment, NetSwap
-from dex.netswap.config import M_USDT, NATIVE_SCALE, ROUTER
+from dex.netswap.config import ROUTER
 from dex.netswap.execution import Fee as MetisFee, Journal, NonceEvidence, Receipt as MetisReceipt, intent_hash
 from dex.saucerswap import SaucerSwap
 from dex.saucerswap.evidence import ContractRecord, DeploymentEvidence, runtime_hash
@@ -146,7 +145,8 @@ class SaucerAdapterTest(unittest.TestCase):
             def auth():
                 return Activation(True, True, True, True, True, True)
 
-            with owned_execution(journal, auth, lambda: True, clock=lambda: 10) as session:
+            from lock_fixture import isolated_lock
+            with isolated_lock(Path(directory)), owned_execution(journal, auth, lambda: True, clock=lambda: 10) as session:
                 def opening(keys):
                     values = adapter.available() | market.available()
                     return {key: values[key] for key in keys}

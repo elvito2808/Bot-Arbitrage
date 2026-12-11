@@ -6,7 +6,7 @@ from eth_utils import keccak
 from web3 import HTTPProvider
 from config import rpc_endpoint
 from pathlib import Path
-from threading import Event, Thread
+from threading import Thread
 from time import time
 
 from dex.netswap.client import NetSwap
@@ -146,7 +146,7 @@ def serve_normal(config_path, settings, state, stop, ownership):
     market.rest.credentials = Credentials(**json.loads((CREDENTIALS / "kucoin-order").read_bytes()))
     market.settings = replace(market.settings, freshness=10, balance_interval=settings.balance_interval)
     config_digest = sha256(config_path.read_bytes()).digest()
-    from metis_service import config
+    from metis_service import config, BalanceTimer
     if config(config_path, allow_held=True)[0] != settings:
         raise ValueError("Normal configuration changed during startup")
     def activation():
@@ -157,10 +157,7 @@ def serve_normal(config_path, settings, state, stop, ownership):
     if not activation():
         raise ValueError("Normal on hold: activation evidence incomplete")
     worker = NormalWorker(base, market, settings, session, uid, trades, stop)
-    ready, wake = Event(), Event()
-    def immediate():
-        ready.clear()
-        wake.set()
+    timer = BalanceTimer()
 
     def read_balances(cancel):
         with read_budget(30, cancel):
@@ -170,18 +167,8 @@ def serve_normal(config_path, settings, state, stop, ownership):
                 if controls.enabled or coordinator.pending:
                     coordinator.dex.available()
 
-    def refresh():
-        while not stop.is_set():
-            wake.clear()
-            try:
-                read_balances(stop)
-                if not wake.is_set():
-                    ready.set()
-            except (ValueError, RuntimeError, OSError):
-                ready.clear()
-                log.error("Normal real balance observation unavailable")
-            wake.wait(settings.balance_interval if ready.is_set() else settings.retry_interval)
-    thread = Thread(target=refresh)
+    thread = Thread(target=timer.run, args=(stop, lambda: read_balances(stop), settings.balance_interval,
+                    settings.retry_interval, log, "Normal real balances unavailable; admission paused"))
     thread.start()
     try:
         while not stop.is_set():
@@ -196,15 +183,15 @@ def serve_normal(config_path, settings, state, stop, ownership):
                     raise ValueError("configuration changed during reload")
                 settings = updated
                 worker = NormalWorker(base, market, settings, session, uid, trades, stop)
-                immediate()
-            admit = ready.is_set()
-            result = worker.tick(draining=not admit, continue_trade=admit, refresh=immediate)
+                timer.request()
+            admit = timer.ready()
+            result = worker.tick(draining=not admit, continue_trade=admit, refresh=timer.request)
             if result:
                 log.info("Normal coordinator outcome %s", result)
-            stop.wait(settings.interval if ready.is_set() else settings.retry_interval)
+            stop.wait(settings.interval if timer.ready() else settings.retry_interval)
     finally:
         stop.set()
-        wake.set()
+        timer.request()
         try:
             worker.tick(draining=True, continue_trade=False, refresh=lambda: read_balances(None))
         finally:

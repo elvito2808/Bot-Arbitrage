@@ -717,6 +717,11 @@ class TradeTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT realized FROM arb_trades ORDER BY worker").fetchall(), [("1",), (None,)])
 
     def test_host_lock_fences_second_owner_and_releases(self):
+        from lock_fixture import isolated_lock
+        with isolated_lock(self.paths["kucoin"].parent):
+            self._check_execution_lock()
+
+    def _check_execution_lock(self):
         with execution_ownership() as held:
             self.assertTrue(held())
             with self.assertRaises(BlockingIOError), execution_ownership():

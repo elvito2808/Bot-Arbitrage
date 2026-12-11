@@ -23,6 +23,7 @@ SHANGHAI_BLOCK = 18_118_000
 
 @dataclass(frozen=True)
 class Settings(WorkerSettings):
+    balance_interval: int = 1800
     amount: Decimal = Decimal("50")
     fee_cap: Decimal = Decimal("0.01")
     reserve: Decimal = Decimal("1")

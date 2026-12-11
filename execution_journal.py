@@ -16,17 +16,24 @@ from dex.netswap.execution import Journal as MetisJournal, intent_hash
 from dex.netswap.client import Intent
 
 
+EXECUTION_LOCK = Path("/run/bot-arbitrage/execution.lock")
+LOCK_OWNER = 0
+
+
 @contextmanager
 def execution_ownership():
     """Fence all cooperating execution processes on this host and mount namespace."""
-    path = "/tmp/bot-arbitrage-execution.lock"
+    path = EXECUTION_LOCK
+    parent = path.parent.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != LOCK_OWNER or parent.st_mode & 0o022:
+        raise RuntimeError("execution lock directory is unsafe")
     pid = os.getpid()
     active = True
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_nlink != 1 or info.st_mode & 0o077):
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != LOCK_OWNER
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o640):
             raise RuntimeError("execution ownership file is unsafe")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
@@ -40,6 +47,8 @@ def execution_ownership():
             except OSError:
                 return False
 
+        if not held():
+            raise RuntimeError("execution lock identity changed")
         yield held
     finally:
         active = False

@@ -8,12 +8,14 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import signal
+import sqlite3
+from time import monotonic
 from threading import Event, Lock, Thread
 
 from arbitrage import BalanceSnapshot, Evidence, Leg, ZERO, evaluate
 from dex.netswap.config import M_USDC, Settings, NATIVE_SCALE, STABLE_SCALE
 from dex.netswap.client import NetSwap
-from dex.saucerswap.rpc import RpcError, TransportError
+from dex.saucerswap.rpc import RpcError, TransportError, failure_reason
 from execution_journal import ExecutionJournal, execution_ownership
 from balance_manager import startup_admitted
 from kucoin.client import FeePolicy, price_side
@@ -51,7 +53,7 @@ def config(path, *, allow_held=False):
     usdc = raw.pop("usdc", None)
     if usdc is not None and (not isinstance(usdc, dict) or usdc.keys() - {"amount", "enabled", "profit_threshold"}):
         raise ValueError("invalid usdc settings")
-    values = {"interval": 5, "balance_interval": 30, **reload_values(raw)}
+    values = {"interval": 5, **reload_values(raw)}
     base = Settings(quote_validity=10, **values)
     second = None
     if usdc is not None:
@@ -68,20 +70,88 @@ class Snapshot:
     expires: float
 
 
+def diagnostic(stage, error):
+    """Use only fixed labels, never provider text, account details or URLs."""
+    if isinstance(error, Unavailable) and str(error) == "balance refresh required":
+        return f"{stage}: missing paper balance frame; reload SQLite inventory"
+    if isinstance(error, Unavailable):
+        stage += " / KuCoin API"
+    elif isinstance(error, RpcError):
+        stage += " / Metis RPC"
+    if isinstance(error, json.JSONDecodeError):
+        return f"{stage}: invalid JSON line {error.lineno} column {error.colno}"
+    if isinstance(error, OSError) and error.errno:
+        return f"{stage}: {type(error).__name__} errno={error.errno}"
+    if isinstance(error, ValueError) and stage.startswith("Configuration reload"):
+        return f"{stage}: invalid setting; check mode, amounts, intervals and enabled flags"
+    if isinstance(error, BlockingIOError):
+        return f"{stage}: another process holds the lock"
+    reason = failure_reason(error)
+    if isinstance(error, (RpcError, Unavailable)):
+        # Map known failures to fixed categories without echoing any exception arguments.
+        message = str(error).lower()
+        for keyword, category in (("timeout", "timeout"), ("expired", "expired observation"),
+                                  ("429", "rate limited"), ("dns", "DNS resolution failed"),
+                                  ("tls", "TLS failure"), ("reorg", "block reorganized"),
+                                  ("depth", "insufficient depth"), ("credential", "credentials unavailable"),
+                                  ("chain", "check chain ID"), ("rest", "REST request failed")):
+            if keyword in message:
+                reason = category
+                break
+    return f"{stage}: {type(error).__name__} ({reason})"
+
+
+class BalanceTimer:
+    """One reader. A request during a read supersedes its result."""
+    def __init__(self, clock=monotonic):
+        self.clock = clock
+        self.wake = Event()
+        self.until = 0
+
+    def request(self):
+        self.wake.set()
+
+    def ready(self):
+        return not self.wake.is_set() and self.clock() < self.until
+
+    def run(self, stop, read, interval, retry, log, stage):
+        while not stop.is_set():
+            self.until = 0
+            self.wake.clear()
+            if stop.is_set():
+                break
+            due = self.clock() + interval
+            try:
+                read()
+                if self.clock() >= due:
+                    raise TimeoutError("balance frame expired during read")
+                self.until = due
+                delay = max(0, due - self.clock())
+            except (ValueError, RuntimeError, OSError, ArithmeticError, KeyError, TypeError, sqlite3.Error) as error:
+                if not stop.is_set():
+                    detail = (f"{stage}: expired balance frame during refresh" if self.clock() >= due
+                              else diagnostic(stage, error))
+                    log.error("%s; retry in %ss", detail, retry)
+                delay = retry
+            if not stop.is_set():
+                self.wake.wait(delay)
+
+
 class MissionWorker(IntegratedMetisWorker):
     def __init__(self, dex, wallet, market, ledger, trades, logger):
         super().__init__(dex, wallet, market, logger=logger)
         self.ledger, self.trades = ledger, trades
         self.observed = None
+        self.timer = BalanceTimer(self.clock)
         self.snapshots = {}
-        self.refresh_lock = Lock()
+        self.cycle_lock = Lock()
         self.frame_lock = Lock()
         self.frame = None
 
         self.configure(dex.settings)
 
     def configure(self, settings):
-        with self.refresh_lock:
+        with self.cycle_lock:
             self.dex.settings = settings
             routes = {"m.USDT": self.dex} if settings.enabled else {}
             second = getattr(settings, "usdc", None)
@@ -93,34 +163,36 @@ class MissionWorker(IntegratedMetisWorker):
             with self.frame_lock:
                 self.frame = None
 
+    def _publish_inventory(self):
+        # The same mutex covers SQLite commits, reads and frame publication.
+        self.frame = None
+        inventory = self.ledger.inventory()
+        now = self.clock()
+        expires = now + self.dex.settings.balance_interval
+        frames = {venue: BalanceSnapshot(amounts, now, expires) for venue, amounts in inventory.items()}
+        self.frame = set(self.routes), frames, expires
+
     def refresh(self):
-        with self.refresh_lock:
-            try:
-                start = self.clock()
-                self.dex.connect()
-                self.market.symbol(self.symbol)
-                try:
-                    with read_budget(2):
-                        exchange = self.market.balances(refresh=True)
-                        block, anchor = self.dex._head()
-                        real = {stable: dex.balances(self.wallet, block) for stable, dex in self.routes.items()}
-                        if self.dex._hash(block) != anchor:
-                            raise RpcError("balance block reorganized")
-                    if self.observed != (real, exchange):
-                        self.logger.warning("Observed real balances/allowances (diagnostic only): %s %s", real, exchange)
-                    self.observed = real, exchange
-                except (OSError, RpcError, Unavailable, ValueError):
-                    self.observed = None
-                    self.logger.warning("Real account observation unavailable; paper inventory is independent")
-                expires = self.clock() + self.dex.settings.balance_interval
-                frames = {venue: BalanceSnapshot(amounts, start, expires)
-                          for venue, amounts in self.ledger.inventory().items()}
-                with self.frame_lock:
-                    self.frame = set(self.routes), frames, expires
-            except Exception:
-                with self.frame_lock:
-                    self.frame = None
-                raise
+        with self.frame_lock:
+            self._publish_inventory()
+
+    def diagnose(self, dex, market):
+        prior, self.observed = self.observed, None
+        with read_budget(5):
+            dex.connect()
+            block, anchor = dex._head()
+            real = {}
+            for stable, route in self.routes.items():
+                reader = NetSwap(dex.rpc, dex.deployment, route.settings, stable_token=route.stable_token)
+                real[stable] = reader.balances(self.wallet, block)
+            if dex._hash(block) != anchor:
+                raise RpcError("balance block reorganized")
+            exchange = market.balances(refresh=True) if market.rest.credentials else None
+        if prior is not None and prior != (real, exchange):
+            self.logger.warning("Real balances or allowances changed (diagnostic only)")
+        self.observed = real, exchange
+        self.logger.info("Real wallet diagnostics refreshed for %d routes; KuCoin balances %s",
+                         len(real), "observed" if exchange is not None else "disabled")
 
     def quotes(self):
         observed = {}
@@ -133,7 +205,7 @@ class MissionWorker(IntegratedMetisWorker):
             except TransportError:
                 raise
             except RpcError as error:
-                self.logger.warning("%s buy/sell unavailable: %s", stable, error)
+                self.logger.warning("%s buy/sell unavailable: %s", stable, diagnostic("route quote", error))
         if not observed:
             self.snapshots = {}
             return {}
@@ -191,7 +263,7 @@ class MissionWorker(IntegratedMetisWorker):
                         gross_book = price_side(snap.book, snap.metadata, other, dex.settings.amount,
                                                 FeePolicy("quote"), ZERO, self.clock())
                     except Unavailable as error:
-                        self.logger.warning("METIS/%s %s exact-size depth unavailable: %s", stable, side, error)
+                        self.logger.warning("METIS/%s %s exact-size depth unavailable: %s", stable, side, diagnostic("depth or route", error))
                         continue
                     self.logger.info("Paper quote METIS/%s %s size=%s DEX buy/sell=%s/%s "
                                      "KuCoin depth gross=%s before fees", stable, side, dex.settings.amount,
@@ -232,24 +304,32 @@ class MissionWorker(IntegratedMetisWorker):
                     # An unavailable shared RPC or exchange invalidates the batch.
                     raise
                 except (ValueError, KeyError, TypeError, ArithmeticError, RpcError) as error:
-                    self.logger.warning("METIS/%s %s blocked (%s)", stable, side, error)
+                    self.logger.warning("METIS/%s %s blocked (%s)", stable, side, diagnostic("depth or route", error))
         return sorted(candidates, key=lambda row: row[0], reverse=True)
 
     def assess(self, stop):
+        with self.cycle_lock:
+            self._assess(stop)
+
+    def _assess(self, stop):
         with self.frame_lock:
+            if self.frame and self.clock() >= self.frame[2]:
+                self.logger.info("Expired paper balance frame; reloading SQLite inventory")
+                self._publish_inventory()
             frame = self.frame
-        if not frame or self.clock() >= frame[2]:
+        if not frame:
             raise Unavailable("balance refresh required")
         snapshots = self.quotes()
         filled = set()
         market_legs = {}
         while snapshots.keys() - filled and not stop.is_set():
             if frame is None or self.clock() >= frame[2]:
+                self.logger.info("Paper balance frame expired during quotes; skipping stale cycle")
                 return
             try:
                 candidates = self.candidates(snapshots, frame, filled, market_legs)
             except Unavailable as error:
-                self.logger.warning("Shared market observation unavailable: %s", error)
+                self.logger.warning("Shared market observation unavailable: %s", diagnostic("market", error))
                 return
             for _, stable, side, buy, sell, result in candidates:
                 dex, snap = self.routes[stable], snapshots[stable]
@@ -257,7 +337,8 @@ class MissionWorker(IntegratedMetisWorker):
                     dex.require_current(snap.dex)
                 except TransportError:
                     raise
-                except RpcError:
+                except RpcError as error:
+                    self.logger.warning("Quote discarded: %s", diagnostic("final freshness check", error))
                     continue
                 deadline = min(snap.expires, frame[2], buy.expires, sell.expires)
 
@@ -277,6 +358,7 @@ class MissionWorker(IntegratedMetisWorker):
                 if status == "filled_dry_run":
                     filled.add(stable)
                     self.refresh()
+                    self.timer.request()
                     with self.frame_lock:
                         frame = self.frame
                     break
@@ -311,49 +393,48 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
         reconciled_history(manifest)
     log, trades = worker_logging("METIS", state / "logs", chain_id=1088)
     base = _metis_worker(log)
-    market = _market(True)
+    market = _market(False)
     base.dex.settings = settings
     market.settings = replace(market.settings, freshness=10, balance_interval=settings.balance_interval)
     ledger = PaperLedger(state / "paper.sqlite3", read_balances(settings_path.with_name("balances.json")),
                          new_session=True)
     worker = MissionWorker(base.dex, base.wallet, market, ledger, trades, log)
-    ready = Event()
+    # Diagnostic RPC has its own single-flight transport, independent of price reads.
+    diagnostic_dex, diagnostic_market = _metis_worker(log).dex, _market(True)
 
-    def refresh_loop():
-        while not stop.is_set():
-            delay = settings.balance_interval
-            try:
-                with read_budget(30, stop):
-                    worker.refresh()
-                ready.set()
-            except (ValueError, OSError, RpcError, Unavailable):
-                ready.clear()
-                log.error("METIS or KuCoin balance refresh unavailable")
-                delay = retry
-            stop.wait(delay)
+    def observe():
+        with read_budget(5, stop):
+            worker.diagnose(diagnostic_dex, diagnostic_market)
 
-    thread = Thread(target=refresh_loop)
+    thread = Thread(target=worker.timer.run, args=(stop, observe, settings.balance_interval, retry,
+                    log, "Optional balance diagnostic; SQLite inventory remains active"))
     thread.start()
     try:
         while not stop.is_set():
             delay = retry
+            stage = "Configuration reload: check service.json"
             try:
                 updated, retry = config(settings_path)
                 updated = replace(updated, balance_interval=settings.balance_interval)
                 if updated != worker.dex.settings:
                     worker.configure(updated)
-                    with read_budget(30, stop):
-                        worker.refresh()
-                if ready.is_set():
-                    with read_budget(30, stop):
-                        worker.assess(stop)
-                    delay = updated.interval
-            except (ValueError, OSError, RpcError, Unavailable):
+                    worker.timer.request()
+                stage = "Paper balance frame: check SQLite inventory"
+                if worker.frame is None:
+                    worker.refresh()
+                stage = "Quote cycle"
+                with read_budget(30, stop):
+                    worker.assess(stop)
+                delay = updated.interval
+            except (ValueError, OSError, RpcError, Unavailable, sqlite3.Error, KeyError, TypeError) as error:
                 worker.snapshots.clear()
-                log.error("Cycle blocked by configuration or unavailable observation")
+                if isinstance(error, sqlite3.Error):
+                    stage = "Paper balance frame: check SQLite permissions"
+                log.error("%s; retry in %ss", diagnostic(stage, error), retry)
             stop.wait(delay)
     finally:
         stop.set()
+        worker.timer.request()
         thread.join()
 
 
@@ -365,8 +446,13 @@ def main():
     stop = Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    with service_ownership(options.state), execution_ownership() as ownership:
-        serve(options.config, options.state, stop, ownership=ownership)
+    stage = "State directory or shared host lock: check tmpfiles and service group"
+    try:
+        with service_ownership(options.state), execution_ownership() as ownership:
+            stage = "Service startup: check mode, authorization, configuration and journal permissions"
+            serve(options.config, options.state, stop, ownership=ownership)
+    except (ValueError, RuntimeError, OSError, ArithmeticError, KeyError, TypeError, sqlite3.Error) as error:
+        raise SystemExit(diagnostic(stage, error)) from None
 
 
 if __name__ == "__main__":

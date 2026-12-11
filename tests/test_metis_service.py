@@ -69,14 +69,17 @@ class MissionTest(unittest.TestCase):
         with self.assertRaises(Unavailable):
             self.worker.assess(self.stop)
         self.worker.refresh()
+        self.worker.diagnose(self.dex, self.market)
         self.relay.native -= 1
-        self.worker.refresh()
+        self.worker.diagnose(self.dex, self.market)
         self.worker.logger.warning.assert_called()
         with patch.object(self.market, "balances", side_effect=Unavailable("disconnected")):
-            self.worker.refresh()
+            with self.assertRaises(Unavailable):
+                self.worker.diagnose(self.dex, self.market)
             self.assertIsNone(self.worker.observed)
             self.worker.assess(self.stop)
-        self.worker.refresh()
+        self.worker.diagnose(self.dex, self.market)
+        self.assertIsNotNone(self.worker.observed)
         self.assertIsNotNone(self.worker.frame)
 
     def test_fixed_cost_without_matching_account_and_stop_prevents_new_fill(self):
@@ -104,7 +107,7 @@ class MissionTest(unittest.TestCase):
     def test_owner_defaults_atomic_edit_and_boot_gate(self):
         settings, retry = metis_service.config(self.config)
         self.assertEqual((settings.interval, retry, settings.balance_interval, settings.quote_validity,
-                          settings.max_loss, settings.second_leg_retries), (5, 5, 30, 10, Decimal(".15"), 0))
+                          settings.max_loss, settings.second_leg_retries), (5, 5, 1800, 10, Decimal(".15"), 0))
         metis_cli.edit(self.config, "amount", "40")
         self.assertEqual(metis_service.config(self.config)[0].amount, 40)
         with self.assertRaises(ValueError):

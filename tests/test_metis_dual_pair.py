@@ -251,6 +251,8 @@ class DualPairTests(unittest.TestCase):
                 self.dex, "observe_nonce", side_effect=AssertionError("paper path read live nonce")):
             for day in (0, 1, 2):
                 self.now = 100 + 86400 * day
+                with self.assertRaises(Unavailable):
+                    self.worker.diagnose(self.dex, self.market)
                 self.worker.refresh()
                 self.worker.assess(self.stop)
         self.assertIsNone(self.worker.observed)

@@ -4,7 +4,7 @@
   "profit_threshold": "0.15",
   "interval": 5,
   "retry_interval": 5,
-  "balance_interval": 30,
+  "balance_interval": 1800,
   "max_loss": "0.15",
   "second_leg_retries": 0,
   "enabled": true,

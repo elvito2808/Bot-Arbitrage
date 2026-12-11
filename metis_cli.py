@@ -115,13 +115,27 @@ def menu():
                 print("HBAR disabled")
             elif worker and choice == "5":
                 print(CONFIG.read_text())
-                edit(CONFIG, input("Setting (amount, enabled, profit_threshold; prefix usdc. for m.USDC): "), input("Value: "))
+                field = input("Setting (prefix usdc. for m.USDC, Enter or 0 to go back): ").strip()
+                if field in {"", "0"}:
+                    continue
+                value = input("Value (Enter to cancel): ").strip()
+                if value:
+                    edit(CONFIG, field, value)
             elif worker and choice == "6":
                 select_mode()
             elif worker and choice in {"7", "8", "9"}:
                 name = {"7": "arbitrage_bot.log", "8": "trades.log", "9": "errors.log"}[choice]
+                path = STATE / "logs/METIS" / name
+                if choice == "8":
+                    try:
+                        empty = path.stat().st_size == 0
+                    except FileNotFoundError:
+                        empty = True
+                    if empty:
+                        print("No trades recorded yet.")
+                        continue
                 subprocess.run(["tail", "-n", "50", *(["-F"] if choice == "7" else []),
-                                str(STATE / "logs/METIS" / name)], check=True)
+                                str(path)], check=True)
             elif worker and choice == "10":
                 history()
         except KeyboardInterrupt:

@@ -1,6 +1,7 @@
 [Unit]
 Description=METIS arbitrage Dry-Run worker
-After=network-online.target
+Requires=systemd-tmpfiles-setup.service
+After=network-online.target systemd-tmpfiles-setup.service
 Wants=network-online.target
 StartLimitIntervalSec=0
 
@@ -20,6 +21,8 @@ StateDirectoryMode=0750
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
+ReadOnlyPaths=/run/bot-arbitrage
+PrivateTmp=no
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
