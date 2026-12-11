@@ -334,6 +334,11 @@ class NetSwap:
         if type(nonce) is not int or not 0 <= nonce < 2**64 - 1:
             raise RpcError("invalid Metis fee-estimation nonce")
         units, price = self.diagnostic_gas(intent, quote, account)
+        return self.price_gas(intent, quote, nonce, units, price)
+
+    def price_gas(self, intent, quote, nonce, units, price):
+        if units < 21000 or price <= 0:
+            raise RpcError("invalid gas evidence")
         if quantity(quote.block) < SHANGHAI_BLOCK:
             return units * price, None
         payload = rlp.encode([nonce, price, units, bytes.fromhex(address(intent.target)[2:]),

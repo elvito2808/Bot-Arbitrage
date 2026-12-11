@@ -15,10 +15,11 @@ from eth_utils import keccak
 
 from dex.netswap import Deployment, NetSwap
 from dex.netswap.client import ABI
-from dex.netswap.config import FACTORY, METIS, M_USDT, M_USDC, PAIR, USDC_PAIR, NATIVE_SCALE
+from dex.netswap.config import ROUTER, FACTORY, METIS, M_USDT, M_USDC, PAIR, USDC_PAIR, NATIVE_SCALE
 from dex.netswap.execution import bounded_steps
 from dex.saucerswap.rpc import ReadOnlyRpc, RpcError, TransportError
 from kucoin.client import KuCoin
+from kucoin.transport import Unavailable
 from metis_cli import edit
 from metis_service import MissionWorker, config, serve
 from paper_trading import PaperLedger, paper_summary
@@ -121,7 +122,7 @@ class DualPairTests(unittest.TestCase):
                     intent = route.prepare(side.upper(), quote, WALLET)
                     args = decode(ABI[method][0], intent.data[4:])
                     self.assertIn((token, METIS) if side == "buy" else (METIS, token), args)
-                    self.assertGreater(self.worker.dex_leg(symbol, quote, side, self.worker.frame[0][symbol]).observed_cost, 0)
+                    self.assertGreater(self.worker.dex_leg(symbol, quote, side).observed_cost, 0)
         with self.assertRaises(RpcError):
             self.dex.prepare("BUY", quote, WALLET)
         with self.assertRaisesRegex(RpcError, "settlement evidence"):
@@ -162,7 +163,7 @@ class DualPairTests(unittest.TestCase):
         self.relay.usdc_allowance = 0
         self.worker.refresh()
         self.worker.assess(self.stop)
-        self.assertEqual(set(self.trades()["workers"]), {"METIS"})
+        self.assertEqual(set(self.trades()["workers"]), {"METIS", "METIS/m.USDC"})
         self.relay.failing = RpcError("invalid pool metadata")
         self.worker.snapshots.clear()
         self.assertEqual(set(self.worker.quotes()), {"m.USDT"})
@@ -173,8 +174,7 @@ class DualPairTests(unittest.TestCase):
             self.worker.assess(self.stop)
         self.relay.failing = None
         self.worker.fee_policy.unlink()
-        with self.assertRaises(FileNotFoundError):
-            self.worker.assess(self.stop)
+        self.worker.assess(self.stop)
         self.assertEqual(self.trades()["trades"], 0)
 
     def test_safe_reload_four_directions_and_route_logs(self):
@@ -250,3 +250,71 @@ class DualPairTests(unittest.TestCase):
             return tuple(values)
         with patch.object(usdc, "_calls", side_effect=wrong_order):
             self.assertEqual(set(self.worker.quotes()), {"m.USDT"})
+
+    def test_multi_day_zero_real_balances_and_unavailable_private_reads(self):
+        self.relay.native = self.relay.allowance = self.relay.usdc_allowance = 0
+        edit(self.settings, "usdc.amount", "25")
+        self.worker.configure(config(self.settings)[0])
+        with patch.object(self.market, "balances", side_effect=Unavailable("private reads unavailable")), patch.object(
+                self.dex, "observe_nonce", side_effect=AssertionError("paper path read live nonce")):
+            for day in (0, 1, 2):
+                self.now = 100 + 86400 * day
+                self.worker.refresh()
+                self.worker.assess(self.stop)
+        self.assertIsNone(self.worker.observed)
+        self.assertEqual(self.trades()["trades"], 3)
+        self.assertEqual(paper_summary(self.path)["balances"]["KuCoin"]["METIS"], "0")
+        self.assertEqual(set(self.trades()["workers"]), {"METIS", "METIS/m.USDC"})
+
+    def test_receipt_gas_estimate_without_funds_and_rejection_of_stale_sample(self):
+        dex = self.worker.routes["m.USDC"]
+        quote = dex.observe_market()
+        intent = dex.prepare("BUY", quote, WALLET)
+        identity = "0x" + "11" * 32
+        self.worker.gas.path.write_text(json.dumps({"m.USDC": {"buy": [identity]}}))
+        observed = Mock(succeeded=True, target=ROUTER, block_hash=quote.block_hash,
+                        network_fee=100000 * 10**9 + 25, separate_l1_fee=25)
+        rpc = dex.rpc
+        def historical(method, *args):
+            if method == "eth_getTransactionByHash":
+                return {"hash":identity, "blockHash":quote.block_hash, "blockNumber":quote.block,
+                        "gasPrice":hex(10**9), "input":"0x" + intent.data.hex()}
+            if method == "eth_getBlockByNumber":
+                return dict(rpc(method, *args), timestamp=hex(999))
+            return rpc(method, *args)
+        with patch.object(dex, "estimate_network_fee", side_effect=RpcError("insufficient funds")), patch.object(
+                dex, "finalized_transaction", return_value=observed), patch.object(dex, "rpc", historical), patch.object(
+                dex, "wall_clock", return_value=1000):
+            fee, source, expires = self.worker.gas.estimate(dex, quote, intent, WALLET)
+            self.assertEqual(fee, 125000 * 10**9 + 987)
+            self.assertIn(identity, source)
+            self.assertLessEqual(expires, quote.expires)
+            self.worker.gas.cache.clear()
+            with patch.object(dex, "wall_clock", return_value=1000 + 8 * 86400), self.assertRaises(RpcError):
+                self.worker.gas.estimate(dex, quote, intent, WALLET)
+
+    def test_both_normal_routes_require_real_allowance_and_bound_fee(self):
+        from dex.netswap.execution import Fee, NonceEvidence, intent_hash
+        from dex_execution import NetSwapExecution
+        from execution_model import FeeValue
+
+        digest = "0x" + keccak(bytes.fromhex(self.relay.code[2:])).hex()
+        for stable, dex in self.worker.routes.items():
+            dex.deployment = Deployment(PAIR, digest, digest, digest, digest, digest, digest, digest)
+            port = Mock()
+            port.nonce_evidence.side_effect = lambda wallet, q: NonceEvidence(wallet, 1088, q.block_hash, 4, 4)
+            port.estimate.side_effect = lambda i,w,n,q: Fee(21000, 10**9, 100, 200, intent_hash(i,w,n), q.block_hash)
+            value = lambda r, *args: FeeValue(r.asset, Decimal(1), "fixture", self.now, self.now+10,
+                                               "exact", True, Decimal(1))
+            signer = Mock()
+            adapter = NetSwapExecution(dex, WALLET, port, signer, lambda *_: True, value, stable_value=value)
+            for side in ("buy", "sell"):
+                plan = adapter.plan(side, Decimal(50))
+                self.assertEqual(plan.net, 50)
+                self.assertIn(adapter.stable, plan.affected)
+            self.relay.allowance = self.relay.usdc_allowance = 0
+            with self.assertRaisesRegex(RpcError, "allowance"):
+                adapter.plan("buy", Decimal(50))
+            self.relay.allowance = self.relay.usdc_allowance = 5000 * 10**6
+            signer.assert_not_called()
+            self.assertEqual(adapter.stable.asset, stable.upper())

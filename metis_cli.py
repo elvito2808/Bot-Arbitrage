@@ -87,7 +87,7 @@ def history():
         print("Actual P&L and unresolved operations unknown. No execution journal configured.")
         return
     with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        rows = db.execute("SELECT id,state,realized FROM arb_trades WHERE worker='METIS'").fetchall()
+        rows = db.execute("SELECT id,state,realized FROM arb_trades WHERE worker IN ('METIS','METIS/m.USDC')").fetchall()
     terminal = {"COMPLETE", "FIRST_FAILED", "ABORTED"}
     exact = [Decimal(pnl) for _, state, pnl in rows if state in terminal and pnl is not None]
     print("Attributed actual net subtotal (USDT)", sum(exact, Decimal(0)))

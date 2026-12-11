@@ -71,6 +71,7 @@ class Actual:
     venue_id: str
     credits: tuple[tuple[Resource, Decimal], ...] = ()
     valuation: FeeValue | None = None
+    cash_valuation: FeeValue | None = None
 
     def __post_init__(self):
         if (self.status not in {"success", "failed", "partial"} or not re.fullmatch(r"[\w@.:+-]{1,160}", self.venue_id)
@@ -80,6 +81,11 @@ class Actual:
                 or any(not isinstance(key, Resource) for key, _ in self.debits + self.credits)):
             raise ValueError("invalid actual settlement")
 
+        if self.cash_valuation is not None:
+            rate = self.cash_valuation
+            amount = sum(value for resource, value in self.deltas if resource.asset == rate.asset)
+            if rate.quality != "exact" or amount * rate.exact_rate != self.cash:
+                raise ValueError("stable asset cash valuation does not reconcile")
         if self.extra_cost and self.valuation is None:
             raise ValueError("fee valuation evidence missing")
         if self.valuation is not None:
@@ -110,7 +116,8 @@ class Actual:
                 "extra_cost": str(self.extra_cost), "debits": [(asdict(key), str(value)) for key, value in self.debits],
                 "fees": [(asset, str(value)) for asset, value in self.fees], "venue_id": self.venue_id,
                 "credits": [(asdict(key), str(value)) for key, value in self.credits],
-                "valuation": self.valuation.record() if self.valuation else None}
+                "valuation": self.valuation.record() if self.valuation else None,
+                "cash_valuation": self.cash_valuation.record() if self.cash_valuation else None}
 
     @classmethod
     def read(cls, record):
@@ -119,7 +126,8 @@ class Actual:
                    tuple((Resource(**key), Decimal(value)) for key, value in record["debits"]),
                    tuple((asset, Decimal(value)) for asset, value in record["fees"]), record["venue_id"],
                    tuple((Resource(**key), Decimal(value)) for key, value in record["credits"]),
-                   FeeValue.read(record["valuation"]) if record["valuation"] else None)
+                   FeeValue.read(record["valuation"]) if record["valuation"] else None,
+                   FeeValue.read(record["cash_valuation"]) if record.get("cash_valuation") else None)
 
 
 @dataclass(frozen=True)

@@ -108,7 +108,7 @@ class TradeCoordinator:
         started = self.session.clock()
         first = self.dex.plan(side, policy.amount)
         second = self.market.plan("sell" if side == "buy" else "buy", policy.amount)
-        if self.worker == "METIS":
+        if self.worker in {"METIS", "METIS/m.USDC"}:
             expiry = min(started + 10, first.expires, second.expires)
             first, second = replace(first, expires=expiry), replace(second, expires=expiry)
         self._valid_plan(first, policy.amount)
@@ -190,7 +190,7 @@ class TradeCoordinator:
             finally:
                 session.balances.cancel(identity, self.worker)
             session.budgets[identity] = costs
-        if self.worker == "METIS":
+        if self.worker in {"METIS", "METIS/m.USDC"}:
             self._quoted_hedge = (identity, second)
         return self._send(journal.trade(self.worker), (), self.dex, self._joint(first, second), expiry)
 

@@ -1,6 +1,6 @@
 """Verified account fee policy and exact-net Classic FOK settlement."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 import re
 from uuid import uuid4
@@ -34,7 +34,8 @@ class AccountFees:
 class KuCoinExecution:
     name = "KuCoin"
 
-    def __init__(self, client, port, account, symbol, fees):
+    def __init__(self, client, port, account, symbol, fees, *, rate_reader=None):
+        self.rate_reader = rate_reader
         if (not isinstance(account, str) or not re.fullmatch(r"[1-9][0-9]*", account)
                 or symbol not in SYMBOLS):
             raise ValueError("verified canonical KuCoin UID and symbol required")
@@ -58,7 +59,8 @@ class KuCoinExecution:
                 or not _fresh(evidence.received, evidence.expires, client.clock())
                 or not all(flag is True for flag in (evidence.ceiling_rounding, evidence.tax_free,
                                                      evidence.discount_accounted, evidence.independently_verified))
-                or not _money(evidence.rate) or evidence.rate != client.settings.fee
+                or not _money(evidence.rate) or evidence.rate >= 1
+                or evidence.rate != (self.rate_reader(self.symbol, side) if self.rate_reader else client.settings.fee)
                 or not isinstance(evidence.policy, FeePolicy)):
             raise Unavailable("verified Classic account fee policy unavailable")
         policy = evidence.policy
@@ -71,7 +73,7 @@ class KuCoinExecution:
                 or not _fresh(valuation.observed, valuation.expires, client.clock())):
             raise Unavailable("independently evidenced KCS fee valuation unavailable")
         book, meta = client.snapshot(self.symbol), client.symbol(self.symbol)
-        quote, limit, gross, fee_bound, kcs = bounded_side(book, meta, side, net, policy, client.settings, client.clock)
+        quote, limit, gross, fee_bound, kcs = bounded_side(book, meta, side, net, policy, replace(client.settings, fee=evidence.rate), client.clock)
         buy = side == "buy"
         requirements = [Requirement(self.stable, gross, fee_bound if policy.currency == "quote" else ZERO, ZERO)
                         if buy else Requirement(self.base, quote.net_size, ZERO, ZERO)]

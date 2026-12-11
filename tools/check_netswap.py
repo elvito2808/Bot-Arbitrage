@@ -1,6 +1,9 @@
 """Owner-only read-only NetSwap diagnostic after all development stages."""
 
 import argparse
+from pathlib import Path
+from metis_paper_gas import PaperGas
+from dex.netswap.config import M_USDC
 
 from dotenv import load_dotenv
 
@@ -18,9 +21,11 @@ def main():
     modes.add_argument("--rpc-only", action="store_true", help="check chain ID without wallet or market reads")
     modes.add_argument("--transaction", help="read the canonical finalized record for an existing transaction")
     parser.add_argument("--trace-rpc", action="store_true", help="show sanitized RPC network phase timings")
+    parser.add_argument("--log-dir", type=Path, default=Path("logs"))
+    parser.add_argument("--paper-gas", type=Path, default=Path("/etc/metis-bot/paper-gas.json"))
     args = parser.parse_args()
     load_dotenv()
-    log, _ = worker_logging("METIS", level="DEBUG", chain_id=1088)
+    log, _ = worker_logging("METIS", level="DEBUG", chain_id=1088, directory=args.log_dir)
     try:
         if args.rpc_only:
             log.info("Checking Metis chain ID")
@@ -50,20 +55,21 @@ def main():
         except RpcError as error:
             log.error("Metis wallet read unavailable: %s", error)
             estimates_complete = False
-        for side in ("BUY", "SELL"):
-            log.info("%s checking route, quote and network fee", side)
-            try:
-                with read_budget(worker.dex.settings.quote_validity):
-                    quote = worker.dex.observe_market()
-                    intent = worker.dex.prepare(side, quote, worker.wallet)
-                    confirmed, pending = worker.dex.observe_nonce(worker.wallet, quote)
-                    if confirmed != pending:
-                        raise RpcError("pending transaction prevents a stable nonce estimate")
-                    total, l1 = worker.dex.estimate_network_fee(intent, quote, worker.wallet, confirmed)
-                log.info("%s swap total_estimate_wei=%d separate_l1_estimate_wei=%s", side, total, l1)
-            except RpcError as error:
-                log.error("%s swap fee estimate unavailable: %s", side, error)
-                estimates_complete = False
+        gas = PaperGas(args.paper_gas)
+        secondary = NetSwap(worker.dex.rpc, worker.dex.deployment, worker.dex.settings, stable_token=M_USDC)
+        for stable, dex in (("m.USDT", worker.dex), ("m.USDC", secondary)):
+            for side in ("BUY", "SELL"):
+                try:
+                    with read_budget(dex.settings.quote_validity):
+                        quote = dex.observe_market()
+                        intent = dex.prepare(side, quote, worker.wallet)
+                        total, source, expires = gas.estimate(dex, quote, intent, worker.wallet)
+                    log.info("%s %s amount=%s buy=%s sell=%s fee_wei=%s provenance=%s ttl_remaining=%s",
+                             stable, side, dex.settings.amount, quote.buy_price, quote.sell_price, total,
+                             source, expires - dex.clock())
+                except (RpcError, OSError, ValueError, KeyError) as error:
+                    log.error("%s %s diagnostic incomplete (%s)", stable, side, type(error).__name__)
+                    estimates_complete = False
     except RpcError as error:
         log.error("METIS diagnostic incomplete: %s", error)
         return 1

@@ -19,10 +19,11 @@ from dex.netswap.client import NetSwap
 from dex.saucerswap.rpc import RpcError, TransportError
 from execution_journal import ExecutionJournal, execution_ownership
 from balance_manager import startup_admitted
-from kucoin.client import FeePolicy
+from kucoin.client import FeePolicy, price_side
 from kucoin.transport import Unavailable
 from logging_utils import worker_logging
 from main_bot import _metis_worker, _market
+from metis_paper_gas import PaperGas
 from metis_simulation import IntegratedMetisWorker
 from network_read import read_budget
 from paper_trading import PaperLedger, read_balances
@@ -32,6 +33,8 @@ from workers import reload_values
 @dataclass(frozen=True)
 class ServiceSettings(Settings):
     usdc: Settings | None = None
+    retry_interval: int = 5
+    mode: str = "Dry-Run"
 
 
 def config(path, *, allow_held=False):
@@ -47,7 +50,7 @@ def config(path, *, allow_held=False):
     retry = raw.pop("retry_interval", 5)
     if type(retry) is not int or retry < 1:
         raise ValueError("invalid retry interval")
-    raw.pop("mode")
+    mode = raw.pop("mode")
     usdc = raw.pop("usdc", None)
     if usdc is not None and (not isinstance(usdc, dict) or usdc.keys() - {"amount", "enabled", "profit_threshold"}):
         raise ValueError("invalid usdc settings")
@@ -57,7 +60,7 @@ def config(path, *, allow_held=False):
     if usdc is not None:
         controls = {"amount": Decimal("50"), "profit_threshold": Decimal("0.15"), "enabled": True}
         second = replace(base, **(controls | reload_values(usdc)))
-    return ServiceSettings(**vars(base), usdc=second), retry
+    return ServiceSettings(**vars(base), usdc=second, retry_interval=retry, mode=mode), retry
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,8 @@ class MissionWorker(IntegratedMetisWorker):
     def __init__(self, dex, wallet, market, ledger, trades, logger, fee_policy):
         super().__init__(dex, wallet, market, logger=logger)
         self.ledger, self.trades, self.fee_policy = ledger, trades, fee_policy
+        self.gas = PaperGas(fee_policy.with_name("paper-gas.json"))
+        self.observed = None
         self.snapshots = {}
         self.refresh_lock = Lock()
         self.frame_lock = Lock()
@@ -98,31 +103,24 @@ class MissionWorker(IntegratedMetisWorker):
                 start = self.clock()
                 self.dex.connect()
                 self.market.symbol(self.symbol)
-                exchange = {k: v.available for k, v in self.market.balances(refresh=True).items()}
-                balances, available = {}, {}
-                # All route balances in this frame observe the same canonical block.
-                block, anchor = self.dex._head()
-                for stable, dex in self.routes.items():
-                    try:
-                        balance = dex.balances(self.wallet, block)
-                    except TransportError:
-                        raise
-                    except RpcError as error:
-                        self.logger.warning("%s balances unavailable: %s", stable, error)
-                        continue
-                    balances[stable] = balance
-                    available["METIS"] = Decimal(balance.native) / NATIVE_SCALE
-                    available[stable] = Decimal(balance.stable) / STABLE_SCALE
-                if self.dex._hash(block) != anchor:
-                    raise RpcError("balance block reorganized")
-                expires = start + self.dex.settings.balance_interval
-                frames = {self.venue: BalanceSnapshot(available, start, expires),
-                          "KuCoin": BalanceSnapshot(exchange, start, expires)}
+                try:
+                    with read_budget(2):
+                        exchange = self.market.balances(refresh=True)
+                        block, anchor = self.dex._head()
+                        real = {stable: dex.balances(self.wallet, block) for stable, dex in self.routes.items()}
+                        if self.dex._hash(block) != anchor:
+                            raise RpcError("balance block reorganized")
+                    if self.observed != (real, exchange):
+                        self.logger.warning("Observed real balances/allowances (diagnostic only): %s %s", real, exchange)
+                    self.observed = real, exchange
+                except (OSError, RpcError, Unavailable, ValueError):
+                    self.observed = None
+                    self.logger.warning("Real account observation unavailable; paper inventory is independent")
+                expires = self.clock() + self.dex.settings.balance_interval
+                frames = {venue: BalanceSnapshot(amounts, start, expires)
+                          for venue, amounts in self.ledger.inventory().items()}
                 with self.frame_lock:
-                    if self.frame and (balances, exchange) != (self.frame[0], self.frame[1]["KuCoin"].available):
-                        self.logger.warning("External change during Dry-Run: NetSwap %s -> %s; KuCoin %s -> %s",
-                                            self.frame[0], balances, self.frame[1]["KuCoin"].available, exchange)
-                    self.frame = balances, frames, expires
+                    self.frame = set(self.routes), frames, expires
             except Exception:
                 with self.frame_lock:
                     self.frame = None
@@ -156,15 +154,12 @@ class MissionWorker(IntegratedMetisWorker):
         self.snapshots = snapshots
         return snapshots
 
-    def dex_leg(self, stable, quote, side, balance):
+    def dex_leg(self, stable, quote, side):
         dex = self.routes[stable]
         intent = dex.prepare(side.upper(), quote, self.wallet)
-        if side == "buy" and not intent.limit <= balance.allowance <= dex.settings.allowance_cap * STABLE_SCALE:
-            raise RpcError(f"{stable} allowance outside buy limits")
-        nonce, pending = dex.observe_nonce(self.wallet, quote)
-        if nonce != pending:
-            raise RpcError("unresolved wallet nonce")
-        fee, _ = dex.estimate_network_fee(intent, quote, self.wallet, nonce)
+        if side == "buy" and intent.limit > dex.settings.allowance_cap * STABLE_SCALE:
+            raise RpcError("swap exceeds simulated allowance policy")
+        fee, provenance, fee_expiry = self.gas.estimate(dex, quote, intent, self.wallet)
         native = Decimal(fee) / NATIVE_SCALE
         if native > dex.settings.fee_cap:
             raise RpcError("Metis network fee estimate exceeds configured cap")
@@ -176,8 +171,8 @@ class MissionWorker(IntegratedMetisWorker):
         gross = Decimal(quote.buy if side == "buy" else quote.sell) / STABLE_SCALE
         return Leg(self.venue, self.base, stable, side, amount, amount, gross, limit,
                    Decimal(quote.stable_fee(fee)) / STABLE_SCALE, ZERO, None, None, required,
-                   "NetSwap router", quote.received, quote.expires, Evidence.INDICATIVE,
-                   notes=("Dry-Run observed network fee estimate",), embedded=("pool fee and price impact",),
+                   "NetSwap router", quote.received, min(quote.expires, fee_expiry), Evidence.INDICATIVE,
+                   notes=(provenance, "simulated swap allowance and nonce",), embedded=("pool fee and price impact",),
                    source_timestamp=quote.block_hash, bound_available=False, asset_costs=(("METIS", native),))
 
     def market_leg(self, snap, side, amount):
@@ -211,11 +206,28 @@ class MissionWorker(IntegratedMetisWorker):
             dex = self.routes[stable]
             for side, other in (("buy", "sell"), ("sell", "buy")):
                 try:
-                    leg = self.dex_leg(stable, snap.dex, side, frame[0][stable])
+                    try:
+                        gross_book = price_side(snap.book, snap.metadata, other, dex.settings.amount,
+                                                FeePolicy("quote"), ZERO, self.clock())
+                    except Unavailable as error:
+                        self.logger.warning("METIS/%s %s exact-size depth unavailable: %s", stable, side, error)
+                        continue
+                    self.logger.info("Paper quote METIS/%s %s size=%s DEX buy/sell=%s/%s "
+                                     "KuCoin depth gross=%s before fees", stable, side, dex.settings.amount,
+                                     snap.dex.buy_price, snap.dex.sell_price, gross_book.gross)
                     key = (other, dex.settings.amount)
                     if key not in market_legs:
-                        market_legs[key] = self.market_leg(snap, other, dex.settings.amount)
+                        try:
+                            market_legs[key] = self.market_leg(snap, other, dex.settings.amount)
+                        except (Unavailable, FileNotFoundError) as error:
+                            self.logger.warning("Account fee evidence unavailable for %s: %s", other, type(error).__name__)
+                            market_legs[key] = None
                     market = market_legs[key]
+                    if market is None:
+                        continue
+                    self.logger.info("Exact-volume KuCoin %s amount=%s gross=%s fee=%s", other, market.target,
+                                     market.gross, market.observed_cost)
+                    leg = self.dex_leg(stable, snap.dex, side)
                     buy, sell = (leg, market) if side == "buy" else (market, leg)
                     if self.clock() >= min(buy.expires, sell.expires):
                         continue
@@ -308,8 +320,11 @@ def reconciled_history(manifest):
     return journal
 
 
-def serve(settings_path, state, stop):
-    settings, retry = config(settings_path)
+def serve(settings_path, state, stop, *, ownership=lambda: False, site_factory=None):
+    settings, retry = config(settings_path, allow_held=True)
+    if settings.mode == "Normal":
+        from metis_normal import serve_normal
+        return serve_normal(settings_path, settings, state, stop, ownership, site_factory=site_factory)
     manifest = settings_path.with_name("journals.json")
     if manifest.exists():
         reconciled_history(manifest)
@@ -372,8 +387,8 @@ def main():
     stop = Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    with service_ownership(options.state), execution_ownership():
-        serve(options.config, options.state, stop)
+    with service_ownership(options.state), execution_ownership() as ownership:
+        serve(options.config, options.state, stop, ownership=ownership)
 
 
 if __name__ == "__main__":

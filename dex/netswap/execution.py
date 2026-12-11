@@ -82,8 +82,8 @@ def verified_nonce(port, wallet, quote):
 
 
 def bounded_steps(dex, side, quote, wallet, balances, estimate, nonce):
-    if quote.stable_token != M_USDT:
-        raise RpcError("m.USDC execution unavailable pending route-specific settlement evidence")
+    if quote.stable_token != M_USDT and (dex.deployment is None or dex.deployment.usdc_pair_hash is None):
+        raise RpcError("m.USDC execution requires route-specific deployment and settlement evidence")
     intent = dex.prepare(side, quote, wallet)
     if type(nonce) is not int or not 0 <= nonce < 2**64 - 2:
         raise RpcError("invalid native nonce")
@@ -104,6 +104,8 @@ def bounded_steps(dex, side, quote, wallet, balances, estimate, nonce):
 
 
 def plan_trade(dex, side, quote, wallet, balances, market, estimate, nonce, *, prior_fees=0):
+    if quote.stable_token != M_USDT:
+        raise RpcError("secondary route requires the integrated settlement coordinator")
     steps, maximum = bounded_steps(dex, side, quote, wallet, balances, estimate, nonce)
     intent = steps[-1][0]
     if (not isinstance(market, MarketQuote) or market.hbar_units != quote.amount

@@ -60,6 +60,12 @@ class PaperLedger:
                         inventory["NetSwap"]["m.USDC"] = str(balances["NetSwap"]["m.USDC"])
                         db.execute(f"UPDATE {table} SET balances=? WHERE id=1", (json.dumps(inventory),))
 
+    def inventory(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            raw, = db.execute("SELECT balances FROM paper_inventory WHERE id=1").fetchone()
+        return {venue: {asset: Decimal(value) for asset, value in balances.items()}
+                for venue, balances in json.loads(raw).items()}
+
     @staticmethod
     def _apply(inventory, leg):
         balance = inventory[leg.venue]
@@ -108,7 +114,10 @@ class PaperLedger:
             if not admitted():
                 return "blocked"
             stamp = datetime.now(timezone.utc)
+            # SQLite row order is the simulated nonce sequence across both routes.
+            simulated_nonce, = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM paper_trades").fetchone()
             detail = {
+                "simulated_nonce": simulated_nonce, "settlement": "atomic hypothetical two-leg fill",
                 "time": stamp.isoformat(), "direction": direction, "volume": str(buy.target),
                 "balance_reset": reset,
                 "legs": [{"venue": leg.venue, "side": leg.side, "gross": leg.gross,

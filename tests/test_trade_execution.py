@@ -142,6 +142,40 @@ class TradeTest(unittest.TestCase):
                 self.assertEqual(len(market.plans), 2 if expired else 1)
                 self.assertEqual(bot.cycle(self.policy), "COMPLETE")
 
+    def test_normal_worker_routes_through_shared_journal_and_drains(self):
+        from metis_normal import NormalWorker
+        from metis_service import ServiceSettings
+        from dex.netswap.config import M_USDT, Settings
+
+        primary, secondary = (Venue("NetSwap", "METIS", self.events, self.clock) for _ in range(2))
+        primary.prices["buy"] = D("-103")
+        primary.prices["sell"] = D("98")
+        secondary.results = self.outcomes(("-100", ".1"))
+        market = Venue("KuCoin", "METIS", self.events, self.clock)
+        market.results = self.outcomes(("101", ".1"))
+        for venue in (primary, secondary, market):
+            venue.ledger = self.ledger
+            venue.available = lambda: dict.fromkeys((market.resource, market.quote_resource), D(100000))
+        secondary.available = lambda: dict.fromkeys((secondary.resource, secondary.quote_resource), D(100000))
+        site = Mock(settlement=self.ledger)
+        base = Mock()
+        base.dex.stable_token = M_USDT
+        stop = Event()
+        settings = ServiceSettings(amount=D(1), usdc=Settings(amount=D(1)), mode="Normal")
+        with patch("metis_normal.ClassicOrderPort"), patch("metis_normal.KuCoinExecution", return_value=market), patch(
+                "metis_normal.NetSwapExecution", side_effect=[primary, secondary]):
+            worker = NormalWorker(base, Mock(), settings, self.session, site, Mock(), stop)
+        self.assertEqual(worker.tick(), "PENDING")
+        self.assertIsNotNone(self.journal.trade("METIS/m.USDC"))
+        self.assertEqual((len(primary.sent), len(secondary.sent)), (0, 1))
+        stop.set()
+        self.assertEqual(worker.tick(draining=True), "PENDING")
+        worker.tick(draining=True)
+        self.assertFalse(self.journal.open())
+        self.assertEqual(len(market.sent), 1)
+        worker.tick(draining=True)
+        self.assertEqual(len(secondary.sent), 1)
+
     def test_all_directions_dex_first_and_actual_pnl(self):
         for venue, worker in (("SaucerSwap", "HBAR"), ("NetSwap", "METIS")):
             for side in ("buy", "sell"):

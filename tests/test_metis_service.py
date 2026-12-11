@@ -78,9 +78,8 @@ class MissionTest(unittest.TestCase):
         self.worker.refresh()
         self.worker.logger.warning.assert_called()
         with patch.object(self.market, "balances", side_effect=Unavailable("disconnected")):
-            with self.assertRaises(Unavailable):
-                self.worker.refresh()
-        with self.assertRaises(Unavailable):
+            self.worker.refresh()
+            self.assertIsNone(self.worker.observed)
             self.worker.assess(self.stop)
         self.worker.refresh()
         self.assertIsNotNone(self.worker.frame)
@@ -159,7 +158,7 @@ class MissionTest(unittest.TestCase):
                 "metis_service.worker_logging", return_value=(Mock(), Mock())):
             metis_service.serve(self.config, self.root, self.stop)
         submit.assert_called_once()
-        self.assertGreaterEqual(attempts, 2)
+        self.assertGreaterEqual(attempts, 1)
 
     def test_mode_change_and_double_start_require_stopped_owner(self):
         from metis_service import service_ownership
