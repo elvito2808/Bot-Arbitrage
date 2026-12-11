@@ -22,14 +22,24 @@ def edit(path, field, value, *, mode_change=False):
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         raw = json.loads(path.read_text())
-        if field in {"interval", "retry_interval", "balance_interval", "second_leg_retries"}:
+        target = raw
+        if field.startswith("usdc."):
+            field = field.removeprefix("usdc.")
+            if field not in {"amount", "profit_threshold", "enabled"}:
+                raise ValueError("unsupported m.USDC setting")
+            target = raw.setdefault("usdc", {"enabled": False})
+        if field == "enabled":
+            if value.lower() not in {"true", "false"}:
+                raise ValueError("enabled must be true or false")
+            value = value.lower() == "true"
+        elif field in {"interval", "retry_interval", "balance_interval", "second_leg_retries"}:
             value = int(value)
         elif field == "mode" and mode_change:
             if value not in {"Normal", "Dry-Run"}:
                 raise ValueError("invalid mode")
         elif field not in {"amount", "profit_threshold", "max_loss"}:
             raise ValueError("unsupported setting")
-        raw[field] = value
+        target[field] = value
         stat = path.stat()
         with NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
             candidate = Path(tmp.name)
@@ -68,6 +78,9 @@ def history():
     data = paper_summary(STATE / "paper.sqlite3")
     daily = data["daily_utc"].values() if data else ()
     print("Hypothetical net since first session (USDT)", sum((r["pnl_usdt"] for r in daily), Decimal(0)))
+    for worker, label in (("METIS", "METIS/m.USDT"), ("METIS/m.USDC", "METIS/m.USDC")):
+        total = sum((row["workers"][worker]["pnl_usdt"] for row in daily if worker in row["workers"]), Decimal(0))
+        print(label, "hypothetical net (USDT, stablecoins valued 1:1)", total)
     manifest = CONFIG.with_name("journals.json")
     path = json.loads(manifest.read_text())["kucoin"] if manifest.is_file() else None
     if not path:
@@ -102,7 +115,7 @@ def menu():
                 print("HBAR disabled")
             elif worker and choice == "5":
                 print(CONFIG.read_text())
-                edit(CONFIG, input("Setting: "), input("Value: "))
+                edit(CONFIG, input("Setting (amount, enabled, profit_threshold; prefix usdc. for m.USDC): "), input("Value: "))
             elif worker and choice == "6":
                 select_mode()
             elif worker and choice in {"7", "8", "9"}:

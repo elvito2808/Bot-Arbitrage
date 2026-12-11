@@ -311,6 +311,10 @@ class KuCoin:
             self._books = {key: book for key, book in self._books.items() if book.source == "REST"}
             return self._epoch
 
+    def current_book(self, symbol, book):
+        with self._lock:
+            return self._books.get(symbol) is book and self.clock() < book.expires
+
     def snapshot(self, symbol):
         if symbol not in SYMBOLS:
             raise Unavailable("unknown KuCoin symbol")

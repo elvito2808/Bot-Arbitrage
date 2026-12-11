@@ -98,12 +98,12 @@ class MissionTest(unittest.TestCase):
     def test_snapshot_reuse_expiry_and_exact_volume(self):
         self.dex.settings = replace(self.dex.settings, quote_validity=10)
         self.market.settings = replace(self.market.settings, freshness=10)
-        first = self.worker.quotes()
+        first = self.worker.quotes()["m.USDT"]
         self.now += 9
-        self.assertIs(self.worker.quotes(), first)
+        self.assertIs(self.worker.quotes()["m.USDT"], first)
         self.now += 1
-        self.assertIsNot(self.worker.quotes(), first)
-        self.assertEqual(self.worker.quotes().dex.amount, 50 * 10**18)
+        self.assertIsNot(self.worker.quotes()["m.USDT"], first)
+        self.assertEqual(self.worker.quotes()["m.USDT"].dex.amount, 50 * 10**18)
 
     def test_owner_defaults_atomic_edit_and_boot_gate(self):
         settings, retry = metis_service.config(self.config)

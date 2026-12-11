@@ -6,5 +6,11 @@
   "retry_interval": 5,
   "balance_interval": 30,
   "max_loss": "0.15",
-  "second_leg_retries": 3
+  "second_leg_retries": 3,
+  "enabled": true,
+  "usdc": {
+    "enabled": true,
+    "amount": "50",
+    "profit_threshold": "0.15"
+  }
 }

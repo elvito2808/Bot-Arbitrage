@@ -363,3 +363,11 @@ Normal غیرفعال است. ارائه‌دهندگان واقعی شواهد 
 توسعه باقی می‌ماند. [گزارش اصلاحیهٔ مرحلهٔ ۸](project/evidence/execution/ARB-EXEC-CORR-001.md)
 
 [گزارش وضعیت FINAL-INTEGRATION-001](project/evidence/FINAL-INTEGRATION-001.md)
+
+## METIS dual-pair Dry-Run service
+
+The production-development Dry-Run entry point is `python -m metis_service`, under the existing metis-bot systemd unit. Use `python -m metis_cli` for local controls. The legacy Simulation commands use a separate pricing and reporting path. Use the service for dual-pair verification.
+
+Copy the pair controls from [examples/metis-service.json](examples/metis-service.json). Top-level `enabled`, `amount` and `profit_threshold` control METIS/m.USDT. The same fields under `usdc` control METIS/m.USDC. An existing service file without `usdc` keeps its single-pair behavior. Menu 5 → 5 accepts fields such as `usdc.amount` and `usdc.enabled`. Set each starting paper balance independently under NetSwap in [examples/paper-balances.json](examples/paper-balances.json). Both routes share wallet METIS and the KuCoin Classic inventory. An optional deployment manifest needs both `usdc_pair_hash` and `usdc_token_hash` to admit the second route when pinning is enabled.
+
+A cycle uses one METIS-USDT book, evaluates exact configured sizes and ranks eligible directions by estimated **post-gas** profit. Reports value the stablecoins at 1:1 for simulation. Menu 5 → 10 shows historical hypothetical results by pair. Prior METIS paper trades belong to m.USDT. The existing Normal hold applies to both routes. [Migration, evidence and owner verification procedure](project/evidence/METIS-DUAL-PAIR-CORR-001.md)

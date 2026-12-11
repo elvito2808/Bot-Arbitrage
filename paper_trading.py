@@ -24,7 +24,7 @@ def read_balances(path):
         balances = {}
         for venue, required in ASSETS.items():
             amounts = raw[venue]
-            allowed = required | ({"KCS"} if venue == "KuCoin" else set())
+            allowed = required | {"KuCoin": {"KCS"}, "NetSwap": {"m.USDC"}}.get(venue, set())
             if not required <= amounts.keys() <= allowed:
                 raise ValueError
             converted = {asset: Decimal(value) for asset, value in amounts.items()
@@ -52,6 +52,14 @@ class PaperLedger:
             db.execute(f"{insert} INTO paper_inventory VALUES (1, ?)", (initial,))
             db.execute(f"{insert} INTO paper_initial_inventory VALUES (1, ?)", (initial,))
 
+            if not new_session and "m.USDC" in balances.get("NetSwap", {}):
+                for table in ("paper_inventory", "paper_initial_inventory"):
+                    raw, = db.execute(f"SELECT balances FROM {table} WHERE id=1").fetchone()
+                    inventory = json.loads(raw)
+                    if "m.USDC" not in inventory["NetSwap"]:
+                        inventory["NetSwap"]["m.USDC"] = str(balances["NetSwap"]["m.USDC"])
+                        db.execute(f"UPDATE {table} SET balances=? WHERE id=1", (json.dumps(inventory),))
+
     @staticmethod
     def _apply(inventory, leg):
         balance = inventory[leg.venue]
@@ -68,7 +76,7 @@ class PaperLedger:
             balance[asset] = balance.get(asset, ZERO) + delta
         return True
 
-    def trade(self, worker, direction, buy, sell, result, threshold, clock, *, admitted=lambda: True):
+    def trade(self, worker, direction, buy, sell, result, threshold, clock, *, admitted=lambda: True, allow_reset=True):
         pnl = result.estimated_profit if result.estimated_profit is not None else result.profit
         if (pnl is None or pnl <= threshold or buy is None or sell is None
                 or buy.asset_costs is None or sell.asset_costs is None
@@ -87,7 +95,7 @@ class PaperLedger:
             raw, = db.execute("SELECT balances FROM paper_inventory WHERE id = 1").fetchone()
             inventory = self._fill(raw, (dex, cex))
             reset = None
-            if inventory is None and self.reset_on_shortfall:
+            if inventory is None and self.reset_on_shortfall and allow_reset:
                 initial, = db.execute("SELECT balances FROM paper_initial_inventory WHERE id = 1").fetchone()
                 inventory = self._fill(initial, (dex, cex))
                 if inventory is not None:

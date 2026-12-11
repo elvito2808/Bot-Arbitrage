@@ -18,7 +18,7 @@ from dex.saucerswap.evidence import runtime_hash
 from dex.saucerswap.rpc import ReadOnlyRpc, RpcError, quantity, rpc_reads
 
 from .config import (
-    CHAIN_ID, FACTORY, GAS_PRICE_ORACLE, METIS, M_USDT, NATIVE_SCALE,
+    CHAIN_ID, FACTORY, GAS_PRICE_ORACLE, METIS, M_USDT, M_USDC, USDC_PAIR, NATIVE_SCALE,
     PAIR, ROUTER, SHANGHAI_BLOCK, STABLE_SCALE, Settings, native_units,
 )
 
@@ -74,6 +74,7 @@ class Quote:
     block_hash: str
     received: float
     expires: float
+    stable_token: str = M_USDT
 
     def stable_fee(self, wei):
         return ceil_div(wei * self.stable_reserve, self.native_reserve)
@@ -111,7 +112,10 @@ class Intent:
 
 class NetSwap:
     def __init__(self, rpc: ReadOnlyRpc, deployment, settings=Settings(), *,
-                 clock=monotonic, wall_clock=time, logger=None):
+                 clock=monotonic, wall_clock=time, logger=None, stable_token=M_USDT):
+        if stable_token not in (M_USDT, M_USDC):
+            raise ValueError("unsupported route")
+        self.stable_token = stable_token
         self.rpc, self.deployment, self.settings = rpc, deployment, settings
         self.clock, self.wall_clock, self.logger = clock, wall_clock, logger
 
@@ -166,8 +170,8 @@ class NetSwap:
         block, block_hash = self._head() if block is None else (block, self._hash(block))
         native, stable, allowance = rpc_reads(self.rpc, (
             ("eth_getBalance", account, block),
-            ("eth_call", {"to": M_USDT, "data": "0x" + calldata("balanceOf", account).hex()}, block),
-            ("eth_call", {"to": M_USDT, "data": "0x" + calldata("allowance", account, ROUTER).hex()}, block),
+            ("eth_call", {"to": self.stable_token, "data": "0x" + calldata("balanceOf", account).hex()}, block),
+            ("eth_call", {"to": self.stable_token, "data": "0x" + calldata("allowance", account, ROUTER).hex()}, block),
         ))
         balances = Balances(quantity(native), self._decode("balanceOf", stable), self._decode("allowance", allowance))
         if self._hash(block) != block_hash:
@@ -177,6 +181,12 @@ class NetSwap:
     def quote(self):
         if not self.settings.enabled or self.deployment is None:
             raise RpcError("Worker disabled or independent NetSwap deployment evidence missing")
+        if self.stable_token == M_USDC:
+            if self.deployment.usdc_pair_hash is None:
+                raise RpcError("independent m.USDC deployment evidence missing")
+            return self._route_quote(USDC_PAIR, ((ROUTER, self.deployment.router_hash),
+                (FACTORY, self.deployment.factory_hash), (METIS, self.deployment.metis_hash),
+                (M_USDC, self.deployment.usdc_token_hash), (USDC_PAIR, self.deployment.usdc_pair_hash)))
         return self._route_quote(self.deployment.pair, self.deployment.contracts())
 
     def observe_market(self):
@@ -185,10 +195,13 @@ class NetSwap:
             return self.quote()
         if not self.settings.enabled:
             raise RpcError("Worker disabled")
-        return self._route_quote(PAIR, tuple((target, None) for target in (ROUTER, FACTORY, PAIR, METIS, M_USDT)))
+        pair = USDC_PAIR if self.stable_token == M_USDC else PAIR
+        return self._route_quote(pair, tuple((target, None) for target in (ROUTER, FACTORY, pair, METIS, self.stable_token)))
 
     def pool_quote(self):
         """Price the configured Simulation pool from its current reserves."""
+        if self.stable_token == M_USDC:
+            return self.observe_market()
         reserve0, reserve1, _ = self._call(PAIR, "latest", "getReserves")
         native, stable = (reserve0, reserve1) if int(METIS, 16) < int(M_USDT, 16) else (reserve1, reserve0)
         amount = native_units(self.settings.amount)
@@ -218,13 +231,13 @@ class NetSwap:
             if expected is not None and observed != expected:
                 raise RpcError("NetSwap deployed code mismatch")
         factory, native_token, pair_address, pair_factory, token0, token1, scale0, scale1, reserves, fee = self._calls(
-            block, ((ROUTER, "factory"), (ROUTER, "Metis"), (FACTORY, "getPair", METIS, M_USDT),
+            block, ((ROUTER, "factory"), (ROUTER, "Metis"), (FACTORY, "getPair", METIS, self.stable_token),
                     (pair, "factory"), (pair, "token0"), (pair, "token1"), (METIS, "decimals"),
-                    (M_USDT, "decimals"), (pair, "getReserves"), (FACTORY, "feeRate"))
+                    (self.stable_token, "decimals"), (pair, "getReserves"), (FACTORY, "feeRate"))
         )
         if (factory, native_token, pair_address, pair_factory) != (FACTORY, METIS, pair, FACTORY):
             raise RpcError("unexpected Router, native endpoint, Factory or pair")
-        if {token0, token1} != {METIS, M_USDT}:
+        if [token0, token1] != sorted((METIS, self.stable_token)):
             raise RpcError("unexpected pair tokens")
         if (scale0, scale1) != (18, 6):
             raise RpcError("unexpected token decimals")
@@ -239,16 +252,16 @@ class NetSwap:
         if not sell or buy + stable >= 2**112:
             raise RpcError("invalid NetSwap reserve quote")
         router_buy, router_sell = self._calls(block, (
-            (ROUTER, "getAmountsIn", amount, [M_USDT, METIS]),
-            (ROUTER, "getAmountsOut", amount, [METIS, M_USDT]),
+            (ROUTER, "getAmountsIn", amount, [self.stable_token, METIS]),
+            (ROUTER, "getAmountsOut", amount, [METIS, self.stable_token]),
         ))
         if router_buy != (buy, amount) or router_sell != (amount, sell):
             raise RpcError("Router quotes do not match exact-volume reserve math")
-        result = Quote(amount, buy, sell, native, stable, fee, block, block_hash, self.clock(), expires)
+        result = Quote(amount, buy, sell, native, stable, fee, block, block_hash, self.clock(), expires, self.stable_token)
         self.require_current(result)
         if self.logger:
-            self.logger.info("METIS volume %s; buy %s, sell %s m.USDT/METIS",
-                             self.settings.amount, result.buy_price, result.sell_price)
+            self.logger.info("METIS volume %s; buy %s, sell %s stable/METIS token=%s",
+                             self.settings.amount, result.buy_price, result.sell_price, self.stable_token)
             self.logger.debug("block=%s buy=%d sell=%d reserves=%d/%d fee=%d/1000",
                               block, buy, sell, native, stable, fee)
         return result
@@ -352,17 +365,17 @@ class NetSwap:
         return self._prepare_intent(side, quote, account, slippage_bps=PAPER_SLIPPAGE_BPS)
 
     def _prepare_intent(self, side, quote, account, *, slippage_bps=None):
-        if not self.settings.enabled or quote.amount != native_units(self.settings.amount):
+        if quote.stable_token != self.stable_token or not self.settings.enabled or quote.amount != native_units(self.settings.amount):
             raise RpcError("quote no longer matches Worker settings")
         expiry = int(self.wall_clock()) + self.settings.deadline
         account = address(account)
         bps = self.settings.slippage_bps if slippage_bps is None else slippage_bps
         if side == "BUY":
             limit = quote.buy * (10000 + bps) // 10000
-            data = calldata("swapTokensForExactMetis", quote.amount, limit, [M_USDT, METIS], account, expiry)
+            data = calldata("swapTokensForExactMetis", quote.amount, limit, [self.stable_token, METIS], account, expiry)
             return Intent("BUY", ROUTER, data, 0, limit, expiry)
         if side == "SELL":
             limit = ceil_div(quote.sell * (10000 - bps), 10000)
-            data = calldata("swapExactMetisForTokens", limit, [METIS, M_USDT], account, expiry)
+            data = calldata("swapExactMetisForTokens", limit, [METIS, self.stable_token], account, expiry)
             return Intent("SELL", ROUTER, data, quote.amount, limit, expiry)
         raise ValueError("invalid swap direction")

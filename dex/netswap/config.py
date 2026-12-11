@@ -15,6 +15,8 @@ METIS = "0xdeaddeaddeaddeaddeaddeaddeaddeaddead0000"
 M_USDT = "0xbb06dca3ae6887fabf931640f67cab3e3a16f4dc"
 # CREATE2 with the pair init-code hash published in NetSwapRouter.sol.
 PAIR = "0x3d60afecf67e6ba950b499137a72478b2ca7c5a1"
+M_USDC = "0xea32a96608495e54156ae48931a7c20f0dcc1a21"
+USDC_PAIR = "0x5ae3ee7fbb3cb28c17e7adc3a6ae605ae2465091"
 GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000f"
 SHANGHAI_BLOCK = 18_118_000
 
@@ -62,11 +64,17 @@ class Deployment:
     pair_hash: str
     metis_hash: str
     stable_hash: str
+    usdc_pair_hash: str | None = None
+    usdc_token_hash: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "pair", address(self.pair))
         if self.pair in {ROUTER, FACTORY, METIS, M_USDT, "0x" + "0" * 40}:
             raise ValueError("invalid fixed-pair address")
+        extra = (self.usdc_pair_hash, self.usdc_token_hash)
+        if any(value is not None for value in extra) and not all(
+                isinstance(value, str) and re.fullmatch(r"0x[0-9a-f]{64}", value) for value in extra):
+            raise ValueError("both m.USDC runtime hashes are required")
         if any(not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-f]{64}", value)
                for _, value in self.contracts()):
             raise ValueError("independent deployment runtime hashes are required")

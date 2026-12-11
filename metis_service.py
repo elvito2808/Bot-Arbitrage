@@ -14,8 +14,9 @@ from threading import Event, Lock, Thread
 from time import time
 
 from arbitrage import BalanceSnapshot, Evidence, Leg, ZERO, evaluate
-from dex.netswap.config import Settings, NATIVE_SCALE, STABLE_SCALE
-from dex.saucerswap.rpc import RpcError
+from dex.netswap.config import M_USDC, Settings, NATIVE_SCALE, STABLE_SCALE
+from dex.netswap.client import NetSwap
+from dex.saucerswap.rpc import RpcError, TransportError
 from execution_journal import ExecutionJournal, execution_ownership
 from balance_manager import startup_admitted
 from kucoin.client import FeePolicy
@@ -28,6 +29,11 @@ from paper_trading import PaperLedger, read_balances
 from workers import reload_values
 
 
+@dataclass(frozen=True)
+class ServiceSettings(Settings):
+    usdc: Settings | None = None
+
+
 def config(path, *, allow_held=False):
     raw = json.loads(path.read_text())
     if not isinstance(raw, dict):
@@ -35,15 +41,23 @@ def config(path, *, allow_held=False):
     if raw.get("mode") != "Dry-Run" and not (allow_held and raw.get("mode") == "Normal"):
         raise ValueError("Normal on hold pending reconciliation, provider evidence and authorization")
     allowed = {"mode", "amount", "interval", "retry_interval", "balance_interval", "profit_threshold",
-               "max_loss", "second_leg_retries"}
+               "max_loss", "second_leg_retries", "enabled", "usdc"}
     if raw.keys() - allowed:
         raise ValueError("unknown service setting")
     retry = raw.pop("retry_interval", 5)
     if type(retry) is not int or retry < 1:
         raise ValueError("invalid retry interval")
     raw.pop("mode")
+    usdc = raw.pop("usdc", None)
+    if usdc is not None and (not isinstance(usdc, dict) or usdc.keys() - {"amount", "enabled", "profit_threshold"}):
+        raise ValueError("invalid usdc settings")
     values = {"interval": 5, "balance_interval": 30, **reload_values(raw)}
-    return Settings(quote_validity=10, **values), retry
+    base = Settings(quote_validity=10, **values)
+    second = None
+    if usdc is not None:
+        controls = {"amount": Decimal("50"), "profit_threshold": Decimal("0.15"), "enabled": True}
+        second = replace(base, **(controls | reload_values(usdc)))
+    return ServiceSettings(**vars(base), usdc=second), retry
 
 
 @dataclass(frozen=True)
@@ -58,10 +72,25 @@ class MissionWorker(IntegratedMetisWorker):
     def __init__(self, dex, wallet, market, ledger, trades, logger, fee_policy):
         super().__init__(dex, wallet, market, logger=logger)
         self.ledger, self.trades, self.fee_policy = ledger, trades, fee_policy
-        self.snapshot = None
+        self.snapshots = {}
         self.refresh_lock = Lock()
         self.frame_lock = Lock()
         self.frame = None
+
+        self.configure(dex.settings)
+
+    def configure(self, settings):
+        with self.refresh_lock:
+            self.dex.settings = settings
+            routes = {"m.USDT": self.dex} if settings.enabled else {}
+            second = getattr(settings, "usdc", None)
+            if second and second.enabled:
+                routes["m.USDC"] = NetSwap(self.dex.rpc, self.dex.deployment, second, clock=self.clock,
+                                          wall_clock=self.dex.wall_clock, logger=self.logger, stable_token=M_USDC)
+            self.routes = routes
+            self.snapshots.clear()
+            with self.frame_lock:
+                self.frame = None
 
     def refresh(self):
         with self.refresh_lock:
@@ -69,62 +98,89 @@ class MissionWorker(IntegratedMetisWorker):
                 start = self.clock()
                 self.dex.connect()
                 self.market.symbol(self.symbol)
-                balance = self.dex.balances(self.wallet)
                 exchange = {k: v.available for k, v in self.market.balances(refresh=True).items()}
+                balances, available = {}, {}
+                # All route balances in this frame observe the same canonical block.
+                block, anchor = self.dex._head()
+                for stable, dex in self.routes.items():
+                    try:
+                        balance = dex.balances(self.wallet, block)
+                    except TransportError:
+                        raise
+                    except RpcError as error:
+                        self.logger.warning("%s balances unavailable: %s", stable, error)
+                        continue
+                    balances[stable] = balance
+                    available["METIS"] = Decimal(balance.native) / NATIVE_SCALE
+                    available[stable] = Decimal(balance.stable) / STABLE_SCALE
+                if self.dex._hash(block) != anchor:
+                    raise RpcError("balance block reorganized")
                 expires = start + self.dex.settings.balance_interval
-                frames = {self.venue: BalanceSnapshot({"METIS": Decimal(balance.native) / NATIVE_SCALE,
-                          "m.USDT": Decimal(balance.stable) / STABLE_SCALE}, start, expires),
+                frames = {self.venue: BalanceSnapshot(available, start, expires),
                           "KuCoin": BalanceSnapshot(exchange, start, expires)}
                 with self.frame_lock:
-                    if self.frame and (balance, exchange) != (self.frame[0], self.frame[1]["KuCoin"].available):
+                    if self.frame and (balances, exchange) != (self.frame[0], self.frame[1]["KuCoin"].available):
                         self.logger.warning("External change during Dry-Run: NetSwap %s -> %s; KuCoin %s -> %s",
-                                            self.frame[0], balance, self.frame[1]["KuCoin"].available, exchange)
-                    self.frame = balance, frames, expires
+                                            self.frame[0], balances, self.frame[1]["KuCoin"].available, exchange)
+                    self.frame = balances, frames, expires
             except Exception:
                 with self.frame_lock:
                     self.frame = None
                 raise
 
     def quotes(self):
-        now = self.clock()
-        cached = self.snapshot
-        if cached and now < cached.expires and self.market.snapshot(self.symbol) is cached.book:
-            self.dex.require_current(cached.dex)
-            return cached
-        quote = self.dex.observe_market()
+        observed = {}
+        for stable, dex in self.routes.items():
+            try:
+                cached = self.snapshots.get(stable)
+                quote = cached.dex if cached and self.clock() < cached.expires else dex.observe_market()
+                dex.require_current(quote)
+                observed[stable] = quote
+            except TransportError:
+                raise
+            except RpcError as error:
+                self.logger.warning("%s buy/sell unavailable: %s", stable, error)
+        if not observed:
+            self.snapshots = {}
+            return {}
         metadata = self.market.symbol(self.symbol)
         book = self.market.snapshot(self.symbol)
-        self.dex.require_current(quote)
-        expires = min(quote.expires, book.expires, now + 10)
-        if self.clock() >= expires:
-            raise RpcError("paired quote expired")
-        self.snapshot = Snapshot(quote, book, metadata, expires)
-        return self.snapshot
+        snapshots = {}
+        for stable, quote in observed.items():
+            expires = min(quote.expires, book.expires)
+            if self.clock() >= expires:
+                continue
+            cached = self.snapshots.get(stable)
+            snapshots[stable] = (cached if cached and cached.dex is quote and cached.book is book
+                                 else Snapshot(quote, book, metadata, expires))
+        self.snapshots = snapshots
+        return snapshots
 
-    def dex_leg(self, quote, side, balance):
-        intent = self.dex.prepare(side.upper(), quote, self.wallet)
-        if side == "buy" and not intent.limit <= balance.allowance <= self.dex.settings.allowance_cap * STABLE_SCALE:
-            raise RpcError("m.USDT allowance outside buy limits")
-        nonce, pending = self.dex.observe_nonce(self.wallet, quote)
+    def dex_leg(self, stable, quote, side, balance):
+        dex = self.routes[stable]
+        intent = dex.prepare(side.upper(), quote, self.wallet)
+        if side == "buy" and not intent.limit <= balance.allowance <= dex.settings.allowance_cap * STABLE_SCALE:
+            raise RpcError(f"{stable} allowance outside buy limits")
+        nonce, pending = dex.observe_nonce(self.wallet, quote)
         if nonce != pending:
             raise RpcError("unresolved wallet nonce")
-        fee, _ = self.dex.estimate_network_fee(intent, quote, self.wallet, nonce)
+        fee, _ = dex.estimate_network_fee(intent, quote, self.wallet, nonce)
         native = Decimal(fee) / NATIVE_SCALE
-        if native > self.dex.settings.fee_cap:
+        if native > dex.settings.fee_cap:
             raise RpcError("Metis network fee estimate exceeds configured cap")
-        required = (("METIS", self.dex.settings.reserve + native + Decimal(intent.value) / NATIVE_SCALE),)
+        required = (("METIS", dex.settings.reserve + native + Decimal(intent.value) / NATIVE_SCALE),)
         limit = Decimal(intent.limit) / STABLE_SCALE
         if side == "buy":
-            required += (("m.USDT", limit),)
+            required += ((stable, limit),)
         amount = self._amount(quote)
         gross = Decimal(quote.buy if side == "buy" else quote.sell) / STABLE_SCALE
-        return Leg(self.venue, self.base, "m.USDT", side, amount, amount, gross, limit,
+        return Leg(self.venue, self.base, stable, side, amount, amount, gross, limit,
                    Decimal(quote.stable_fee(fee)) / STABLE_SCALE, ZERO, None, None, required,
                    "NetSwap router", quote.received, quote.expires, Evidence.INDICATIVE,
                    notes=("Dry-Run observed network fee estimate",), embedded=("pool fee and price impact",),
                    source_timestamp=quote.block_hash, bound_available=False, asset_costs=(("METIS", native),))
 
-    def market_leg(self, snap, side):
+    def market_leg(self, snap, side, amount):
         # The independently reviewed policy is scoped to the read-only account key.
         # Only the Classic Spot quote-currency, ceiling-rounded case is supported.
         policy = json.loads(self.fee_policy.read_text())
@@ -141,44 +197,97 @@ class MissionWorker(IntegratedMetisWorker):
         self.verified_account_fees = True
         rate = self.market.taker_rate(self.symbol, side)
         self.market.settings = replace(self.market.settings, fee=rate)
-        leg = self._market_leg(snap.metadata, snap.book, side, self.dex.settings.amount)
+        try:
+            leg = self._market_leg(snap.metadata, snap.book, side, amount)
+        except Unavailable as error:
+            raise RpcError("exact-volume depth or FOK bounds unavailable") from error
         return replace(leg, expires=min(leg.expires, observed + (until - wall)))
+
+    def candidates(self, snapshots, frame, filled, market_legs):
+        candidates = []
+        for stable, snap in snapshots.items():
+            if stable in filled or stable not in frame[0]:
+                continue
+            dex = self.routes[stable]
+            for side, other in (("buy", "sell"), ("sell", "buy")):
+                try:
+                    leg = self.dex_leg(stable, snap.dex, side, frame[0][stable])
+                    key = (other, dex.settings.amount)
+                    if key not in market_legs:
+                        market_legs[key] = self.market_leg(snap, other, dex.settings.amount)
+                    market = market_legs[key]
+                    buy, sell = (leg, market) if side == "buy" else (market, leg)
+                    if self.clock() >= min(buy.expires, sell.expires):
+                        continue
+                    result = evaluate(buy, sell, frame[1], dex.settings.profit_threshold, clock=self.clock)
+                    gross = sell.gross - buy.gross
+                    pre_gas = gross - market.observed_cost
+                    q = snap.dex
+                    spot = Decimal(q.stable_reserve) * q.amount / q.native_reserve / STABLE_SCALE
+                    no_fee = (Decimal(q.stable_reserve) * q.amount /
+                              (q.native_reserve - q.amount if side == "buy" else q.native_reserve + q.amount)
+                              / STABLE_SCALE)
+                    self.logger.info("METIS/%s %s amount=%s gross_buy=%s gross_sell=%s gross_spread=%s "
+                                     "pool_fee_and_rounding=%s price_impact=%s fee_per_1000=%s KuCoin_fee=%s "
+                                     "estimated_gas=%s pre_gas=%s post_gas=%s funding=%s reasons=%s (1:1 estimate)",
+                                     stable, side, leg.target, buy.gross, sell.gross, gross, abs(leg.gross - no_fee),
+                                     abs(no_fee - spot), q.fee_rate, market.observed_cost, leg.observed_cost,
+                                     pre_gas, result.estimated_profit, result.funding, result.reasons)
+                    if result.estimated_above_threshold and result.funding == "sufficient":
+                        candidates.append((result.estimated_profit, stable, side, buy, sell, result))
+                except (TransportError, OSError, Unavailable):
+                    # An unavailable shared RPC, account fee policy or exchange invalidates the batch.
+                    raise
+                except (ValueError, KeyError, TypeError, ArithmeticError, RpcError) as error:
+                    self.logger.warning("METIS/%s %s blocked (%s)", stable, side, error)
+        return sorted(candidates, key=lambda row: row[0], reverse=True)
 
     def assess(self, stop):
         with self.frame_lock:
             frame = self.frame
         if not frame or self.clock() >= frame[2]:
             raise Unavailable("balance refresh required")
-        snap = self.quotes()
-        candidates = []
-        for side, other in (("buy", "sell"), ("sell", "buy")):
-            try:
-                dex = self.dex_leg(snap.dex, side, frame[0])
-                market = self.market_leg(snap, other)
-                buy, sell = (dex, market) if side == "buy" else (market, dex)
-                result = evaluate(buy, sell, frame[1], self.dex.settings.profit_threshold, clock=self.clock)
-                self.logger.info("Dry-Run NetSwap %s estimated net USDT=%s funding=%s %s",
-                                 side, result.estimated_profit, result.funding, result.reasons)
-                if result.estimated_above_threshold and result.funding == "sufficient":
-                    candidates.append((result.estimated_profit, side, buy, sell, result))
-            except (ValueError, KeyError, TypeError, ArithmeticError, OSError, RpcError, Unavailable) as error:
-                reason = str(error) if isinstance(error, (RpcError, Unavailable)) else type(error).__name__
-                self.logger.warning("NetSwap %s blocked (%s)", side, reason)
-        for _, side, buy, sell, result in sorted(candidates, reverse=True):
-            self.dex.require_current(snap.dex)
-            if self.market.snapshot(self.symbol) is not snap.book:
+        snapshots = self.quotes()
+        filled = set()
+        market_legs = {}
+        while snapshots.keys() - filled and not stop.is_set():
+            if frame is None or self.clock() >= frame[2]:
                 return
-            with self.frame_lock:
-                if stop.is_set() or self.frame is not frame or self.clock() >= min(snap.expires, frame[2]):
-                    return
-                status = self.ledger.trade("METIS", side, buy, sell, result, self.dex.settings.profit_threshold,
-                                           self.clock, admitted=lambda: not stop.is_set() and
-                                           self.clock() < min(snap.expires, frame[2]))
-            self.trades.info("Dry-Run %s/%s/%s %s %s costs=%s,%s estimated net USDT=%s",
-                             snap.dex.block_hash, snap.book.exchange_ms, side, buy.target, status,
-                             buy.asset_costs, sell.asset_costs, result.estimated_profit)
-            if status == "filled_dry_run":
-                self.refresh()
+            try:
+                candidates = self.candidates(snapshots, frame, filled, market_legs)
+            except Unavailable as error:
+                self.logger.warning("Shared market observation unavailable: %s", error)
+                return
+            for _, stable, side, buy, sell, result in candidates:
+                dex, snap = self.routes[stable], snapshots[stable]
+                try:
+                    dex.require_current(snap.dex)
+                except TransportError:
+                    raise
+                except RpcError:
+                    continue
+                deadline = min(snap.expires, frame[2], buy.expires, sell.expires)
+
+                def admitted():
+                    return (not stop.is_set() and self.clock() < deadline and
+                            self.market.current_book(self.symbol, snap.book))
+
+                with self.frame_lock:
+                    if self.frame is not frame or not admitted():
+                        continue
+                    route = "METIS" if stable == "m.USDT" else "METIS/m.USDC"
+                    status = self.ledger.trade(route, side, buy, sell, result, dex.settings.profit_threshold,
+                                               self.clock, admitted=admitted, allow_reset=False)
+                self.trades.info("Dry-Run METIS/%s %s/%s/%s amount=%s %s costs=%s,%s estimated net USDT=%s",
+                                 stable, snap.dex.block_hash, snap.book.exchange_ms, side, buy.target, status,
+                                 buy.asset_costs, sell.asset_costs, result.estimated_profit)
+                if status == "filled_dry_run":
+                    filled.add(stable)
+                    self.refresh()
+                    with self.frame_lock:
+                        frame = self.frame
+                    break
+            else:
                 return
 
 
@@ -239,14 +348,15 @@ def serve(settings_path, state, stop):
                 updated, retry = config(settings_path)
                 updated = replace(updated, balance_interval=settings.balance_interval)
                 if updated != worker.dex.settings:
-                    worker.dex.settings = updated
-                    worker.snapshot = None
+                    worker.configure(updated)
+                    with read_budget(30, stop):
+                        worker.refresh()
                 if ready.is_set():
                     with read_budget(30, stop):
                         worker.assess(stop)
                     delay = updated.interval
             except (ValueError, OSError, RpcError, Unavailable):
-                worker.snapshot = None
+                worker.snapshots.clear()
                 log.error("Cycle blocked by configuration or unavailable observation")
             stop.wait(delay)
     finally:

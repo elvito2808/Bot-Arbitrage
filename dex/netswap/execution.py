@@ -22,7 +22,7 @@ from dex.saucerswap.execution import Status
 from dex.saucerswap.opportunity import MarketQuote
 from dex.saucerswap.rpc import RpcError
 
-from .config import CHAIN_ID, ROUTER, STABLE_SCALE, native_units
+from .config import CHAIN_ID, M_USDT, ROUTER, STABLE_SCALE, native_units
 
 
 @dataclass(frozen=True)
@@ -82,6 +82,8 @@ def verified_nonce(port, wallet, quote):
 
 
 def bounded_steps(dex, side, quote, wallet, balances, estimate, nonce):
+    if quote.stable_token != M_USDT:
+        raise RpcError("m.USDC execution unavailable pending route-specific settlement evidence")
     intent = dex.prepare(side, quote, wallet)
     if type(nonce) is not int or not 0 <= nonce < 2**64 - 2:
         raise RpcError("invalid native nonce")
