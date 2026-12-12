@@ -24,7 +24,7 @@ from kucoin.config import TOPIC
 from kucoin.transport import Unavailable
 from kucoin.worker import QuoteWorker
 from logging_utils import worker_logging
-from main_bot import main, run_workers
+from main_bot import _run_workers_cli, run_workers
 from metis_simulation import IntegratedMetisWorker
 from paper_trading import PaperLedger, paper_summary
 from simulation_reporting import SimulationReport
@@ -435,7 +435,7 @@ class LifecycleTest(unittest.TestCase):
         ) as hbar_init, patch("main_bot.IntegratedMetisWorker", return_value=metis) as metis_init, patch(
             "main_bot.signal.signal"
         ):
-            self.assertEqual(main(), 0)
+            self.assertEqual(_run_workers_cli(metis_only=False), 0)
         init.assert_called_once_with(True)
         for constructor in (hbar_init, metis_init):
             self.assertIs(constructor.call_args.args[2], market)
@@ -455,7 +455,7 @@ class LifecycleTest(unittest.TestCase):
         ), patch("main_bot._market", return_value=market), patch("main_bot._hbar_worker"), patch(
             "main_bot.IntegratedHbarWorker", return_value=hbar
         ), patch("main_bot._metis_worker", side_effect=RpcError), patch("main_bot.signal.signal"):
-            self.assertEqual(main(), 0)
+            self.assertEqual(_run_workers_cli(metis_only=False), 0)
         hbar.run.assert_called_once()
         self.assertEqual(market.run.call_args.kwargs["symbols"], (HBAR,))
         failed, healthy = Mock(), Mock()
@@ -556,7 +556,7 @@ class LifecycleTest(unittest.TestCase):
                     return all(not thread.is_alive() for thread in auxiliary)
 
                 with patch("main_bot.run_workers", side_effect=run):
-                    self.assertEqual(main(), 0)
+                    self.assertEqual(_run_workers_cli(metis_only=False), 0)
             self.assertEqual(hbar.dex.settings.amount, D(55))
             self.assertEqual(metis.dex.settings.amount, D(50))
             metis.logger.error.assert_called_once()

@@ -1,5 +1,9 @@
 # Bot-Arbitrage
 
+## METIS-VPS-CORR-001 — PR 13
+
+[Delivery evidence and owner VPS upgrade](project/evidence/METIS-VPS-CORR-001.md) · 226 offline tests passed. Install the shared tmpfiles lock before service startup. Both routes use 1800-second periodic refresh with immediate updates after successful or incomplete trades. Normal remains inactive. Owner validation precedes the final multi-day Dry-Run.
+
 راهنمای پروژه و تصمیمات مالک در [نقشه راه](ROADMAP.md) ثبت شده‌اند.
 ماژول SaucerSwap V1 شامل ابزار تشخیص فقط‌خواندنی و آزمون‌های داخلی است.
 جزئیات منابع، آزمون‌ها، مراحل بررسی روی VPS و موارد باز در [گزارش تحویل](project/evidence/saucerswap/SAUCERSWAP-IMPL-001.md) آمده‌اند.
@@ -363,3 +367,11 @@ Normal غیرفعال است. ارائه‌دهندگان واقعی شواهد 
 توسعه باقی می‌ماند. [گزارش اصلاحیهٔ مرحلهٔ ۸](project/evidence/execution/ARB-EXEC-CORR-001.md)
 
 [گزارش وضعیت FINAL-INTEGRATION-001](project/evidence/FINAL-INTEGRATION-001.md)
+
+## METIS dual-pair Dry-Run service
+
+The production-development Dry-Run entry point is `python -m metis_service`, under the existing metis-bot systemd unit. Use `python -m metis_cli` for local controls. The legacy Simulation commands use a separate pricing and reporting path. Use the service for dual-pair verification.
+
+Copy the pair controls from [examples/metis-service.json](examples/metis-service.json). Top-level `enabled`, `amount` and `profit_threshold` control METIS/m.USDT. The same fields under `usdc` control METIS/m.USDC. An existing service file without `usdc` keeps its single-pair behavior. Menu 5 → 5 accepts fields such as `usdc.amount` and `usdc.enabled`. Set each starting paper balance independently under NetSwap in [examples/paper-balances.json](examples/paper-balances.json). Both routes share wallet METIS and the KuCoin Classic inventory.
+
+The [current owner override and operating notes](project/evidence/METIS-OWNER-SIMPLIFY-001.md) supersede earlier METIS fee, verifier and retry instructions. Both pairs work without a deployment manifest. Dry-Run uses hypothetical balances and fixed cost assumptions of 0.1% KuCoin in USDT and 0.3% aggregate NetSwap/Metis including embedded pool fees. Menu 5 → 10 separates paper results from actual history. Normal requires separate owner authorization and stays inactive. Each leg has one submission attempt. One-sided execution leaves exposure and triggers a balance refresh.

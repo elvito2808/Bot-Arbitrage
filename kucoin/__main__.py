@@ -13,7 +13,7 @@ from main_bot import run_workers
 from workers import reload_values
 
 from .client import KuCoin
-from .config import SYMBOLS, Settings
+from .config import Settings
 from .transport import ClassicRest, Credentials, Unavailable
 from .worker import QuoteWorker
 
@@ -24,6 +24,8 @@ def main():
     parser.add_argument("--metis-settings", type=Path)
     parser.add_argument("--balances", action="store_true")
     args = parser.parse_args()
+    if args.hbar_settings:
+        parser.error("HBAR disabled for this release")
     load_dotenv()
     try:
         settings = Settings()
@@ -32,10 +34,9 @@ def main():
         print("Invalid KuCoin environment settings")
         return 2
     client = KuCoin(settings, rest)
-    active = []
-    for symbol, path in zip(SYMBOLS, (args.hbar_settings, args.metis_settings)):
-        logger, _ = worker_logging(symbol.split("-")[0], chain_id="N/A")
-        active.append((QuoteWorker(client, symbol, private_balances=args.balances, logger=logger), path, logger))
+    logger, _ = worker_logging("METIS", chain_id="N/A")
+    worker = QuoteWorker(client, "METIS-USDT", private_balances=args.balances, logger=logger)
+    active = [(worker, args.metis_settings, logger)]
 
     def apply(entry):
         worker, path, logger = entry
@@ -64,7 +65,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     reload_thread = Thread(target=reload_loop, daemon=True)
-    feed_thread = Thread(target=client.run, args=(stop, active[0][2]), daemon=True)
+    feed_thread = Thread(target=client.run, args=(stop, active[0][2]), kwargs={"symbols": ("METIS-USDT",)}, daemon=True)
     reload_thread.start()
     feed_thread.start()
     try:

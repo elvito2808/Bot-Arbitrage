@@ -33,3 +33,78 @@ def worker_logging(worker, directory="logs", level="INFO", *, chain_id=295):
     trades.addHandler(trade)
     return (logging.LoggerAdapter(logger, {"worker": worker, "chain_id": chain_id}),
             logging.LoggerAdapter(trades, {"worker": worker}))
+
+
+class MetisCycleLog:
+    """Display only observations the current cycle already made."""
+    routes = ("m.USDC", "m.USDT")
+
+    def __init__(self, logger, sizes):
+        self.logger = logger
+        self.sizes = sizes
+        self.dex = {}
+        self.market = {}
+        self.totals = {}
+        self.eligible = set()
+        self.incomplete = False
+        logger.info("Starting arbitrage check cycle")
+
+    def normal(self, worker, side, first, second, eligible):
+        stable = "m.USDC" if worker == "METIS/m.USDC" else "m.USDT"
+        other = "buy" if side == "sell" else "sell"
+        if first.display_price is not None:
+            self.dex.setdefault(stable, {})[side] = first.display_price
+        if second.display_price is not None:
+            self.market.setdefault(stable, {})[other] = second.display_price
+        buy, sell = (first, second) if side == "buy" else (second, first)
+        self.totals[stable, side] = (-buy.cash_floor, sell.cash_floor, first.cash_floor + second.cash_floor)
+        if eligible:
+            self.eligible.add((stable, side))
+
+    @staticmethod
+    def prices(values):
+        def price(side):
+            return f"{values[side]:.8f}" if side in values else "unavailable"
+        return f"Sell={price('sell')}, Buy={price('buy')}"
+
+    def finish(self):
+        info = self.logger.info
+        active = [s for s in self.routes if s in self.sizes]
+        complete = bool(active) and not self.incomplete
+        for stable in self.routes:
+            label = f"Netswap Metis_{stable} prices: "
+            if stable not in active:
+                info(label + "disabled")
+                continue
+            values = self.dex.get(stable, {})
+            info(label + self.prices(values))
+            complete &= len(values) == 2
+
+        books = [self.market.get(s, {}) for s in active]
+        if active and all(self.sizes[s] == self.sizes[active[0]] and self.market.get(s, {}) == books[0]
+                          for s in active):
+            info("KuCoin Metis/USDT prices: " + self.prices(books[0]))
+        else:
+            for stable, values in zip(active, books):
+                info(f"KuCoin Metis/USDT prices (Metis_{stable}, size={self.sizes[stable]:f}): "
+                     + self.prices(values))
+        complete &= all(len(book) == 2 for book in books)
+        for stable in active:
+            for side, direction, paid, received in (
+                    ("sell", "Sell Netswap, Buy KuCoin", "USDT", stable),
+                    ("buy", "Buy Netswap, Sell KuCoin", stable, "USDT")):
+                label = f"{direction} for Metis_{stable}: "
+                row = self.totals.get((stable, side))
+                if row is None:
+                    info(label + "unavailable")
+                    complete = False
+                    continue
+                cost, proceeds, profit = row
+                info(label + f"Total Cost {paid}={cost:.6f}, {received}={proceeds:.6f}, Profit={profit:.6f}")
+        if self.eligible:
+            for stable, side in sorted(self.eligible):
+                info(f"Eligible opportunity: Metis_{stable}, {side.capitalize()} Netswap")
+        if not complete:
+            info("Arbitrage check incomplete")
+        elif not self.eligible:
+            info("No Arbitrage")

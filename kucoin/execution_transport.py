@@ -57,7 +57,7 @@ class ClassicOrderPort:
             raise Unavailable("unsupported Classic symbol")
         order_id = self._identity(order_id)
         deadline = self.clock() + timeout
-        query = {"orderId": order_id}
+        query = {"symbol": symbol, "orderId": order_id}
         fills, fills_seen = [], set()
         previous_cursor = None
         for _ in range(100):

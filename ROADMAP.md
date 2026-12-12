@@ -1,5 +1,13 @@
 # Bot-Arbitrage — Project Roadmap / نقشه راه
 
+## METIS-VPS-CORR-001 — PR 13
+
+[Delivery evidence and owner VPS upgrade](project/evidence/METIS-VPS-CORR-001.md) · 226 offline tests passed. Install the shared tmpfiles lock before service startup. Both routes use 1800-second periodic refresh with immediate updates after successful or incomplete trades. Normal remains inactive. Owner validation precedes the final multi-day Dry-Run.
+
+## METIS-OWNER-SIMPLIFY-001 — PR 13
+
+[Owner override and offline evidence](project/evidence/METIS-OWNER-SIMPLIFY-001.md) · 216 tests passed. Both METIS pairs use 0.1% KuCoin USDT and 0.3% aggregate NetSwap/Metis assumptions. The service uses direct venue observations and single-attempt legs. Normal stays inactive pending separate owner authorization. This entry supersedes conflicting METIS gates and retry instructions below.
+
 > **مرجع اصلی و الزامی پروژه.** هر گفتگوی جدید، هر عامل کدنویسی و هر مرحله اجرا باید **قبل از هر اقدام** آخرین نسخه این فایل را از شاخه `main` بخواند و با تصمیمات، وضعیت و موارد باز آن هماهنگ شود.
 >
 > **آخرین به‌روزرسانی:** 2026-12-08
@@ -547,3 +555,13 @@ Owner decisions 68–85 approved; binding detailed policy and W01–W15 in [Code
 - موجودی فرضی از فایل تنظیمات مالک خوانده می‌شود و هر معاملهٔ دوطرفه همراه با تغییر اتمی موجودی، منبع قیمت، کارمزد برآوردی و سود در SQLite ثبت می‌شود. گزارش روزانهٔ UTC مسیر ارزیابی قیمت و دفتر معاملات فرضی را جدا نگه می‌دارد. راه‌اندازی مجدد فرایند دفتر را بازنشانی نمی‌کند.
 - برآورد هزینه از RPC یا نمونهٔ رسید موفق همان مسیر می‌آید. برآورد نامعلوم به صفر تبدیل نمی‌شود. پشتیبانی RPCهای VPS از خواندن رسیدهای نمونه باید در اجرای مالک بررسی شود. هیچ امضا، سفارش یا تراکنش واقعی ارسال نمی‌شود.
 - ۱۸۱ آزمون با منع ساخت سوکت موفق شدند.
+
+### METIS-PRODUCTION-001 — offline service checkpoint
+
+The protected-PR delivery adds a METIS-only Dry-Run service, CLI, fee-aware paper accounting, independent balance polling and proposed Ubuntu unit. Baseline 181 tests and implementation 191 tests passed under socket denial. Real Normal, VPS verification, enforceable Metis L1 fee bounds and complete account settlement remain on hold. [Decision evidence and owner procedure](project/evidence/METIS-PRODUCTION-001.md)
+
+METIS-PRODUCTION-CORR-001 corrected the NetSwap fee diagnostic after Agent 0 found a successful-plan logging failure. Codex reproduced it on BUY and SELL and passed all 192 socket-denied tests after correction. Independent acceptance and production verification remain pending. [Correction evidence](project/evidence/METIS-PRODUCTION-001.md#metis-production-corr-001--netswap-bounded-fee-diagnostics)
+
+### METIS-DUAL-PAIR-CORR-001
+
+One service worker now evaluates METIS/m.USDT and METIS/m.USDC using exact configured volumes and shared KuCoin depth. Offline verification passed 202 tests. Owner VPS verification, independent acceptance, merge and Normal activation remain on hold. [Disposition matrix, contract sources, test results and migration procedure](project/evidence/METIS-DUAL-PAIR-CORR-001.md)

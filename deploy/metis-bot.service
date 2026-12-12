@@ -1,0 +1,33 @@
+[Unit]
+Description=METIS arbitrage Dry-Run worker
+Requires=systemd-tmpfiles-setup.service
+After=network-online.target systemd-tmpfiles-setup.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=metis-bot
+Group=metis-bot
+WorkingDirectory=/opt/metis-bot
+EnvironmentFile=/etc/metis-bot/readonly.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/metis-bot/.venv/bin/python -m metis_service
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+StateDirectory=metis-bot
+StateDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadOnlyPaths=/run/bot-arbitrage
+PrivateTmp=no
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
