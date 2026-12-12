@@ -86,7 +86,7 @@ class TradeCoordinator:
     def pending(self):
         return self.session.journal.trade(self.worker) is not None
 
-    def cycle(self, policy, *, draining=False, continue_trade=True):
+    def cycle(self, policy, *, draining=False, continue_trade=True, report=None):
         with self._lock, localcontext() as precision:
             precision.prec = 100
             try:
@@ -98,7 +98,7 @@ class TradeCoordinator:
                 if not draining and not self._admission_paused() and self.session.can_admit():
                     for side in ("buy", "sell"):
                         try:
-                            result = self._start(side, policy)
+                            result = self._start(side, policy, report)
                         except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError):
                             continue
                         if result is not None:
@@ -162,10 +162,12 @@ class TradeCoordinator:
     def _resources(trade):
         return {Resource(**key) for key in json.loads(trade["resources"])}
 
-    def _start(self, side, policy):
+    def _start(self, side, policy, report=None):
         session, journal = self.session, self.session.journal
         first, second = self._plans(side, policy)
         if first.cash_floor + second.cash_floor <= policy.threshold:
+            if report is not None:
+                report.normal(self.worker, side, first, second, False)
             return None
         requirements = first.requirements + second.requirements
         if not self.paired and side == "sell":
@@ -199,6 +201,8 @@ class TradeCoordinator:
                 session.balances.cancel(identity, self.worker)
             session.budgets[identity] = costs
         if self.paired:
+            if report is not None:
+                report.normal(self.worker, side, first, second, True)
             return self._send_pair(identity, first, second, baseline, expiry)
         return self._send(journal.trade(self.worker), (), self.dex, self._joint(first, second), expiry)
 

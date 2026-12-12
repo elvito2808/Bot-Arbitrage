@@ -256,7 +256,7 @@ class NetSwap:
         result = Quote(amount, buy, sell, native, stable, fee, block, block_hash, self.clock(), expires, self.stable_token)
         self.require_current(result)
         if self.logger:
-            self.logger.info("METIS volume %s; buy %s, sell %s stable/METIS token=%s",
+            self.logger.debug("METIS volume %s; buy %s, sell %s stable/METIS token=%s",
                              self.settings.amount, result.buy_price, result.sell_price, self.stable_token)
             self.logger.debug("block=%s buy=%d sell=%d reserves=%d/%d fee=%d/1000",
                               block, buy, sell, native, stable, fee)

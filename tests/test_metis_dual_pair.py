@@ -100,6 +100,65 @@ class DualPairTests(unittest.TestCase):
         daily = paper_summary(self.path)["daily_utc"]
         return next(iter(daily.values())) if daily else {"trades": 0, "workers": {}}
 
+    def info_cycle(self):
+        self.worker.logger = logging.getLogger("cycle-format")
+        with self.assertLogs("cycle-format", "INFO") as logs:
+            self.worker.assess(self.stop)
+        return [r.getMessage() for r in logs.records if r.levelno == logging.INFO]
+
+    def test_exact_owner_cycle_order_precision_and_no_arbitrage(self):
+        for route in self.worker.routes.values():
+            route.settings = replace(route.settings, profit_threshold=Decimal(25))
+        self.assertEqual(self.info_cycle(), [
+            "Starting arbitrage check cycle",
+            "Netswap Metis_m.USDC prices: Sell=0.59790194, Buy=0.60210648",
+            "Netswap Metis_m.USDT prices: Sell=0.79720258, Buy=0.80280864",
+            "KuCoin Metis/USDT prices: Sell=0.99000000, Buy=1.00000000",
+            "Sell Netswap, Buy KuCoin for Metis_m.USDC: Total Cost USDT=50.050000, m.USDC=29.895097, Profit=-20.154903",
+            "Buy Netswap, Sell KuCoin for Metis_m.USDC: Total Cost m.USDC=30.105324, USDT=49.450000, Profit=19.344676",
+            "Sell Netswap, Buy KuCoin for Metis_m.USDT: Total Cost USDT=50.050000, m.USDT=39.860129, Profit=-10.189871",
+            "Buy Netswap, Sell KuCoin for Metis_m.USDT: Total Cost m.USDT=40.140432, USDT=49.450000, Profit=9.309568",
+            "No Arbitrage",
+        ])
+        self.assertEqual(self.trades()["trades"], 0)
+
+    def test_eligible_is_not_a_fill_and_residual_cost_is_included(self):
+        self.relay.fee = 2
+        with patch.object(self.worker.ledger, "trade", return_value="blocked"):
+            lines = self.info_cycle()
+        self.assertIn("Eligible opportunity: Metis_m.USDC, Buy Netswap", lines)
+        self.assertNotIn("No Arbitrage", lines)
+        self.assertEqual(self.trades()["trades"], 0)
+        q = self.worker.snapshots["m.USDC"].dex
+        outlay = Decimal(q.buy) / 10**6 * Decimal("1.001")
+        proceeds = Decimal(q.sell) / 10**6 * Decimal(".999")
+        self.assertIn(f"m.USDC={proceeds:.6f}, Profit={proceeds - Decimal('50.05'):.6f}", lines[4])
+        self.assertIn(f"m.USDC={outlay:.6f}, USDT=49.450000, Profit={Decimal('49.45') - outlay:.6f}", lines[5])
+
+    def test_missing_and_disabled_routes_never_invent_prices(self):
+        self.relay.failing = RpcError("unavailable")
+        lines = self.info_cycle()
+        self.assertEqual(lines[1], "Netswap Metis_m.USDC prices: Sell=unavailable, Buy=unavailable")
+        self.assertEqual(lines[-1], "Arbitrage check incomplete")
+        self.assertNotIn("No Arbitrage", lines)
+        self.worker.configure(replace(self.dex.settings, enabled=False))
+        self.worker.refresh()
+        lines = self.info_cycle()
+        self.assertIn("Netswap Metis_m.USDT prices: disabled", lines)
+        self.assertNotIn("No Arbitrage", lines)
+
+    def test_unequal_sizes_label_each_book_once_despite_second_pass(self):
+        edit(self.settings, "usdc.amount", "25")
+        self.worker.configure(config(self.settings)[0])
+        self.worker.refresh()
+        lines = self.info_cycle()
+        self.assertEqual([line for line in lines if line.startswith("KuCoin")], [
+            "KuCoin Metis/USDT prices (Metis_m.USDC, size=25): Sell=0.99000000, Buy=1.00000000",
+            "KuCoin Metis/USDT prices (Metis_m.USDT, size=50): Sell=0.99000000, Buy=1.00000000",
+        ])
+        self.assertEqual(sum("Total Cost" in line for line in lines), 4)
+        self.assertEqual(self.trades()["trades"], 2)
+
     def test_create2_metadata_amounts_intents_and_fee_rate(self):
         init_hash = bytes.fromhex("966d65068a6a30f10fd1fa814258637a34e059081d79daa94f3e2b6cec48e810")
         for symbol, token, pair in (("m.USDT", M_USDT, PAIR), ("m.USDC", M_USDC, USDC_PAIR)):
@@ -178,7 +237,7 @@ class DualPairTests(unittest.TestCase):
         self.assertIsNone(self.worker.frame)
         self.worker.refresh()
         with patch.object(self.worker, "_market_leg", wraps=self.worker._market_leg) as prices, self.assertLogs(
-                "dual-test", "INFO") as logs:
+                "dual-test", "DEBUG") as logs:
             self.worker.logger = logging.getLogger("dual-test")
             self.worker.assess(self.stop)
         self.assertEqual({call.args[3] for call in prices.call_args_list}, {25, 50})

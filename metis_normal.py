@@ -21,6 +21,7 @@ from execution_model import Policy
 from kucoin.execution_adapter import KuCoinExecution
 from kucoin.execution_transport import ClassicOrderPort
 from network_read import read_budget
+from logging_utils import MetisCycleLog
 from trade_execution import ExecutionSession, TradeCoordinator
 
 
@@ -101,6 +102,7 @@ class MetisPort:
 class NormalWorker:
     def __init__(self, base, market, settings, session, uid, trades, stop):
         self.session, self.stop = session, stop
+        self.logger = base.logger
         self.routes = {}
         writer = HTTPProvider(rpc_endpoint("metis"), request_kwargs={"timeout": 5}, exception_retry_configuration=None)
         order_port = ClassicOrderPort(market.settings, market.rest.credentials, session.authorized)
@@ -120,6 +122,18 @@ class NormalWorker:
 
     def tick(self, *, draining=False, continue_trade=True, refresh=None):
         pending = set(row["worker"] for row in self.session.journal.open())
+        report = None
+        if not pending and not draining and not self.stop.is_set() and getattr(self, "logger", None):
+            sizes = {("m.USDT" if name == "METIS" else "m.USDC"): controls.amount
+                     for name, (_, controls) in self.routes.items() if controls.enabled}
+            report = MetisCycleLog(self.logger, sizes)
+        try:
+            return self._tick(pending, draining, continue_trade, refresh, report)
+        finally:
+            if report is not None:
+                report.finish()
+
+    def _tick(self, pending, draining, continue_trade, refresh, report):
         for name, (worker, controls) in self.routes.items():
             if pending and name not in pending:
                 continue
@@ -127,7 +141,7 @@ class NormalWorker:
                             0, controls.receipt_timeout,
                             tuple((k, str(v)) for k, v in vars(controls).items() if k != "usdc"))
             result = worker.cycle(policy, draining=draining or self.stop.is_set() or not controls.enabled,
-                                  continue_trade=continue_trade)
+                                  continue_trade=continue_trade, report=report)
             if result in {"COMPLETE", "INCOMPLETE"} and refresh:
                 refresh()
             if result or worker.pending:

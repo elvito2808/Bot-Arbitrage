@@ -197,16 +197,36 @@ class TradeTest(unittest.TestCase):
         bot = TradeCoordinator(session, "METIS", NetSwapExecution(dex, WALLET, port, Mock(), None),
                                KuCoinExecution(client, orders, "1234", "METIS-USDT", None))
         policy = replace(self.policy, amount=D(50))
+        from metis_normal import NormalWorker
+        from metis_service import ServiceSettings
+        worker = NormalWorker.__new__(NormalWorker)
+        worker.stop, worker.session, worker.logger = Event(), session, Mock()
+        worker.routes = {"METIS": (bot, ServiceSettings(amount=policy.amount, profit_threshold=D(100)))}
+        self.assertIsNone(worker.tick())
+        lines = [call.args[0] for call in worker.logger.info.call_args_list]
+        self.assertEqual(lines[0], "Starting arbitrage check cycle")
+        self.assertIn("Netswap Metis_m.USDT prices: Sell=0.79720258, Buy=0.80280864", lines)
+        self.assertIn("KuCoin Metis/USDT prices: Sell=0.99000000, Buy=1.00000000", lines)
+        self.assertEqual(lines[-1], "No Arbitrage")
+        self.assertFalse(orders.sent)
         identity = "0x" + "ac" * 32
         quote = dex.quote()
         with patch("dex_execution.sign_intent", return_value=(identity, b"fixture")), patch.object(
                 port, "submit", side_effect=TimeoutError) as send:
-            self.assertEqual(bot.cycle(policy), "UNKNOWN")
+            worker.routes = {"METIS": (bot, ServiceSettings(amount=policy.amount))}
+            worker.logger.reset_mock()
+            self.assertEqual(worker.tick(), "UNKNOWN")
+            lines = [call.args[0] for call in worker.logger.info.call_args_list]
+            self.assertIn("Eligible opportunity: Metis_m.USDT, Buy Netswap", lines)
+            self.assertIn("Arbitrage check incomplete", lines)
+            self.assertNotIn("No Arbitrage", lines)
+            worker.logger.reset_mock()
             self.assertEqual(len(orders.sent), 1)
             receipt = Receipt(identity, relay.confirmed, WALLET, ROUTER, Status.SUCCESS, True, 110)
             record = MetisRecord(receipt, quote.amount, quote.buy, 10, 100, True, "buy")
             with patch.object(port, "receipt", return_value=record):
-                self.assertEqual(bot.cycle(policy), "COMPLETE")
+                self.assertEqual(worker.tick(), "COMPLETE")
+                worker.logger.info.assert_not_called()
             send.assert_called_once()
             self.assertEqual(len(orders.sent), 1)
             self.assertFalse(bot.pending)

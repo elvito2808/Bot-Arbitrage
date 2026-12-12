@@ -1,6 +1,6 @@
 """Bounded plans and actual settlement shared by the integrated execution adapters."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 import re
 
@@ -149,3 +149,4 @@ class Plan:
     current: object
     prepare: object
     affected: tuple[Resource, ...] = ()
+    display_price: Decimal | None = field(default=None, compare=False, repr=False)

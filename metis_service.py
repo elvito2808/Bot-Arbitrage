@@ -20,7 +20,7 @@ from execution_journal import ExecutionJournal, execution_ownership
 from balance_manager import startup_admitted
 from kucoin.client import FeePolicy, price_side
 from kucoin.transport import Unavailable
-from logging_utils import worker_logging
+from logging_utils import MetisCycleLog, worker_logging
 from main_bot import _metis_worker, _market
 from metis_simulation import IntegratedMetisWorker
 from network_read import read_budget
@@ -251,7 +251,7 @@ class MissionWorker(IntegratedMetisWorker):
             raise RpcError("exact-volume depth or FOK bounds unavailable") from error
         return replace(leg, notes=("owner 0.1% USDT assumption",), funding_unknown=())
 
-    def candidates(self, snapshots, frame, filled, market_legs):
+    def candidates(self, snapshots, frame, filled, market_legs, report=None):
         candidates = []
         for stable, snap in snapshots.items():
             if stable in filled or stable not in frame[0]:
@@ -265,7 +265,9 @@ class MissionWorker(IntegratedMetisWorker):
                     except Unavailable as error:
                         self.logger.warning("METIS/%s %s exact-size depth unavailable: %s", stable, side, diagnostic("depth or route", error))
                         continue
-                    self.logger.info("Paper quote METIS/%s %s size=%s DEX buy/sell=%s/%s "
+                    if report is not None:
+                        report.market.setdefault(stable, {})[other] = gross_book.gross / dex.settings.amount
+                    self.logger.debug("Paper quote METIS/%s %s size=%s DEX buy/sell=%s/%s "
                                      "KuCoin depth gross=%s before fees", stable, side, dex.settings.amount,
                                      snap.dex.buy_price, snap.dex.sell_price, gross_book.gross)
                     key = (other, dex.settings.amount)
@@ -278,7 +280,7 @@ class MissionWorker(IntegratedMetisWorker):
                     market = market_legs[key]
                     if market is None:
                         continue
-                    self.logger.info("Exact-volume KuCoin %s amount=%s gross=%s fee=%s", other, market.target,
+                    self.logger.debug("Exact-volume KuCoin %s amount=%s gross=%s fee=%s", other, market.target,
                                      market.gross, market.observed_cost)
                     leg = self.dex_leg(stable, snap.dex, side)
                     buy, sell = (leg, market) if side == "buy" else (market, leg)
@@ -292,13 +294,20 @@ class MissionWorker(IntegratedMetisWorker):
                     no_fee = (Decimal(q.stable_reserve) * q.amount /
                               (q.native_reserve - q.amount if side == "buy" else q.native_reserve + q.amount)
                               / STABLE_SCALE)
-                    self.logger.info("METIS/%s %s amount=%s gross_buy=%s gross_sell=%s gross_spread=%s "
+                    self.logger.debug("METIS/%s %s amount=%s gross_buy=%s gross_sell=%s gross_spread=%s "
                                      "pool_fee_and_rounding=%s price_impact=%s fee_per_1000=%s KuCoin_fee=%s "
                                      "owner_incremental_cost=%s before_residual=%s owner_net=%s funding=%s reasons=%s (1:1 estimate)",
                                      stable, side, leg.target, buy.gross, sell.gross, gross, abs(leg.gross - no_fee),
                                      abs(no_fee - spot), q.fee_rate, market.observed_cost, leg.observed_cost,
                                      pre_gas, result.estimated_profit, result.funding, result.reasons)
+                    if report is not None and result.estimated_profit is not None:
+                        report.totals[stable, side] = (buy.gross + buy.observed_cost,
+                                                       sell.gross - sell.observed_cost, result.estimated_profit)
+                        if result.funding == "unknown":
+                            report.incomplete = True
                     if result.estimated_above_threshold and result.funding == "sufficient":
+                        if report is not None:
+                            report.eligible.add((stable, side))
                         candidates.append((result.estimated_profit, stable, side, buy, sell, result))
                 except (TransportError, OSError, Unavailable):
                     # An unavailable shared RPC or exchange invalidates the batch.
@@ -309,9 +318,16 @@ class MissionWorker(IntegratedMetisWorker):
 
     def assess(self, stop):
         with self.cycle_lock:
-            self._assess(stop)
+            report = MetisCycleLog(self.logger, {s: dex.settings.amount for s, dex in self.routes.items()})
+            try:
+                self._assess(stop, report)
+            except Exception:
+                report.incomplete = True
+                raise
+            finally:
+                report.finish()
 
-    def _assess(self, stop):
+    def _assess(self, stop, report):
         with self.frame_lock:
             if self.frame and self.clock() >= self.frame[2]:
                 self.logger.info("Expired paper balance frame; reloading SQLite inventory")
@@ -320,6 +336,8 @@ class MissionWorker(IntegratedMetisWorker):
         if not frame:
             raise Unavailable("balance refresh required")
         snapshots = self.quotes()
+        for stable, snap in snapshots.items():
+            report.dex[stable] = {"sell": snap.dex.sell_price, "buy": snap.dex.buy_price}
         filled = set()
         market_legs = {}
         while snapshots.keys() - filled and not stop.is_set():
@@ -327,7 +345,7 @@ class MissionWorker(IntegratedMetisWorker):
                 self.logger.info("Paper balance frame expired during quotes; skipping stale cycle")
                 return
             try:
-                candidates = self.candidates(snapshots, frame, filled, market_legs)
+                candidates = self.candidates(snapshots, frame, filled, market_legs, None if filled else report)
             except Unavailable as error:
                 self.logger.warning("Shared market observation unavailable: %s", diagnostic("market", error))
                 return

@@ -104,7 +104,7 @@ class KuCoinExecution:
 
         affected = (self.base, self.stable, self.kcs) if kcs else (self.base, self.stable)
         return Plan("fok", net, (-gross if buy else gross) - fee_bound, tuple(requirements), expiry, current, prepare,
-                    affected)
+                    affected, display_price=quote.gross / net if fixed else None)
 
     def reconcile(self, identity, proof, timeout):
         payload = proof["payload"]

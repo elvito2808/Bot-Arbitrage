@@ -192,7 +192,8 @@ class NetSwapExecution:
             requirements.append(Requirement(self.stable, limit, ZERO, ZERO))
         cost = quote.owner_cost(side) if self.direct else Decimal(maximum) / NATIVE_SCALE * rate.maximum_rate
         return Plan(operation, net, (-cash_limit if buy else cash_limit) - cost,
-                    tuple(requirements), min(quote.expires, rate.expires if rate else quote.expires, stable_rate.expires if stable_rate else quote.expires), current, prepare, (self.base, self.stable))
+                    tuple(requirements), min(quote.expires, rate.expires if rate else quote.expires, stable_rate.expires if stable_rate else quote.expires), current, prepare, (self.base, self.stable),
+                    display_price=quote.buy_price if buy else quote.sell_price)
 
     def reconcile(self, identity, proof, timeout):
         if proof.get("stable_token", M_USDT) != self.dex.stable_token:
