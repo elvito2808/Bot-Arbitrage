@@ -32,7 +32,7 @@ def config(path):
     if raw.get("mode") not in ("Dry-Run", "Normal"):
         raise ValueError("expected Dry-Run or Normal")
     allowed = {"mode", "amount", "interval", "retry_interval", "balance_interval", "profit_threshold",
-               "max_loss", "second_leg_retries", "enabled", "usdc"}
+               "max_loss", "second_leg_retries", "enabled", "usdc", "slippage_bps", "deadline", "fee_cap"}
     if raw.keys() - allowed:
         raise ValueError("unknown service setting")
     retry = raw.pop("retry_interval", 5)
@@ -43,6 +43,13 @@ def config(path):
     usdc = raw.pop("usdc", None)
     if usdc is not None and (not isinstance(usdc, dict) or usdc.keys() - {"amount", "enabled", "profit_threshold"}):
         raise ValueError("invalid usdc settings")
+    if "fee_cap" in raw:
+        if not isinstance(raw["fee_cap"], str):
+            raise ValueError("fee_cap must be a decimal string")
+        try:
+            raw["fee_cap"] = Decimal(raw["fee_cap"])
+        except ArithmeticError:
+            raise ValueError("invalid fee_cap") from None
     values = {"interval": 5, **reload_values(raw)}
     base = Settings(quote_validity=10, **values)
     second = None
