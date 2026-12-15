@@ -1,5 +1,5 @@
 {
   "SaucerSwap": {"HBAR": "0", "USDC": "0"},
-  "NetSwap": {"METIS": "0", "m.USDT": "0"},
+  "NetSwap": {"METIS": "0", "m.USDT": "0", "m.USDC": "0"},
   "KuCoin": {"HBAR": "0", "METIS": "0", "USDT": "0"}
 }

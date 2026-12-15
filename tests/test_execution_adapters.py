@@ -6,12 +6,11 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from eth_abi import decode
 from eth_account._utils.legacy_transactions import Transaction
 from hiero_sdk_python.crypto.private_key import PrivateKey
 
 from dex.netswap import Deployment, NetSwap
-from dex.netswap.config import M_USDT, NATIVE_SCALE, ROUTER
+from dex.netswap.config import ROUTER
 from dex.netswap.execution import Fee as MetisFee, Journal, NonceEvidence, Receipt as MetisReceipt, intent_hash
 from dex.saucerswap import SaucerSwap
 from dex.saucerswap.evidence import ContractRecord, DeploymentEvidence, runtime_hash
@@ -146,7 +145,8 @@ class SaucerAdapterTest(unittest.TestCase):
             def auth():
                 return Activation(True, True, True, True, True, True)
 
-            with owned_execution(journal, auth, lambda: True, clock=lambda: 10) as session:
+            from lock_fixture import isolated_lock
+            with isolated_lock(Path(directory)), owned_execution(journal, auth, lambda: True, clock=lambda: 10) as session:
                 def opening(keys):
                     values = adapter.available() | market.available()
                     return {key: values[key] for key in keys}
@@ -240,15 +240,11 @@ class NetSwapAdapterTest(unittest.TestCase):
 
     def test_approval_separate_and_incomplete_fee_precedes_signing(self):
         self.relay.allowance = 0
-        plan = self.adapter.plan("buy", D(50))
-        self.assertEqual(plan.operation, "approve")
-        action = plan.prepare()
-        action.send()
-        packet = Transaction.from_bytes(self.port.submit.call_args.args[0])
-        self.assertEqual(packet.to.hex(), M_USDT[2:])
-        router, amount = decode(("address", "uint256"), packet.data[4:])
-        self.assertEqual(router, ROUTER)
-        self.assertEqual(amount, self.relay.buy * 10001 // 10000)
+        with self.assertRaisesRegex(RpcError, "allowance"):
+            self.adapter.plan("buy", D(50))
+        self.port.submit.assert_not_called()
+        self.key.assert_not_called()
+        self.relay.allowance = 5000 * 10**6
         original = self.port.estimate.side_effect
         self.port.estimate.side_effect = lambda *args: replace(original(*args), l1_maximum=None)
         self.key.reset_mock()

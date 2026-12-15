@@ -1,5 +1,6 @@
 from dataclasses import replace
 from decimal import Decimal
+import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -11,7 +12,7 @@ from eth_account import Account
 from eth_account._utils.legacy_transactions import Transaction
 from eth_utils import keccak
 
-from dex.netswap import Deployment, NetSwap, Settings
+from dex.netswap import Deployment, NetSwap
 from dex.netswap.client import ABI, calldata
 from dex.netswap.config import CHAIN_ID, FACTORY, METIS, M_USDT, NATIVE_SCALE, ROUTER, native_units
 from dex.netswap.execution import Execution, Fee, Journal, NonceEvidence, Receipt, intent_hash, plan_trade
@@ -83,6 +84,7 @@ class Transport:
         self.sent = []
         self.timeout = 0
         self.status = Status.SUCCESS
+        self.l1_estimate = 0
         self.l1 = 10**14
         self.wrong_nonce = False
 
@@ -94,7 +96,7 @@ class Transport:
         return NonceEvidence(wallet, CHAIN_ID, quote.block_hash, nonce, nonce)
 
     def estimate(self, intent, wallet, nonce, quote):
-        return Fee(100_000, 10**9, 0, self.l1, intent_hash(intent, wallet, nonce), quote.block_hash)
+        return Fee(100_000, 10**9, self.l1_estimate, self.l1, intent_hash(intent, wallet, nonce), quote.block_hash)
 
     def submit(self, packet):
         tx_hash = "0x" + keccak(packet).hex()
@@ -105,8 +107,7 @@ class Transport:
         assert pending[0:2] == (tx_hash, tx.nonce)
         assert pending[2]["data"] == tx.data.hex()
         self.sent.append((tx_hash, tx))
-        if self.status == Status.SUCCESS and tx.to.hex() == M_USDT[2:]:
-            self.relay.allowance = decode(["address", "uint256"], tx.data[4:])[1]
+        assert tx.to.hex() == ROUTER[2:]
         if self.status is None:
             raise TimeoutError
 
@@ -177,17 +178,36 @@ class NetSwapTest(unittest.TestCase):
         with self.assertRaisesRegex(RpcError, "expired"):
             self.dex.prepare("SELL", quote, WALLET)
         self.dex.deployment = None
-        with self.assertRaisesRegex(RpcError, "evidence missing"):
+        with self.assertRaisesRegex(RpcError, "unexpected Router"):
             self.dex.quote()
 
-    def test_fee_bounds_approval_reserve_and_no_second_pool_fee(self):
-        self.relay.allowance = 0
-        plan = self.plan("BUY")
-        self.assertEqual([intent.operation for intent, _ in plan.steps], ["APPROVE", "BUY"])
+    def test_successful_plan_logs_bounded_fees_for_each_side(self):
+        self.dex.logger = logging.getLogger("test.netswap.plan")
+        self.port.l1_estimate = 10**13
+        self.port.l1 = 3 * 10**13
+        expected_maximum = 10**14 + self.port.l1
         quote = self.dex.quote()
-        expected = Decimal("479") - Decimal(plan.steps[1][0].limit + quote.stable_fee(plan.maximum)) / 10**6
+        network_cost = Decimal(quote.stable_fee(expected_maximum)) / 10**6
+        for side in ("BUY", "SELL"):
+            with self.subTest(side=side):
+                with self.assertLogs(self.dex.logger, level="DEBUG") as logs:
+                    plan = self.plan(side)
+                self.assertEqual(plan.maximum, expected_maximum)
+                self.assertEqual([intent.operation for intent, _ in plan.steps], [side])
+                self.assertEqual(logs.records[-1].getMessage(),
+                                 f"{side} execution gas and L1 bounds {[(10**14, 10**13, 3 * 10**13)]}; "
+                                 f"network m.USDT={network_cost}; profit={plan.profit}")
+        self.key.assert_not_called()
+        self.assertFalse(self.port.sent)
+
+    def test_fee_bounds_allowance_reserve_and_no_second_pool_fee(self):
+        self.dex.logger = logging.getLogger("test.netswap.guards")
+        plan = self.plan("BUY")
+        self.assertEqual([intent.operation for intent, _ in plan.steps], ["BUY"])
+        quote = self.dex.quote()
+        expected = Decimal("479") - Decimal(plan.steps[0][0].limit + quote.stable_fee(plan.maximum)) / 10**6
         self.assertEqual(plan.profit, expected)
-        self.assertEqual(plan.maximum, 4 * 10**14)
+        self.assertEqual(plan.maximum, 2 * 10**14)
         self.relay.native = 51 * NATIVE_SCALE
         with self.assertRaisesRegex(RpcError, "reserve"):
             self.plan("SELL")
@@ -221,15 +241,14 @@ class NetSwapTest(unittest.TestCase):
             self.plan("BUY", market)
         self.key.assert_not_called()
 
-    def test_signed_approval_then_fresh_swap(self):
+    def test_low_allowance_blocks_buy_without_signing(self):
         self.relay.allowance = 0
-        result = self.executor().attempt("BUY")
-        self.assertEqual(result.status, Status.SUCCESS)
-        self.assertEqual(self.port.timeout, 30)
-        self.assertEqual([tx.nonce for _, tx in self.port.sent], [0, 1])
-        self.assertEqual([tx.to.hex() for _, tx in self.port.sent], [M_USDT[2:], ROUTER[2:]])
-        self.assertEqual(self.relay.methods.count("eth_blockNumber"), 4)
+        with self.assertRaisesRegex(RpcError, "allowance"):
+            self.executor().attempt("BUY")
+        self.key.assert_not_called()
+        self.assertFalse(self.port.sent)
         self.assertIsNone(self.journal.pending(WALLET))
+        self.assertEqual(self.plan("SELL").steps[0][0].operation, "SELL")
 
     def test_timeout_restart_mismatch_and_duplicate_reconciliation(self):
         self.port.status = None

@@ -24,7 +24,7 @@ def read_balances(path):
         balances = {}
         for venue, required in ASSETS.items():
             amounts = raw[venue]
-            allowed = required | ({"KCS"} if venue == "KuCoin" else set())
+            allowed = required | {"KuCoin": {"KCS"}, "NetSwap": {"m.USDC"}}.get(venue, set())
             if not required <= amounts.keys() <= allowed:
                 raise ValueError
             converted = {asset: Decimal(value) for asset, value in amounts.items()
@@ -38,7 +38,7 @@ def read_balances(path):
 
 
 class PaperLedger:
-    def __init__(self, path, balances, *, reset_on_shortfall=False):
+    def __init__(self, path, balances, *, reset_on_shortfall=False, new_session=False):
         self.path = path
         self.reset_on_shortfall = reset_on_shortfall
         with closing(sqlite3.connect(path)) as db, db:
@@ -48,8 +48,23 @@ class PaperLedger:
             db.execute("CREATE TABLE IF NOT EXISTS paper_initial_inventory "
                        "(id INTEGER PRIMARY KEY, balances TEXT NOT NULL)")
             initial = json.dumps(balances, default=str)
-            db.execute("INSERT OR IGNORE INTO paper_inventory VALUES (1, ?)", (initial,))
-            db.execute("INSERT OR IGNORE INTO paper_initial_inventory VALUES (1, ?)", (initial,))
+            insert = "INSERT OR REPLACE" if new_session else "INSERT OR IGNORE"
+            db.execute(f"{insert} INTO paper_inventory VALUES (1, ?)", (initial,))
+            db.execute(f"{insert} INTO paper_initial_inventory VALUES (1, ?)", (initial,))
+
+            if not new_session and "m.USDC" in balances.get("NetSwap", {}):
+                for table in ("paper_inventory", "paper_initial_inventory"):
+                    raw, = db.execute(f"SELECT balances FROM {table} WHERE id=1").fetchone()
+                    inventory = json.loads(raw)
+                    if "m.USDC" not in inventory["NetSwap"]:
+                        inventory["NetSwap"]["m.USDC"] = str(balances["NetSwap"]["m.USDC"])
+                        db.execute(f"UPDATE {table} SET balances=? WHERE id=1", (json.dumps(inventory),))
+
+    def inventory(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            raw, = db.execute("SELECT balances FROM paper_inventory WHERE id=1").fetchone()
+        return {venue: {asset: Decimal(value) for asset, value in balances.items()}
+                for venue, balances in json.loads(raw).items()}
 
     @staticmethod
     def _apply(inventory, leg):
@@ -67,7 +82,7 @@ class PaperLedger:
             balance[asset] = balance.get(asset, ZERO) + delta
         return True
 
-    def trade(self, worker, direction, buy, sell, result, threshold, clock):
+    def trade(self, worker, direction, buy, sell, result, threshold, clock, *, admitted=lambda: True, allow_reset=True):
         pnl = result.estimated_profit if result.estimated_profit is not None else result.profit
         if (pnl is None or pnl <= threshold or buy is None or sell is None
                 or buy.asset_costs is None or sell.asset_costs is None
@@ -86,7 +101,7 @@ class PaperLedger:
             raw, = db.execute("SELECT balances FROM paper_inventory WHERE id = 1").fetchone()
             inventory = self._fill(raw, (dex, cex))
             reset = None
-            if inventory is None and self.reset_on_shortfall:
+            if inventory is None and self.reset_on_shortfall and allow_reset:
                 initial, = db.execute("SELECT balances FROM paper_initial_inventory WHERE id = 1").fetchone()
                 inventory = self._fill(initial, (dex, cex))
                 if inventory is not None:
@@ -96,8 +111,13 @@ class PaperLedger:
                 return "insufficient_paper_funds"
             if min(buy.expires, sell.expires) <= clock():
                 return "expired"
+            if not admitted():
+                return "blocked"
             stamp = datetime.now(timezone.utc)
+            # SQLite row order is the simulated nonce sequence across both routes.
+            simulated_nonce, = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM paper_trades").fetchone()
             detail = {
+                "simulated_nonce": simulated_nonce, "settlement": "atomic hypothetical two-leg fill",
                 "time": stamp.isoformat(), "direction": direction, "volume": str(buy.target),
                 "balance_reset": reset,
                 "legs": [{"venue": leg.venue, "side": leg.side, "gross": leg.gross,

@@ -15,7 +15,7 @@ from hbar_simulation import CEX, DEX, IntegratedHbarWorker, NativeCosts
 from kucoin.client import FeePolicy, KuCoin
 from kucoin.transport import Unavailable
 from logging_utils import worker_logging
-from main_bot import main
+from main_bot import _run_workers_cli
 from test_kucoin import HBAR, Rest
 from test_saucerswap import ACCOUNT, Relay
 
@@ -293,7 +293,7 @@ class LifecycleTest(unittest.TestCase):
         ), patch("main_bot._market", return_value=worker.market), patch("main_bot._hbar_worker"), patch(
             "main_bot.IntegratedHbarWorker", return_value=worker
         ), patch("main_bot._metis_worker") as metis, patch("main_bot.signal.signal"):
-            self.assertEqual(main(), 0)
+            self.assertEqual(_run_workers_cli(metis_only=False), 0)
         worker.run.assert_called_once()
         metis.assert_not_called()
         self.assertTrue(stopped.is_set())

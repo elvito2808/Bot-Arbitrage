@@ -45,6 +45,8 @@ class Venue:
         self.plans.append((side, net))
         rate = self.prices[side]
         identity = f"{self.name}-{self.base}-{len(self.plans)}"
+        if self.base == "METIS" and self.name == "KuCoin":
+            identity += f"-{len(self.events)}"
 
         proof = {"side": side, "net": str(net)}
         if self.name == "NetSwap":
@@ -126,6 +128,160 @@ class TradeTest(unittest.TestCase):
     def outcomes(self, *results):
         return [("success", None, cash, fee) for cash, fee in results]
 
+    def test_metis_never_replans_after_both_intents(self):
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                dex = Venue("NetSwap", "METIS", self.events, self.clock)
+                dex.nonce = int(expired)
+                market = Venue("KuCoin", "METIS", self.events, self.clock)
+                bot = self.coordinator("METIS", dex, market)
+                dex.results = self.outcomes(("-100", ".1"))
+                market.results = self.outcomes(("101", ".1"))
+                self.assertEqual(bot.cycle(self.policy), "PENDING")
+                if expired:
+                    self.now += 6
+                self.assertEqual(len(market.plans), 1)
+                self.assertEqual(bot.cycle(self.policy), "COMPLETE")
+
+    def _paired_case(self, dex_status, market_status, expected):
+        dex = Venue("NetSwap", "METIS", self.events, self.clock)
+        market = Venue("KuCoin", "METIS", self.events, self.clock)
+        dex.ledger = market.ledger = self.ledger
+        def bot():
+            return TradeCoordinator(ExecutionSession(ExecutionJournal(self.paths), lambda: True, lambda: True,
+                                    None, clock=self.clock), "METIS", dex, market, self.available)
+        worker = bot()
+        self.assertEqual(worker.cycle(self.policy), "PENDING")
+        dex.results = [(dex_status, 1 if dex_status == "success" else 0,
+                        -100 if dex_status == "success" else 0, ".01")]
+        self.assertEqual(worker.cycle(self.policy), "UNKNOWN")
+        self.assertTrue(worker.pending)
+        market.results = [(market_status, 1 if market_status == "success" else 0,
+                           101 if market_status == "success" else 0, 0)]
+        self.assertEqual(bot().cycle(self.policy), expected)
+        self.assertFalse(worker.pending)
+        self.assertEqual((len(dex.sent), len(market.sent)), (1, 1))
+
+    def test_paired_refresh_only_after_confirmed_exposure(self):
+        from metis_normal import NormalWorker
+        from metis_service import ServiceSettings
+        worker = NormalWorker.__new__(NormalWorker)
+        worker.stop, worker.session = Event(), self.session
+        route = Mock(pending=False)
+        worker.routes = {"METIS": (route, ServiceSettings())}
+        for outcome in ("FAILED", "PENDING", "UNKNOWN", "COMPLETE", "INCOMPLETE"):
+            refresh = Mock()
+            route.cycle.return_value = outcome
+            self.assertEqual(worker.tick(refresh=refresh), outcome)
+            self.assertEqual(refresh.call_count, int(outcome in {"COMPLETE", "INCOMPLETE"}))
+
+    def test_direct_metis_pipeline_with_mocked_transports(self):
+        from dex.netswap.client import NetSwap
+        from dex.netswap.execution import Receipt
+        from dex.saucerswap.execution import Status
+        from dex_execution import NetSwapExecution, MetisRecord
+        from kucoin.client import KuCoin
+        from kucoin.execution_adapter import KuCoinExecution
+        from metis_normal import MetisPort
+        from test_metis_dual_pair import DualRelay
+        from test_kucoin import Rest, OrderPort
+        from test_netswap import WALLET
+
+        session = ExecutionSession(self.journal, lambda: True, lambda: True, None, clock=self.clock)
+        relay = DualRelay()
+        dex = NetSwap(relay, None, clock=self.clock)
+        port = MetisPort(dex, session.authorized, Mock())
+        orders = OrderPort()
+        orders.fee = "0.047"
+        client = KuCoin(rest=Rest(self.clock), clock=self.clock, wall=self.clock)
+        bot = TradeCoordinator(session, "METIS", NetSwapExecution(dex, WALLET, port, Mock(), None),
+                               KuCoinExecution(client, orders, "1234", "METIS-USDT", None))
+        policy = replace(self.policy, amount=D(50))
+        from metis_normal import NormalWorker
+        from metis_service import ServiceSettings
+        worker = NormalWorker.__new__(NormalWorker)
+        worker.stop, worker.session, worker.logger = Event(), session, Mock()
+        worker.routes = {"METIS": (bot, ServiceSettings(amount=policy.amount, profit_threshold=D(100)))}
+        self.assertIsNone(worker.tick())
+        lines = [call.args[0] for call in worker.logger.info.call_args_list]
+        self.assertEqual(lines[0], "Starting arbitrage check cycle")
+        self.assertIn("Netswap Metis_m.USDT prices: Sell=0.79720258, Buy=0.80280864", lines)
+        self.assertIn("KuCoin Metis/USDT prices: Sell=0.99000000, Buy=1.00000000", lines)
+        self.assertEqual(lines[-1], "No Arbitrage")
+        self.assertFalse(orders.sent)
+        identity = "0x" + "ac" * 32
+        quote = dex.quote()
+        with patch("dex_execution.sign_intent", return_value=(identity, b"fixture")), patch.object(
+                port, "submit", side_effect=TimeoutError) as send:
+            worker.routes = {"METIS": (bot, ServiceSettings(amount=policy.amount))}
+            worker.logger.reset_mock()
+            self.assertEqual(worker.tick(), "UNKNOWN")
+            lines = [call.args[0] for call in worker.logger.info.call_args_list]
+            self.assertIn("Eligible opportunity: Metis_m.USDT, Buy Netswap", lines)
+            self.assertIn("Arbitrage check incomplete", lines)
+            self.assertNotIn("No Arbitrage", lines)
+            worker.logger.reset_mock()
+            self.assertEqual(len(orders.sent), 1)
+            receipt = Receipt(identity, relay.confirmed, WALLET, ROUTER, Status.SUCCESS, True, 110)
+            record = MetisRecord(receipt, quote.amount, quote.buy, 10, 100, True, "buy")
+            with patch.object(port, "receipt", return_value=record):
+                self.assertEqual(worker.tick(), "COMPLETE")
+                worker.logger.info.assert_not_called()
+            send.assert_called_once()
+            self.assertEqual(len(orders.sent), 1)
+            self.assertFalse(bot.pending)
+            with sqlite3.connect(self.paths["kucoin"]) as db:
+                realized, detail = db.execute("SELECT realized,disposition FROM arb_trades").fetchone()
+            self.assertIsNone(realized)
+            self.assertIn("0.047", detail)
+            self.assertIn("METIS", detail)
+
+    def test_paired_success(self):
+        self._paired_case("success", "success", "COMPLETE")
+
+    def test_paired_dex_only(self):
+        self._paired_case("success", "failed", "INCOMPLETE")
+
+    def test_paired_exchange_only(self):
+        self._paired_case("failed", "success", "INCOMPLETE")
+
+    def test_paired_failed(self):
+        self._paired_case("failed", "failed", "FAILED")
+
+    def test_normal_worker_routes_through_shared_journal_and_drains(self):
+        from metis_normal import NormalWorker
+        from metis_service import ServiceSettings
+        from dex.netswap.config import M_USDT, Settings
+
+        primary, secondary = (Venue("NetSwap", "METIS", self.events, self.clock) for _ in range(2))
+        primary.prices["buy"] = D("-103")
+        primary.prices["sell"] = D("98")
+        secondary.results = self.outcomes(("-100", ".1"))
+        market = Venue("KuCoin", "METIS", self.events, self.clock)
+        market.results = self.outcomes(("101", ".1"))
+        for venue in (primary, secondary, market):
+            venue.ledger = self.ledger
+            venue.available = lambda: dict.fromkeys((market.resource, market.quote_resource), D(100000))
+        secondary.available = lambda: dict.fromkeys((secondary.resource, secondary.quote_resource), D(100000))
+        site = Mock(settlement=self.ledger)
+        base = Mock()
+        base.dex.stable_token = M_USDT
+        stop = Event()
+        settings = ServiceSettings(amount=D(1), usdc=Settings(amount=D(1)), mode="Normal")
+        with patch("metis_normal.ClassicOrderPort"), patch("metis_normal.KuCoinExecution", return_value=market), patch(
+                "metis_normal.NetSwapExecution", side_effect=[primary, secondary]):
+            worker = NormalWorker(base, Mock(), settings, self.session, site, Mock(), stop)
+        self.assertEqual(worker.tick(), "PENDING")
+        self.assertIsNotNone(self.journal.trade("METIS/m.USDC"))
+        self.assertEqual((len(primary.sent), len(secondary.sent)), (0, 1))
+        stop.set()
+        self.assertEqual(worker.tick(draining=True), "COMPLETE")
+        worker.tick(draining=True)
+        self.assertFalse(self.journal.open())
+        self.assertEqual(len(market.sent), 1)
+        worker.tick(draining=True)
+        self.assertEqual(len(secondary.sent), 1)
+
     def test_all_directions_dex_first_and_actual_pnl(self):
         for venue, worker in (("SaucerSwap", "HBAR"), ("NetSwap", "METIS")):
             for side in ("buy", "sell"):
@@ -142,13 +298,14 @@ class TradeTest(unittest.TestCase):
                     self.bot = self.coordinator(worker, dex, market)
                     self.assertEqual(self.cycle(), "PENDING")
                     trade = self.journal.trade(worker)
-                    self.assertEqual(self.cycle(), "PENDING")
+                    if worker == "HBAR":
+                        self.assertEqual(self.cycle(), "PENDING")
                     self.assertEqual(self.cycle(), "COMPLETE")
                     self.assertEqual(dex.sent[-1][1:], (side, D(1)))
                     self.assertEqual(market.sent[-1][1:], ("sell" if side == "buy" else "buy", D(1)))
                     with sqlite3.connect(self.paths["kucoin"]) as db:
                         self.assertEqual(db.execute("SELECT realized FROM arb_trades WHERE id=?", (trade["id"],)).fetchone(),
-                                         ("0.7",))
+                                         ("0.7",) if worker == "HBAR" else (None,))
 
     def test_strict_threshold_and_loss_equality_for_completion(self):
         self.market.prices["sell"] = D("100.15")
@@ -518,7 +675,6 @@ class TradeTest(unittest.TestCase):
         other_id = "0x" + "cd" * 32
         with self.assertRaises(RpcError):
             legacy.begin(other_id, wallet, 0, draft, fee)
-        self.assertEqual(self.cycle(), "PENDING")
         self.assertEqual(self.cycle(), "COMPLETE")
         self.session = self.restart()
         self.bot = self.coordinator("METIS", dex, market)
@@ -575,13 +731,17 @@ class TradeTest(unittest.TestCase):
         self.assertEqual(self.cycle(), "PENDING")
         self.assertEqual(peer.cycle(self.policy), "PENDING")
         self.assertEqual(self.cycle(), "PENDING")
-        self.assertEqual(peer.cycle(self.policy), "PENDING")
         self.assertEqual(self.cycle(), "COMPLETE")
         self.assertEqual(peer.cycle(self.policy), "COMPLETE")
         with sqlite3.connect(self.paths["kucoin"]) as db:
-            self.assertEqual(db.execute("SELECT realized FROM arb_trades ORDER BY worker").fetchall(), [("1",), ("1",)])
+            self.assertEqual(db.execute("SELECT realized FROM arb_trades ORDER BY worker").fetchall(), [("1",), (None,)])
 
     def test_host_lock_fences_second_owner_and_releases(self):
+        from lock_fixture import isolated_lock
+        with isolated_lock(self.paths["kucoin"].parent):
+            self._check_execution_lock()
+
+    def _check_execution_lock(self):
         with execution_ownership() as held:
             self.assertTrue(held())
             with self.assertRaises(BlockingIOError), execution_ownership():

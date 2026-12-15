@@ -195,7 +195,7 @@ class ReadOnlyRpc:
     METHODS = frozenset({
         "eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_getCode",
         "eth_getBalance", "eth_call", "eth_estimateGas", "eth_gasPrice", "eth_getTransactionCount",
-        "eth_getTransactionByHash", "eth_getTransactionReceipt",
+        "eth_getTransactionByHash", "eth_getTransactionReceipt", "eth_getLogs",
     })
 
     def __init__(self, url, timeout=5, *, ipv4=True, trace_logger=None):
@@ -280,6 +280,12 @@ class ReadOnlyRpc:
                 and type(result.get("id")) is int and result["id"] == identity):
             error = result.get("error")
             if isinstance(error, dict) and type(error.get("code")) is int:
+                # A decoded contract revert is local to this call. Transport or
+                # ambiguous server errors still invalidate the shared observation.
+                message = error.get("message")
+                if method in {"eth_call", "eth_estimateGas"} and isinstance(message, str) and (
+                        error["code"] == 3 or message.lower().startswith("execution reverted")):
+                    raise RpcError(f"{method}: contract reverted")
                 raise TransportError(f"{method}: JSON-RPC error {error['code']}")
             if "error" not in result and "result" in result:
                 return result["result"]
