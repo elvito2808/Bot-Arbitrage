@@ -1,18 +1,14 @@
-"""Stage 8 venue adapters over the existing DEX builders and injected ledger ports."""
+"""NetSwap execution adapter over the existing DEX builders and injected ledger ports."""
 
 from dataclasses import dataclass, replace
 from decimal import Decimal
 
 from arbitrage import _fresh
 from balance_manager import Requirement, Resource
-from dex.netswap.config import CHAIN_ID, M_USDT, NATIVE_SCALE, STABLE_SCALE
+from dex.netswap.config import CHAIN_ID, M_USDT, NATIVE_SCALE, STABLE_SCALE, address
 from dex.netswap.execution import Receipt as MetisReceipt, bounded_steps, intent_hash, sign_intent, verified_nonce
-from dex.saucerswap.config import HBAR_SCALE, USDC_SCALE, address, long_zero
-from dex.saucerswap.execution import Status, check_preflight, required_operations
-from dex.saucerswap.native import sign_body
-from dex.saucerswap.native_execution import validate_record
-from dex.saucerswap.rpc import RpcError
-from execution_model import Actual, FeeValue, Plan, PreparedAction, ZERO
+from rpc import RpcError
+from execution_model import Actual, FeeValue, Plan, PreparedAction, Status, ZERO
 
 
 def _dex_actual(base_key, stable_key, side, fee, base, stable, rate, success, identity):
@@ -32,86 +28,6 @@ def _valuation(provider, resource, quote, now):
             or not _fresh(evidence.observed, evidence.expires, now)):
         raise RpcError("independently evidenced native fee valuation unavailable")
     return evidence
-
-
-class SaucerExecution:
-    name = "SaucerSwap"
-
-    def __init__(self, native, eligibility, valuation=None):
-        self.native, self.eligibility, self.valuation = native, eligibility, valuation
-        account = long_zero(native.account_id)
-        self.base = Resource(self.name, account, "hedera-mainnet", "HBAR")
-        self.stable = Resource(self.name, account, "hedera-mainnet", "USDC")
-
-    def available(self):
-        dex = self.native.dex
-        dex.connect()
-        block = dex.rpc("eth_blockNumber")
-        block_hash = dex._block_hash(block)
-        b = dex.balances(self.native.account_address, block)
-        if dex._block_hash(block) != block_hash:
-            raise RpcError("Hedera balance block was reorganized")
-        return {self.base: Decimal(b.hbar_units) / HBAR_SCALE, self.stable: Decimal(b.usdc_units) / USDC_SCALE}
-
-    def plan(self, side, net):
-        native, dex = self.native, self.native.dex
-        quote = dex.quote()
-        if quote.amount != net:
-            raise RpcError("HBAR quote size mismatch")
-        account = native._observe(quote)
-        if self.eligibility(account, quote) is not True:
-            raise RpcError("HTS association/freeze/KYC evidence unavailable")
-        swap = dex.prepare(side.upper(), quote, native.account_address)
-        balances = dex.balances(native.account_address, quote.block)
-        operations = required_operations(dex.settings, swap, balances, account.usdc_associated)
-        drafts = native._build(operations, swap, quote)
-        fees = {op: native._fee(body, account.public_key) for op, (_, body) in drafts.items()}
-        check_preflight(dex.settings, swap, balances, account.usdc_associated, fees)
-        maximum = sum(fee.enforced_maximum_tinybars for fee in fees.values())
-        operation = operations[0]
-        identity, body = drafts[operation]
-        limit = Decimal(swap.usdc_limit) / USDC_SCALE
-        rate = _valuation(self.valuation, self.base, quote, dex.clock())
-        buy = side == "buy"
-
-        def current():
-            dex.require_current(quote, swap)
-            return True
-
-        def prepare():
-            try:
-                packet, fingerprint, _ = sign_body(body, account.public_key, native._key_export())
-            except Exception:
-                raise RpcError("native key matching or signing failed") from None
-            proof = {"hash": fingerprint, "account": self.base.account, "operation": operation, "side": side,
-                     "base": quote.hbar_units, "stable": swap.usdc_limit,
-                     "maximum": fees[operation].enforced_maximum_tinybars, "valuation": rate.record()}
-            return PreparedAction(identity, proof, lambda: native.port.submit(packet))
-
-        requirements = [Requirement(self.base, ZERO if buy else net, Decimal(maximum) / HBAR_SCALE,
-                                    dex.settings.reserve)]
-        if buy:
-            requirements.append(Requirement(self.stable, limit, ZERO, ZERO))
-        return Plan(operation, net, (-limit if buy else limit) - Decimal(maximum) / HBAR_SCALE * rate.maximum_rate,
-                    tuple(requirements), min(quote.expires, rate.expires), current, prepare, (self.base, self.stable))
-
-    def reconcile(self, identity, proof, timeout):
-        if proof["account"] != self.base.account:
-            return None
-        side = proof["side"]
-        record = self.native.port.record(identity, timeout)
-        receipt = validate_record(record, proof["hash"], proof["operation"], proof["maximum"], proof["base"],
-                                  proof["stable"] * (1 if side == "buy" else -1))
-        if (receipt is None or receipt.transaction_id != identity or receipt.actual_fee is None
-                or receipt.status not in (Status.SUCCESS, Status.FAILED)):
-            return None
-        swap = proof["operation"] == "swap" and receipt.status == Status.SUCCESS
-        if swap and (receipt.hbar_units != proof["base"] or not receipt.usdc_units):
-            return None
-        return _dex_actual(self.base, self.stable, side, Decimal(receipt.actual_fee) / HBAR_SCALE,
-                           Decimal(receipt.hbar_units) / HBAR_SCALE if swap else ZERO,
-                           Decimal(receipt.usdc_units) / USDC_SCALE if swap else ZERO,
-                           FeeValue.read(proof["valuation"]), receipt.status == Status.SUCCESS, identity)
 
 
 @dataclass(frozen=True)

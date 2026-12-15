@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from decimal import Decimal
 
-SYMBOLS = {"HBAR-USDT": Decimal("10000"), "METIS-USDT": Decimal("50")}
+SYMBOLS = {"METIS-USDT": Decimal("50")}
 TOPIC = "/spotMarket/level2Depth50:"
 API_HOST = "api.kucoin.com"
 WS_HOST = "ws-api-spot.kucoin.com"

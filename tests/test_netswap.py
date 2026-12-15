@@ -17,10 +17,10 @@ from dex.netswap.client import ABI, calldata
 from dex.netswap.config import CHAIN_ID, FACTORY, METIS, M_USDT, NATIVE_SCALE, ROUTER, native_units
 from dex.netswap.execution import Execution, Fee, Journal, NonceEvidence, Receipt, intent_hash, plan_trade
 from dex.netswap.worker import MetisWorker
-from dex.saucerswap.evidence import runtime_hash
-from dex.saucerswap.execution import Status
-from dex.saucerswap.opportunity import MarketQuote
-from dex.saucerswap.rpc import ReadOnlyRpc, RpcError
+from dex.netswap.client import runtime_hash
+from execution_model import Status
+from arbitrage import MarketQuote
+from rpc import ReadOnlyRpc, RpcError
 from main_bot import run_workers
 
 KEY = bytes(range(1, 33))

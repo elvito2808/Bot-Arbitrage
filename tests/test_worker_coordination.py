@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from decimal import Decimal as D
 import errno
+import logging
 from pathlib import Path
 import signal
 import socket
@@ -15,27 +16,25 @@ from balance_manager import BalanceManager, Requirement, Resource, startup_admit
 from dex.netswap import Deployment, NetSwap
 from dex.netswap.execution import Fee, intent_hash
 from dex.netswap.worker import MetisWorker
-from dex.saucerswap import SaucerSwap
-from dex.saucerswap.evidence import runtime_hash
-from dex.saucerswap.rpc import RpcError
-from hbar_simulation import IntegratedHbarWorker
+from dex.netswap.client import runtime_hash
+from execution_model import Policy
+from rpc import RpcError
 from kucoin.client import FeePolicy, KuCoin
 from kucoin.config import TOPIC
 from kucoin.transport import Unavailable
 from kucoin.worker import QuoteWorker
 from logging_utils import worker_logging
 from main_bot import _run_workers_cli, run_workers
-from metis_simulation import IntegratedMetisWorker
+from dex.netswap.simulation import IntegratedMetisWorker
 from paper_trading import PaperLedger, paper_summary
 from simulation_reporting import SimulationReport
-from test_kucoin import HBAR, METIS, Rest
+from test_kucoin import TEST, METIS, Rest
 from test_netswap import PAIR, WALLET, Relay
-from test_saucerswap import ACCOUNT, Relay as HederaRelay
-from workers import HbarWorker
+from workers import Worker
 
 
 def resolved():
-    return dict.fromkeys(("saucerswap", "netswap", "kucoin"), "complete_resolved")
+    return dict.fromkeys(("netswap", "kucoin"), "complete_resolved")
 
 
 class ReservationTest(unittest.TestCase):
@@ -44,7 +43,7 @@ class ReservationTest(unittest.TestCase):
         self.manager = BalanceManager(resolved, clock=lambda: self.now)
         self.usdt = Resource("kucoin", "spot-1", "classic-spot", "usdt")
         self.kcs = Resource("KuCoin", "spot-1", "CLASSIC-SPOT", "KCS")
-        self.usdc = Resource("saucerswap", WALLET, "hedera", "usdc")
+        self.usdc = Resource("fixture", WALLET, "fixture-chain", "usdc")
         self.musdt = Resource("netswap", WALLET, "metis", "m.USDT")
         self.publish({self.usdt: D(100), self.kcs: D(1), self.usdc: D(100), self.musdt: D(100)})
 
@@ -54,7 +53,7 @@ class ReservationTest(unittest.TestCase):
     def need(self, amount, key=None, fee=0, floor=0):
         return Requirement(key or self.usdt, D(amount), D(fee), D(floor))
 
-    def reserve(self, rid, *needs, owner="HBAR"):
+    def reserve(self, rid, *needs, owner="TEST"):
         return self.manager.reserve(rid, owner, needs, self.now + 5)
 
     def concurrent(self, first, second):
@@ -65,7 +64,7 @@ class ReservationTest(unittest.TestCase):
             return self.reserve(identity, *needs, owner=identity)
 
         with ThreadPoolExecutor(2) as pool:
-            a = pool.submit(call, "HBAR", first)
+            a = pool.submit(call, "TEST", first)
             b = pool.submit(call, "METIS", second)
             barrier.wait(2)
             return a.result(2), b.result(2)
@@ -75,7 +74,7 @@ class ReservationTest(unittest.TestCase):
             with self.subTest(needs=needs):
                 votes = self.concurrent(needs, needs)
                 self.assertEqual(sum(votes), 1)
-                winner = "HBAR" if votes[0] else "METIS"
+                winner = "TEST" if votes[0] else "METIS"
                 self.assertTrue(self.manager.cancel(winner, winner))
                 # Each reservation identity is single-use.
                 self.manager = BalanceManager(resolved, clock=lambda: self.now)
@@ -100,11 +99,11 @@ class ReservationTest(unittest.TestCase):
         self.assertTrue(self.reserve("one", self.need(90)))
         self.assertTrue(self.reserve("one", self.need(90)))
         self.assertFalse(self.manager.cancel("one", "METIS"))
-        self.assertTrue(self.manager.dispatch("one", "HBAR"))
+        self.assertTrue(self.manager.dispatch("one", "TEST"))
         self.assertFalse(self.manager.settle("one", "METIS", "success", reconciled=True))
         ticket = self.manager.begin_refresh()
-        self.assertTrue(self.manager.settle("one", "HBAR", "success", reconciled=True))
-        self.assertFalse(self.manager.settle("one", "HBAR", "success", reconciled=True))
+        self.assertTrue(self.manager.settle("one", "TEST", "success", reconciled=True))
+        self.assertFalse(self.manager.settle("one", "TEST", "success", reconciled=True))
         self.assertFalse(self.manager.publish(ticket, {self.usdt: D(100)}, self.now + 100))
         self.assertFalse(self.reserve("two", self.need(1)))
         self.publish({self.usdt: D(10)})
@@ -113,31 +112,31 @@ class ReservationTest(unittest.TestCase):
 
     def test_dispatched_unknown_partial_timeout_and_unreconciled_failure_keep_hold(self):
         self.assertTrue(self.reserve("one", self.need(99)))
-        self.assertTrue(self.manager.dispatch("one", "HBAR"))
+        self.assertTrue(self.manager.dispatch("one", "TEST"))
         self.now += 15
         for outcome in ("unknown", "partial", "timeout"):
-            self.assertTrue(self.manager.settle("one", "HBAR", outcome, reconciled=True))
-            self.assertFalse(self.manager.cancel("one", "HBAR"))
+            self.assertTrue(self.manager.settle("one", "TEST", outcome, reconciled=True))
+            self.assertFalse(self.manager.cancel("one", "TEST"))
             self.assertFalse(self.reserve("two", self.need(2)))
-        self.assertFalse(self.manager.settle("one", "HBAR", "failure"))
-        self.assertTrue(self.manager.settle("one", "HBAR", "failure", reconciled=True))
+        self.assertFalse(self.manager.settle("one", "TEST", "failure"))
+        self.assertTrue(self.manager.settle("one", "TEST", "failure", reconciled=True))
         self.publish({self.usdt: D(98)})
         self.assertTrue(self.reserve("two", self.need(98)))
 
     def test_predispatch_cancel_expiry_and_expired_snapshot(self):
         self.assertTrue(self.reserve("one", self.need(100)))
-        self.assertTrue(self.manager.cancel("one", "HBAR"))
-        self.assertFalse(self.manager.cancel("one", "HBAR"))
+        self.assertTrue(self.manager.cancel("one", "TEST"))
+        self.assertFalse(self.manager.cancel("one", "TEST"))
         self.assertTrue(self.reserve("two", self.need(100)))
         self.now += 5
-        self.assertFalse(self.manager.dispatch("two", "HBAR"))
+        self.assertFalse(self.manager.dispatch("two", "TEST"))
         self.assertTrue(self.reserve("three", self.need(100)))
         self.now += 100
         self.assertFalse(self.reserve("four", self.need(1)))
 
     def test_restart_discards_volatile_holds_but_admission_fails_closed(self):
         self.assertTrue(self.reserve("one", self.need(100)))
-        self.assertTrue(self.manager.dispatch("one", "HBAR"))
+        self.assertTrue(self.manager.dispatch("one", "TEST"))
 
         def unreadable():
             raise OSError("synthetic unreadable journal")
@@ -153,6 +152,7 @@ class ReservationTest(unittest.TestCase):
         self.assertTrue(self.reserve("two", self.need(100)))
 
 
+@patch.dict("kucoin.config.SYMBOLS", {TEST: D(10000)})
 class SharedKuCoinTest(unittest.TestCase):
     def setUp(self):
         self.now = 1000
@@ -194,18 +194,18 @@ class SharedKuCoinTest(unittest.TestCase):
         data = self.rest.depth()
         data["timestamp"] = data.pop("time")
         book = self.market.ingest({"type": "message", "subject": "level2",
-                                   "topic": TOPIC + HBAR, "data": data}, 0)
+                                   "topic": TOPIC + TEST, "data": data}, 0)
         self.now += 2
-        self.assertIs(self.market.snapshot(HBAR), book)
+        self.assertIs(self.market.snapshot(TEST), book)
         metis = self.market.snapshot(METIS)
         self.assertEqual(metis.source, "REST")
         self.now += 3
         with patch.object(self.rest, "request", side_effect=Unavailable):
             with self.assertRaises(Unavailable):
-                self.market.snapshot(HBAR)
+                self.market.snapshot(TEST)
             self.assertIs(self.market.snapshot(METIS), metis)
             with self.assertRaises(Unavailable):
-                self.market.symbol(HBAR)
+                self.market.symbol(TEST)
         self.assertEqual(self.market.symbol(METIS).name, METIS)
 
     def test_feed_has_one_owner(self):
@@ -217,15 +217,15 @@ class SharedKuCoinTest(unittest.TestCase):
 
         with patch.object(self.market, "_session", side_effect=session) as session_call:
             with ThreadPoolExecutor(1) as pool:
-                feed = pool.submit(self.market.run, stop, symbols=(HBAR, METIS))
+                feed = pool.submit(self.market.run, stop, symbols=(TEST, METIS))
                 try:
                     self.assertTrue(entered.wait(2))
                     with self.assertRaises(RuntimeError):
-                        self.market.run(stop, symbols=(HBAR,))
+                        self.market.run(stop, symbols=(TEST,))
                 finally:
                     stop.set()
                 feed.result(2)
-            self.assertEqual(session_call.call_args.kwargs["symbols"], (HBAR, METIS))
+            self.assertEqual(session_call.call_args.kwargs["symbols"], (TEST, METIS))
             session_call.assert_called_once()
 
 
@@ -309,36 +309,31 @@ class MetisSimulationTest(unittest.TestCase):
 
     def test_integrated_cycles_overlap_with_one_account_read(self):
         barrier = Barrier(2)
-        relay = HederaRelay()
-
-        def hedera_read(method, *args):
-            if method == "eth_call" and args[1] == "latest":
-                args = (args[0], "0x9")
-            return relay(method, *args)
-
-        hedera = SaucerSwap(hedera_read, clock=lambda: self.now, wall_clock=lambda: self.now)
-        hbar = IntegratedHbarWorker(hedera, ACCOUNT, self.market, private_balances=True)
+        peer = self.worker(private_balances=True)
         metis = self.worker(private_balances=True)
-        hbar_quote, metis_quote = hedera.quote, self.dex.quote
+        original = self.dex.quote
 
-        def synchronized(quote):
+        def synchronized():
             barrier.wait(2)
-            return quote()
+            return original()
 
-        def depth(route, symbol=None):
-            if route == "depth" and symbol == HBAR:
-                return Rest(lambda: self.now).depth()
-            return original(route, symbol)
-
-        original = self.rest.request
-        with patch.object(hedera, "quote", side_effect=lambda: synchronized(hbar_quote)), patch.object(
-            self.dex, "quote", side_effect=lambda: synchronized(metis_quote)
-        ), patch.object(self.rest, "request", side_effect=depth), ThreadPoolExecutor(2) as pool:
-            hbar_result = pool.submit(hbar.tick)
+        with patch.object(self.dex, "quote", side_effect=synchronized), ThreadPoolExecutor(2) as pool:
+            other = pool.submit(peer.tick)
             metis_result = pool.submit(metis.tick)
-            self.assertEqual(hbar_result.result(3).dex_quote.amount, D(10000))
+            self.assertEqual(other.result(3).dex_quote.amount, 50 * 10**18)
             self.assertEqual(metis_result.result(3).dex_quote.amount, 50 * 10**18)
         self.assertEqual(self.rest.calls.count(("balances", None)), 1)
+
+    def test_kucoin_base_fee_matches_net_in_both_directions(self):
+        policy = FeePolicy("base", D(".001"))
+        worker = self.worker(verified_account_fees=True, fee_policies={"buy": policy, "sell": policy})
+        self.rest.depth = Rest(lambda: self.now).depth
+        meta, book = self.market.symbol(METIS), self.market.snapshot(METIS)
+        buy = worker._market_leg(meta, book, "buy", D(999))
+        sell = worker._market_leg(meta, book, "sell", D(1001))
+        self.assertEqual((buy.target, buy.gross_base, buy.observed_cost), (D(999), D(1000), D(0)))
+        self.assertEqual((sell.target, sell.gross_base, sell.observed_cost), (D(1001), D(1000), D(0)))
+        self.assertEqual(sell.required, (("METIS", D(1001)),))
 
     def test_base_fee_gross_net_and_complete_l1_l2_fee_bounds(self):
         observation = Mock()
@@ -391,9 +386,120 @@ class MetisSimulationTest(unittest.TestCase):
             cycle = worker.tick()
         self.assertTrue(all(result.funding == "unknown" for _, result in cycle.directions))
 
+    def test_runtime_worker_freezes_reload_and_rejects_ordinary_normal(self):
+        market = Mock()
+        worker = IntegratedMetisWorker(self.dex, WALLET, market)
+        with self.assertRaises(ValueError):
+            worker.control("RELOAD", {"mode": "Normal"})
+        coordinator = Mock(worker="METIS", pending=False)
+        coordinator.session.authorized.return_value = True
+        worker.bind_execution(coordinator)
+        worker.control("RELOAD", {"mode": "Normal"})
+        coordinator.pending = True
+        self.assertEqual(worker.control("RELOAD", {"max_loss": D(".01"), "enabled": False}), "DEFERRED")
+        worker.tick()
+        used = coordinator.cycle.call_args.args[0]
+        self.assertIsInstance(used, Policy)
+        self.assertEqual(used.max_loss, D(".15"))
+        coordinator.pending = False
+        worker.tick()
+        self.assertEqual(worker.dex.settings.max_loss, D(".01"))
+        self.assertFalse(worker.dex.settings.enabled)
+
+
+    def test_independent_periodic_reads_and_failed_refresh_invalidate(self):
+        self.dex.settings = replace(self.dex.settings, balance_interval=300)
+        worker = self.worker(private_balances=True)
+        worker.tick()
+        self.now += 10
+        worker.tick()
+        self.now += 289
+        worker.tick()
+        self.assertEqual(self.relay.methods.count("eth_getBalance"), 1)
+        self.assertEqual(self.rest.calls.count(("balances", None)), 1)
+        self.now += 1
+        self.rest.rows[0]["balance"] = "1"
+        self.assertEqual(worker.tick().directions[0][1].funding, "unknown")
+        self.assertEqual(self.relay.methods.count("eth_getBalance"), 2)
+        self.assertEqual(self.rest.calls.count(("balances", None)), 2)
+        self.assertIn("NetSwap", worker._snapshots)
+        self.assertNotIn("KuCoin", worker._snapshots)
+        self.now += 1
+        worker.tick()
+        self.assertEqual(self.rest.calls.count(("balances", None)), 2)
+
+    def test_read_only_reload_preserves_previous_configuration(self):
+        worker = self.worker()
+        for changes in ({"mode": "Normal", "amount": D(500)}, {"amount": D(0)}, {"rpc": "secret"}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                worker.control("RELOAD", changes)
+        self.assertEqual(worker.dex.settings.amount, D(50))
+        self.assertEqual(worker.control("RELOAD", {"amount": D(50), "interval": 12}), "APPLIED")
+        self.assertEqual(worker.tick().dex_quote.amount, 50 * 10**18)
+        self.assertEqual(worker.dex.settings.interval, 12)
+
+    def test_stale_and_inadequate_depth_skip_without_refresh(self):
+        worker = self.worker(private_balances=True)
+        book = self.rest.depth
+        self.rest.depth = lambda: book() | {"asks": [["10", "10"]]}
+        first, second = [value for _, value in worker.tick().directions]
+        self.assertEqual(first.status, "partial")
+        self.assertEqual(second.status, "unknown")
+        self.now += 5
+        self.rest.depth = lambda: book() | {"time": int(self.now * 1000) - 6000}
+        self.assertEqual(worker.tick().directions[0][1].status, "unknown")
+        self.assertEqual(self.relay.methods.count("eth_getBalance"), 1)
+
+    def test_log_rotation_redaction_and_simulation_trade_file_empty(self):
+        with TemporaryDirectory() as folder:
+            logger, trades = worker_logging("METIS", folder, "DEBUG")
+            self.addCleanup(lambda: [handler.close() for item in (logger, trades) for handler in item.logger.handlers])
+            for handler in logger.logger.handlers:
+                if type(handler) is logging.StreamHandler:
+                    handler.setLevel(logging.CRITICAL)
+            worker = self.worker(private_balances=True, logger=logger)
+            self.market.available_snapshot = Mock(side_effect=Unavailable("synthetic-secret"))
+            worker.tick()
+            path = Path(folder) / "METIS"
+            report = (path / "arbitrage_bot.log").read_text()
+            self.assertIn("threshold=0.15", report)
+            self.assertIn("partial_subtotal", report)
+            self.assertIn("no trade", report)
+            self.assertNotIn("synthetic-secret", report)
+            self.assertEqual((path / "trades.log").read_text(), "")
+
+
+    def test_held_funds_excluded_and_reserve_shortage_still_reports_profit(self):
+        self.rest.rows[1].update({"available": "10", "holds": "99990", "balance": "100000"})
+        observation = Mock()
+        observation.nonce.return_value = 3
+        observation.estimate.side_effect = self.fee
+        worker = self.worker(fee_observation=observation, private_balances=True, verified_account_fees=True,
+                             fee_policies=dict.fromkeys(("buy", "sell"), FeePolicy("quote")))
+        result = worker.tick().directions[0][1]
+        self.assertIsNotNone(result.profit)
+        self.assertIn("KuCoin: insufficient METIS", " ".join(result.reasons))
+        self.dex.settings = replace(self.dex.settings, reserve=D(200))
+        result = worker.tick().directions[0][1]
+        self.assertIn("NetSwap: insufficient METIS", " ".join(result.reasons))
+
+    def test_kcs_requires_separate_funding_and_sell_remains_partial(self):
+        policy = FeePolicy("KCS", D(".001"), D(10), self.now + 5)
+        self.rest.rows[-1].update({"available": "0", "holds": "100", "balance": "100"})
+        observation = Mock()
+        observation.nonce.return_value = 3
+        observation.estimate.side_effect = self.fee
+        worker = self.worker(fee_observation=observation, private_balances=True, verified_account_fees=True,
+                             fee_policies={"buy": policy, "sell": policy})
+        first, second = [value for _, value in worker.tick().directions]
+        self.assertEqual(first.status, "partial")
+        self.assertIn("no enforceable upper bound", " ".join(first.reasons))
+        self.assertIn("insufficient KCS", " ".join(second.reasons))
+        self.assertIsNotNone(second.profit)
+
     def test_logs_per_worker_and_no_simulated_trade(self):
         with TemporaryDirectory() as directory:
-            for name, chain in (("METIS", 1088), ("HBAR", 295)):
+            for name, chain in (("METIS", 1088), ("TEST", 123)):
                 logger, trades = worker_logging(name, directory, level="DEBUG", chain_id=chain)
                 self.addCleanup(lambda handlers: [handler.close() for handler in handlers],
                                 logger.logger.handlers + trades.logger.handlers)
@@ -405,59 +511,41 @@ class MetisSimulationTest(unittest.TestCase):
                 self.assertTrue((path / "errors.log").exists())
                 self.assertEqual((path / "trades.log").read_bytes(), b"")
                 self.assertIn(f"[{name}]", (path / "arbitrage_bot.log").read_text())
-            self.assertEqual(set(item.name for item in Path(directory).iterdir()), {"HBAR", "METIS"})
+            self.assertEqual(set(item.name for item in Path(directory).iterdir()), {"TEST", "METIS"})
 
 
 class LifecycleTest(unittest.TestCase):
-    def test_cli_builds_both_workers_with_one_shared_client_and_feed(self):
-        barrier = Barrier(2)
+    def test_cli_builds_metis_with_shared_client_and_feed(self):
         entered = Event()
-        hbar, metis, market = Mock(symbol=HBAR), Mock(symbol=METIS), Mock()
+        metis, market = Mock(symbol=METIS), Mock()
 
         def feed(stop, logger, *, symbols):
-            self.assertEqual(symbols, (HBAR, METIS))
+            self.assertEqual(symbols, (METIS,))
             entered.set()
             stop.wait(2)
 
         def run(stop):
             self.assertTrue(entered.wait(2))
-            barrier.wait(2)
             stop.set()
 
-        hbar.run.side_effect = metis.run.side_effect = run
+        metis.run.side_effect = run
         market.run.side_effect = feed
         with patch("sys.argv", ["main_bot", "--integrated", "--kucoin-balances"]), patch(
             "main_bot.load_dotenv"
         ), patch("main_bot.worker_logging", return_value=(Mock(), Mock())), patch(
             "main_bot._market", return_value=market
-        ) as init, patch("main_bot._hbar_worker"), patch("main_bot._metis_worker"), patch(
-            "main_bot.IntegratedHbarWorker", return_value=hbar
-        ) as hbar_init, patch("main_bot.IntegratedMetisWorker", return_value=metis) as metis_init, patch(
+        ) as init, patch("main_bot._metis_worker"), patch(
+            "main_bot.IntegratedMetisWorker", return_value=metis
+        ) as metis_init, patch(
             "main_bot.signal.signal"
         ):
-            self.assertEqual(_run_workers_cli(metis_only=False), 0)
+            self.assertEqual(_run_workers_cli(), 0)
         init.assert_called_once_with(True)
-        for constructor in (hbar_init, metis_init):
-            self.assertIs(constructor.call_args.args[2], market)
+        self.assertIs(metis_init.call_args.args[2], market)
         market.run.assert_called_once()
-        hbar.logger.error.assert_not_called()
         metis.logger.error.assert_not_called()
 
-    def test_healthy_worker_survives_initialization_and_cycle_failures(self):
-        hbar, market = Mock(symbol=HBAR), Mock()
-
-        def stop_run(stop):
-            stop.set()
-
-        hbar.run.side_effect = stop_run
-        with patch("sys.argv", ["main_bot", "--integrated"]), patch("main_bot.load_dotenv"), patch(
-            "main_bot.worker_logging", return_value=(Mock(), Mock())
-        ), patch("main_bot._market", return_value=market), patch("main_bot._hbar_worker"), patch(
-            "main_bot.IntegratedHbarWorker", return_value=hbar
-        ), patch("main_bot._metis_worker", side_effect=RpcError), patch("main_bot.signal.signal"):
-            self.assertEqual(_run_workers_cli(metis_only=False), 0)
-        hbar.run.assert_called_once()
-        self.assertEqual(market.run.call_args.kwargs["symbols"], (HBAR,))
+    def test_healthy_worker_survives_cycle_failure(self):
         failed, healthy = Mock(), Mock()
         crashed = Event()
 
@@ -479,13 +567,13 @@ class LifecycleTest(unittest.TestCase):
 
         busy, release = Event(), Event()
 
-        class TestWorker(HbarWorker):
+        class TestWorker(Worker):
             def _cycle(self):
                 busy.set()
                 release.wait(2)
 
         blocked = TestWorker(Mock(settings=Settings()), WALLET)
-        other = HbarWorker(Mock(settings=Settings()), WALLET)
+        other = Worker(Mock(settings=Settings()), WALLET)
         thread = Thread(target=blocked.tick, daemon=True)
         thread.start()
         try:
@@ -505,32 +593,28 @@ class LifecycleTest(unittest.TestCase):
         blocked._apply_requested_reload()
         self.assertEqual(blocked.dex.settings.amount, D(60))
 
-    def test_sighup_is_the_common_manual_trigger_for_independent_files(self):
+    def test_sighup_is_the_common_manual_trigger_for_worker_settings(self):
         from dex.netswap.config import Settings
 
         with TemporaryDirectory() as directory:
-            hbar_path = Path(directory, "hbar.json")
             metis_path = Path(directory, "metis.json")
-            for path in (hbar_path, metis_path):
-                path.write_text("{}")
-            hbar = HbarWorker(Mock(settings=Settings()), WALLET, logger=Mock())
-            metis = HbarWorker(Mock(settings=Settings()), WALLET, logger=Mock())
-            argv = ["main_bot", "--settings", str(hbar_path), "--metis-settings", str(metis_path)]
+            metis_path.write_text("{}")
+            metis = Worker(Mock(settings=Settings()), WALLET, logger=Mock())
+            argv = ["main_bot", "--metis-settings", str(metis_path)]
             handlers = {}
             with patch("sys.argv", argv), patch("main_bot.load_dotenv"), patch(
                 "main_bot.worker_logging", return_value=(Mock(), Mock())
-            ), patch("main_bot._hbar_worker", return_value=hbar), patch(
+            ), patch(
                 "main_bot._metis_worker", return_value=metis
             ), patch("main_bot.signal.signal", side_effect=handlers.__setitem__), patch.object(
-                hbar, "request_reload", wraps=hbar.request_reload
-            ) as hbar_request, patch.object(metis, "request_reload", wraps=metis.request_reload) as metis_request:
-                hbar_ready, metis_ready = Event(), Event()
+                metis, "request_reload", wraps=metis.request_reload
+            ) as metis_request:
+                metis_ready = Event()
 
                 def queue(worker, ready, values):
-                    HbarWorker.request_reload(worker, values)
+                    Worker.request_reload(worker, values)
                     ready.set()
 
-                hbar_request.side_effect = lambda values: queue(hbar, hbar_ready, values)
                 metis_request.side_effect = lambda values: queue(metis, metis_ready, values)
 
                 def run(active, stop, **options):
@@ -538,12 +622,9 @@ class LifecycleTest(unittest.TestCase):
                     for thread in auxiliary:
                         thread.start()
                     try:
-                        hbar_path.write_text('{"amount":"55"}')
                         metis_path.write_text('{"mode":"Normal"}')
-                        hbar_request.assert_not_called()
                         metis_request.assert_not_called()
                         handlers[signal.SIGHUP]()
-                        self.assertTrue(hbar_ready.wait(2))
                         self.assertTrue(metis_ready.wait(2))
                         for worker in active:
                             worker._apply_requested_reload()
@@ -556,8 +637,7 @@ class LifecycleTest(unittest.TestCase):
                     return all(not thread.is_alive() for thread in auxiliary)
 
                 with patch("main_bot.run_workers", side_effect=run):
-                    self.assertEqual(_run_workers_cli(metis_only=False), 0)
-            self.assertEqual(hbar.dex.settings.amount, D(55))
+                    self.assertEqual(_run_workers_cli(), 0)
             self.assertEqual(metis.dex.settings.amount, D(50))
             metis.logger.error.assert_called_once()
 
@@ -582,8 +662,7 @@ class LifecycleTest(unittest.TestCase):
 
         dex = Mock(settings=Settings())
         market = KuCoin(rest=Mock())
-        workers = (HbarWorker(dex, WALLET), MetisWorker(dex, WALLET),
-                   IntegratedHbarWorker(dex, WALLET, market),
+        workers = (Worker(dex, WALLET), MetisWorker(dex, WALLET),
                    IntegratedMetisWorker(dex, WALLET, market), QuoteWorker(market, METIS))
         for worker in workers:
             with self.subTest(worker=type(worker).__name__), self.assertRaises((ValueError, RpcError)):

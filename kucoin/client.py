@@ -10,11 +10,8 @@ from uuid import uuid4
 
 import websocket
 
-from arbitrage import BalanceSnapshot
-from dex.saucerswap.opportunity import MarketQuote
-from network_read import ReadRequests, read_budget
-
-from dex.saucerswap.rpc import RpcError
+from arbitrage import BalanceSnapshot, MarketQuote
+from network_read import ReadRequests, RpcError, read_budget
 
 from .config import SYMBOLS, TOPIC, Settings
 from .transport import ClassicRest, Unavailable, connect_ws

@@ -1,15 +1,13 @@
-"""HBAR fixed-volume Worker lifecycle and explicit reload boundary."""
+"""Fixed-volume Worker lifecycle and explicit reload boundary."""
 
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from threading import Lock, RLock
 from time import monotonic
 
-from dex.saucerswap.config import address
-from dex.saucerswap.execution import Status, check_preflight
-from dex.saucerswap.opportunity import Opportunity, compare
-from dex.saucerswap.rpc import RpcError, TransportError
-from network_read import read_budget
+from config import address
+from arbitrage import Opportunity
+from network_read import RpcError, TransportError, read_budget
 
 
 RELOADABLE = frozenset({"amount", "profit_threshold", "interval", "enabled", "log_level", "mode",
@@ -23,14 +21,11 @@ class Cycle:
     receipt: object = None
 
 
-class HbarWorker:
-    def __init__(self, dex, wallet, *, market_quote=None, native=None, clock=monotonic, logger=None):
+class Worker:
+    def __init__(self, dex, wallet, *, market_quote=None, clock=monotonic, logger=None):
         self.dex = dex
         self.wallet = address(wallet)
         self.market_quote = market_quote
-        self.native = native
-        if native is not None and (native.dex is not dex or native.account_address != self.wallet):
-            raise ValueError("execution port must match the Worker's DEX and wallet")
         self.clock = clock
         self.logger = logger
         self.mode = "Simulation"
@@ -43,7 +38,7 @@ class HbarWorker:
         self._requested_reload = None
 
     def _pending(self):
-        return self.native and self.native.pending()
+        return False
 
     def control(self, command, changes):
         """Apply an explicit RELOAD, or defer it while a transaction is unresolved."""
@@ -78,9 +73,7 @@ class HbarWorker:
         if mode not in ("Simulation", "Normal"):
             raise ValueError("invalid Worker mode")
         if mode == "Normal":
-            if self.native is None:
-                raise RpcError("Normal unavailable in the read-only Worker")
-            self.native.require_authorization()
+            raise RpcError("Normal unavailable in the read-only Worker")
         return replace(self.dex.settings, **{key: value for key, value in changes.items() if key != "mode"}), mode
 
     def _apply(self, settings, mode):
@@ -89,38 +82,8 @@ class HbarWorker:
             if log:
                 log.setLevel(settings.log_level)
 
-    def _refresh(self):
-        self._balances = self.dex.balances(self.wallet)
-        self._balance_at = self.clock()
-        if self.logger:
-            self.logger.info("Wallet %s balances tinybars=%d USDC_atomic=%d",
-                             self.wallet, self._balances.hbar_units, self._balances.usdc_units)
-
-    def _evaluate(self, quote, market):
-        if self.native is None or market is None:
-            return ()
-        opportunities = []
-        balances = self.dex.balances(self.wallet, quote.block)
-        for side in ("BUY", "SELL"):
-            try:
-                swap, associated, fees = self.native.preview(side, quote, balances)
-                check_preflight(self.dex.settings, swap, balances, associated, fees)
-                maximum = sum(fee.enforced_maximum_tinybars for fee in fees.values())
-                outcome = compare(quote, swap, market, maximum, self.dex.clock())
-                if outcome.profit > self.dex.settings.profit_threshold:
-                    opportunities.append(outcome)
-            except RpcError:
-                if self.logger:
-                    self.logger.info("%s has no actionable fee-aware opportunity", side)
-        return tuple(opportunities)
-
     def tick(self):
         with self._lock:
-            if self._pending():
-                result = self.native.reconcile()
-                if result and result.status != Status.UNKNOWN:
-                    self._refresh()
-                return Cycle(receipt=result)
             if self._queued is not None:
                 changes, self._queued = self._queued, None
                 self._apply(*self._candidate(changes))
@@ -131,9 +94,6 @@ class HbarWorker:
             except RpcError:
                 self._connected = False
                 raise
-
-    def _market_for(self, quote):
-        return self.market_quote(quote.hbar_units) if self.market_quote else None
 
     def _cycle(self):
         if not self._connected:
@@ -151,13 +111,6 @@ class HbarWorker:
             opportunities = self._evaluate(quote, market)
             if self.logger:
                 self.logger.info("Fee-aware opportunities: %s", opportunities or "none")
-            if self.mode == "Normal" and opportunities:
-                self._refresh()
-                best = max(opportunities, key=lambda item: item.profit)
-                receipt = self.native.execute(best.side, self.market_quote)
-                if receipt and receipt.status != Status.UNKNOWN:
-                    self._refresh()
-                return Cycle(quote, opportunities, receipt)
             return Cycle(quote, opportunities)
         finally:
             if self.logger:
@@ -170,7 +123,7 @@ class HbarWorker:
             started = self.clock()
             try:
                 # Keep authorized drain timing independent of the public read budget.
-                if self.mode == "Simulation" and not getattr(self, "execution", None) and not self.native:
+                if self.mode == "Simulation" and not getattr(self, "execution", None):
                     with read_budget(float("inf"), stop):
                         self.tick()
                 else:

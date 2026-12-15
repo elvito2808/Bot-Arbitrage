@@ -154,3 +154,25 @@ def evaluate(buy, sell, balances, threshold, *, clock):
     indicative = evidence == Evidence.INDICATIVE
     return Result(status, subtotal, bound, subtotal, bound, above, funding, notes, expiry, evidence,
                   subtotal if indicative else None, subtotal > threshold if indicative else None)
+
+
+@dataclass(frozen=True)
+class MarketQuote:
+    """Full-volume venue totals in USDT. Fees are separate from totals."""
+
+    base_units: int
+    buy_total: Decimal
+    sell_total: Decimal
+    buy_fee: Decimal
+    sell_fee: Decimal
+    expires: float
+
+
+@dataclass(frozen=True)
+class Opportunity:
+    side: str
+    base_units: int
+    dex_limit: Decimal
+    network_cost: Decimal
+    profit: Decimal
+    expires: float

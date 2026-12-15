@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 import signal
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 
 from dotenv import load_dotenv
@@ -13,16 +13,14 @@ from dotenv import load_dotenv
 from dex.netswap import Deployment, NetSwap
 from dex.netswap.config import CHAIN_ID as METIS_CHAIN_ID
 from dex.netswap.worker import MetisWorker
-from dex.saucerswap import SaucerSwap
-from config import rpc_endpoint
-from dex.saucerswap.rpc import ReadOnlyRpc
-from hbar_simulation import IntegratedHbarWorker
-from metis_simulation import IntegratedMetisWorker
+from dex.netswap.config import metis_endpoint
+from rpc import ReadOnlyRpc
+from dex.netswap.simulation import IntegratedMetisWorker
 from kucoin.client import KuCoin
 from kucoin.config import Settings as KuCoinSettings
 from kucoin.transport import ClassicRest, Credentials
 from logging_utils import worker_logging
-from workers import HbarWorker, reload_values
+from workers import reload_values
 from paper_trading import PaperLedger, read_balances
 from paper_fee_samples import load_hashes
 from simulation_reporting import SimulationErrorHandler, SimulationReport
@@ -32,13 +30,8 @@ def _metis_worker(logger, *, trace_logger=None):
     manifest = os.getenv("METIS_DEPLOYMENT_FILE")
     deployment = Deployment(**json.loads(Path(manifest).read_text())) if manifest else None
     options = {"trace_logger": trace_logger} if trace_logger is not None else {}
-    dex = NetSwap(ReadOnlyRpc(rpc_endpoint("metis"), **options), deployment, logger=logger)
+    dex = NetSwap(ReadOnlyRpc(metis_endpoint(), **options), deployment, logger=logger)
     return MetisWorker(dex, os.getenv("METIS_ACCOUNT_ADDRESS", ""), logger=logger)
-
-
-def _hbar_worker(logger):
-    rpc = ReadOnlyRpc(rpc_endpoint("hedera"))
-    return HbarWorker(SaucerSwap(rpc, logger=logger), os.getenv("HEDERA_ACCOUNT_ADDRESS", ""), logger=logger)
 
 
 def _market(private_balances):
@@ -75,7 +68,12 @@ def _join(threads, timeout):
 
 
 def run_workers(workers, stop, *, auxiliaries=(), wake_reload=(), shutdown_timeout=15, on_worker_failure=None):
+    workers = tuple(workers)
+    remaining = len(workers)
+    guard = Lock()
+
     def run(worker):
+        nonlocal remaining
         try:
             worker.run(stop)
             if on_worker_failure is not None and not stop.is_set():
@@ -84,9 +82,12 @@ def run_workers(workers, stop, *, auxiliaries=(), wake_reload=(), shutdown_timeo
             if getattr(worker, "logger", None):
                 worker.logger.error("Worker stopped after an unexpected failure (%s)", type(error).__name__)
             if on_worker_failure is not None:
-                try:
-                    on_worker_failure(worker, error)
-                finally:
+                on_worker_failure(worker, error)
+        finally:
+            # Supervision must not shut down a healthy peer or its shared feed.
+            with guard:
+                remaining -= 1
+                if not remaining:
                     stop.set()
 
     threads = [Thread(target=run, args=(worker,), daemon=True) for worker in workers]
@@ -122,13 +123,11 @@ class _FeedLog:
             log.debug(message)
 
 
-def _run_workers_cli(*, execution_factory=None, metis_only=True):
-    parser = argparse.ArgumentParser(description="Run HBAR and optionally METIS in Simulation")
-    parser.add_argument("--settings", type=Path, help="HBAR JSON settings")
+def _run_workers_cli(*, execution_factory=None):
+    parser = argparse.ArgumentParser(description="Run METIS in Simulation")
     parser.add_argument("--metis-settings", type=Path, help="METIS JSON settings")
     parser.add_argument("--metis-only", action="store_true")
-    parser.add_argument("--integrated-hbar", action="store_true", help="read-only SaucerSwap and KuCoin HBAR")
-    parser.add_argument("--integrated", action="store_true", help="run both read-only DEX/KuCoin workers")
+    parser.add_argument("--integrated", action="store_true", help="run read-only NetSwap/KuCoin worker")
     parser.add_argument("--integrated-metis", action="store_true", help="read-only NetSwap and KuCoin METIS")
     parser.add_argument("--kucoin-balances", action="store_true", help="enable Classic read-only balances")
 
@@ -138,18 +137,9 @@ def _run_workers_cli(*, execution_factory=None, metis_only=True):
     parser.add_argument("--paper-balances", type=Path, help="initial Dry-Run venue balances JSON")
     parser.add_argument("--paper-fee-samples", type=Path)
     options = parser.parse_args()
-    if metis_only:
-        if options.integrated_hbar or options.settings:
-            parser.error("HBAR disabled for this release")
-        if options.integrated:
-            options.integrated, options.integrated_metis = False, True
-        if not options.integrated_metis:
-            options.metis_only = True
-    integrated = options.integrated or options.integrated_hbar or options.integrated_metis
-    if sum((options.integrated, options.integrated_hbar, options.integrated_metis, options.metis_only)) > 1:
+    integrated = options.integrated or options.integrated_metis
+    if sum((options.integrated, options.integrated_metis, options.metis_only)) > 1:
         parser.error("choose one worker selection switch")
-    if options.integrated_hbar and options.metis_settings:
-        parser.error("use --integrated for both settings files")
     if options.kucoin_balances and not integrated:
         parser.error("--kucoin-balances requires an integrated worker")
     if options.simulation_report_dir and (not integrated or execution_factory is not None):
@@ -181,26 +171,17 @@ def _run_workers_cli(*, execution_factory=None, metis_only=True):
         except (OSError, ValueError, RuntimeError):
             parser.error("invalid shared KuCoin configuration")
 
-        def build_integrated(build, cls, log, **observation):
-            standalone = build(log)
-            return cls(standalone.dex, standalone.wallet, market, **observation,
-                       private_balances=options.kucoin_balances,
-                       observe_account_fees=options.kucoin_balances, public_fee_estimates=True, logger=log)
+        def build_integrated(log):
+            standalone = _metis_worker(log)
+            return IntegratedMetisWorker(
+                standalone.dex, standalone.wallet, market, public_observation=True,
+                private_balances=options.kucoin_balances, observe_account_fees=options.kucoin_balances,
+                public_fee_estimates=True, logger=log,
+            )
 
-        if not options.integrated_metis:
-            specs.append(("HBAR", 295, lambda log: build_integrated(
-                _hbar_worker, IntegratedHbarWorker, log, relay_fee_diagnostic=True
-            ),
-                          options.settings))
-        if not options.integrated_hbar:
-            specs.append(("METIS", METIS_CHAIN_ID,
-                          lambda log: build_integrated(_metis_worker, IntegratedMetisWorker, log, public_observation=True),
-                          options.metis_settings))
+        specs.append(("METIS", METIS_CHAIN_ID, build_integrated, options.metis_settings))
     else:
-        if not options.metis_only:
-            specs.append(("HBAR", 295, _hbar_worker, options.settings))
-        if options.metis_only or options.metis_settings or os.getenv("METIS_ACCOUNT_ADDRESS"):
-            specs.append(("METIS", METIS_CHAIN_ID, _metis_worker, options.metis_settings))
+        specs.append(("METIS", METIS_CHAIN_ID, _metis_worker, options.metis_settings))
     active = []
     for name, chain_id, build, path in specs:
         log_options = {"directory": report.directory / "logs"} if report else {}
@@ -220,7 +201,7 @@ def _run_workers_cli(*, execution_factory=None, metis_only=True):
             continue
         if _reload(worker, path, log, initial=True):
             active.append((worker, path, log))
-    if not active or (report and len(active) != len(specs)):
+    if not active:
         if report:
             report.append("errors.jsonl", event="restart_trigger", reason="requested Worker could not start")
         return 2

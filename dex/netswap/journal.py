@@ -1,0 +1,98 @@
+"""Atomic linkage between shared trades and NetSwap nonce claims."""
+
+import json
+import re
+
+from execution_journal import ExecutionJournal
+from .client import Intent
+from .config import CHAIN_ID
+from .execution import Journal as MetisJournal, intent_hash
+
+
+class NetSwapJournal(ExecutionJournal):
+    LEGACY = {"netswap": "netswap", "kucoin": "kucoin_orders"}
+    REQUIRED = {
+        "netswap": {"hash", "wallet", "nonce", "intent", "state"},
+        "kucoin": {"client_oid", "intent", "state", "order_id", "outcome"},
+    }
+
+    def _inspect_venue(self, db, name, table):
+        if name == "netswap":
+            return self._inspect_metis()
+        return super()._inspect_venue(db, name, table)
+
+    def _inspect_metis(self):
+        # Match the writer's database order and keep a single rollback-journal
+        # snapshot across both the nonce claim and its linked action.
+        with self._connect(self.path) as db:
+            table = "main.netswap"
+            if self.path != self.paths["netswap"]:
+                db.execute("ATTACH DATABASE ? AS metis", (self.paths["netswap"].as_uri() + "?mode=ro",))
+                table = "metis.netswap"
+            db.execute("BEGIN")
+            exists = db.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='arb_actions'").fetchone()
+            rows = db.execute(f"SELECT hash, wallet, nonce, intent, state FROM {table}").fetchall()
+            if not exists:
+                return "legacy_unlinked" if rows else "complete_resolved"
+            linked_count = db.execute("SELECT count(*) FROM main.arb_actions WHERE venue='NetSwap'").fetchone()[0]
+            if linked_count > len(rows):
+                return "inconsistent_nonce_link"
+            for row in rows:
+                identity, wallet, nonce, payload, state = row
+                proof = json.loads(payload)
+                trade = proof.pop("integrated_trade", None)
+                if not trade:
+                    return "legacy_unlinked"
+                self._validate_nonce(identity, proof)
+                linked = db.execute("""SELECT intent, actual FROM main.arb_actions
+                        WHERE trade=? AND venue='NetSwap' AND identity=?""", (trade, identity)).fetchone()
+                if (not linked or json.loads(linked["intent"]) != proof or wallet != proof["wallet"]
+                        or nonce != str(proof["nonce"])):
+                    return "inconsistent_nonce_link"
+                actual = json.loads(linked["actual"]) if linked["actual"] else None
+                expected = ("SUCCESS" if actual["status"] == "success" else "FAILED") if actual else "UNKNOWN"
+                if state != expected:
+                    return "inconsistent_nonce_link"
+            return "complete_resolved"
+
+    def _metis_table(self, db):
+        path = self.paths["netswap"]
+        if path == self.path:
+            return "netswap"
+        db.execute("ATTACH DATABASE ? AS metis", (path.as_uri() + "?mode=rw",))
+        # SQLite's attached-file commit needs on-disk rollback journals and FULL sync.
+        for schema in ("main", "metis"):
+            if db.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0] != "delete":
+                raise RuntimeError("atomic Metis intent linkage requires rollback journaling")
+        db.execute("PRAGMA metis.synchronous=FULL")
+        return "metis.netswap"
+
+    @staticmethod
+    def _validate_nonce(identity, proof):
+        wallet, nonce = proof["wallet"], proof["nonce"]
+        signed_intent = proof["intent"]
+        draft = Intent(**(signed_intent | {"data": bytes.fromhex(signed_intent["data"])}))
+        if (proof["chain"] != CHAIN_ID or proof["signed_hash"] != identity
+                or not re.fullmatch(r"0x[0-9a-f]{64}", identity)
+                or not re.fullmatch(r"0x[0-9a-f]{64}", proof["nonce_block"])
+                or draft.target != proof.get("target", draft.target)
+                or intent_hash(draft, wallet, nonce) != proof["intent_hash"]):
+            raise ValueError("signed Metis nonce provenance is incomplete")
+
+    def _claim(self, db, venue, identity, proof, trade):
+        if venue == "NetSwap":
+            self._validate_nonce(identity, proof)
+            table = self._metis_table(db)
+            db.execute("BEGIN IMMEDIATE")
+            MetisJournal.claim(db, table, identity, proof["wallet"], proof["nonce"],
+                               proof | {"integrated_trade": trade})
+
+    def _settle(self, db, action, actual):
+        if action and action["venue"] == "NetSwap":
+            table = self._metis_table(db)
+            db.execute("BEGIN IMMEDIATE")
+            status = "SUCCESS" if actual["status"] == "success" else "FAILED"
+            changed = db.execute(f"UPDATE {table} SET state=? WHERE hash=? AND state='UNKNOWN'",
+                                 (status, action["identity"]))
+            if changed.rowcount != 1:
+                raise RuntimeError("Metis nonce claim missing or already terminal")

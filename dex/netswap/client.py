@@ -12,15 +12,24 @@ from Crypto.Hash import keccak
 from eth_abi import decode, encode
 from eth_abi.exceptions import DecodingError, EncodingError
 
-from dex.saucerswap.client import ceil_div
-from dex.saucerswap.config import address
-from dex.saucerswap.evidence import runtime_hash
-from dex.saucerswap.rpc import ReadOnlyRpc, RpcError, quantity, rpc_reads
+from config import address
+from rpc import ReadOnlyRpc, RpcError, quantity, rpc_reads
 
 from .config import (
     CHAIN_ID, FACTORY, GAS_PRICE_ORACLE, METIS, M_USDT, M_USDC, USDC_PAIR, NATIVE_SCALE,
     PAIR, ROUTER, SHANGHAI_BLOCK, STABLE_SCALE, Settings, native_units,
 )
+
+
+def ceil_div(numerator, denominator):
+    return -(-numerator // denominator)
+
+
+def runtime_hash(code):
+    if not isinstance(code, str) or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", code):
+        raise RpcError("missing or malformed deployed runtime bytecode")
+    return "0x" + keccak.new(digest_bits=256, data=bytes.fromhex(code[2:])).hexdigest()
+
 
 ABI = json.loads((Path(__file__).parent / "abi" / "exchange.json").read_text())
 

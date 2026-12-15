@@ -9,11 +9,9 @@ from web3 import Web3
 
 from dex.netswap import NetSwap
 
-from dex.saucerswap import SaucerSwap
-from dex.saucerswap.config import long_zero
-from dex.saucerswap.rpc import ReadOnlyRpc, RpcError
+from rpc import ReadOnlyRpc, RpcError
 from main_bot import run_workers
-from workers import HbarWorker
+from dex.netswap.worker import MetisWorker
 from network_read import ReadRequests, dial, read_budget
 
 
@@ -74,19 +72,20 @@ class ReadTransportTest(unittest.TestCase):
             self.rpc("eth_blockNumber")
         self.send.assert_called_once()
 
-    def test_both_chain_clients_use_web3_transport(self):
+    def test_netswap_uses_web3_transport(self):
         self.assertIsInstance(self.rpc._provider, Web3.HTTPProvider)
-        for client, chain in ((SaucerSwap(self.rpc), 295), (NetSwap(self.rpc, None), 1088)):
-            def exchange(request, **kwargs):
-                body = json.loads(request.body)
-                self.assertEqual(body["method"], "eth_chainId")
-                self.assertIsNone(kwargs["timeout"])
-                return self.response(self.reply(body["id"], hex(chain)))
+        client = NetSwap(self.rpc, None)
 
-            self.send.side_effect = exchange
-            with read_budget(0):
-                client.connect()
-        self.assertEqual(self.send.call_count, 2)
+        def exchange(request, **kwargs):
+            body = json.loads(request.body)
+            self.assertEqual(body["method"], "eth_chainId")
+            self.assertIsNone(kwargs["timeout"])
+            return self.response(self.reply(body["id"], hex(1088)))
+
+        self.send.side_effect = exchange
+        with read_budget(0):
+            client.connect()
+        self.assertEqual(self.send.call_count, 1)
 
     def test_http_redirect_stops_without_second_request(self):
         response = self.response({}, status=302)
@@ -166,7 +165,7 @@ class ReadTransportTest(unittest.TestCase):
             return self.response(self.reply(json.loads(request.body)["id"], "0x127"))
 
         self.send.side_effect = open_stalled
-        worker = HbarWorker(SaucerSwap(self.rpc), long_zero("0.0.7"))
+        worker = MetisWorker(NetSwap(self.rpc, None), "0x" + "07" * 20)
         runner = Thread(target=lambda: outcome.append(run_workers((worker,), stop, shutdown_timeout=0.5)))
         runner.start()
         try:

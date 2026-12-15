@@ -4,7 +4,7 @@ from hashlib import sha256
 import json
 from eth_utils import keccak
 from web3 import HTTPProvider
-from config import rpc_endpoint
+from dex.netswap.config import metis_endpoint
 from pathlib import Path
 from threading import Thread
 from time import time
@@ -13,10 +13,10 @@ from dex.netswap.client import NetSwap
 from dex.netswap.config import CHAIN_ID, M_USDC, METIS, PAIR, USDC_PAIR
 from kucoin.transport import Credentials
 from dex.netswap.execution import NonceEvidence, Receipt, Fee, intent_hash
-from dex.saucerswap.execution import Status
-from dex.saucerswap.rpc import RpcError
-from dex_execution import NetSwapExecution, MetisRecord
-from execution_journal import ExecutionJournal
+from execution_model import Status
+from rpc import RpcError
+from dex.netswap.adapter import NetSwapExecution, MetisRecord
+from dex.netswap.journal import NetSwapJournal
 from execution_model import Policy
 from kucoin.execution_adapter import KuCoinExecution
 from kucoin.execution_transport import ClassicOrderPort
@@ -104,7 +104,7 @@ class NormalWorker:
         self.session, self.stop = session, stop
         self.logger = base.logger
         self.routes = {}
-        writer = HTTPProvider(rpc_endpoint("metis"), request_kwargs={"timeout": 5}, exception_retry_configuration=None)
+        writer = HTTPProvider(metis_endpoint(), request_kwargs={"timeout": 5}, exception_retry_configuration=None)
         order_port = ClassicOrderPort(market.settings, market.rest.credentials, session.authorized)
         exchange = KuCoinExecution(market, order_port, uid, "METIS-USDT", None)
         for name, token, controls in (("METIS", base.dex.stable_token, settings),
@@ -149,24 +149,23 @@ class NormalWorker:
         return None
 
 
-def serve_normal(config_path, settings, state, stop, ownership):
+def serve_normal(config_path, settings, state, stop, ownership, build_worker, build_market):
     from logging_utils import worker_logging
-    from main_bot import _metis_worker, _market
     if not GRANT.is_file():
         raise ValueError("Normal on hold pending explicit owner authorization")
     log, trades = worker_logging("METIS", state / "logs", chain_id=1088)
-    base, market = _metis_worker(log), _market(True)
+    base, market = build_worker(log), build_market(True)
     uid = (CREDENTIALS / "kucoin-uid").read_text().strip()
     market.rest.credentials = Credentials(**json.loads((CREDENTIALS / "kucoin-order").read_bytes()))
     market.settings = replace(market.settings, freshness=10, balance_interval=settings.balance_interval)
     config_digest = sha256(config_path.read_bytes()).digest()
-    from metis_service import config, BalanceTimer
+    from .service import config, BalanceTimer
     if config(config_path, allow_held=True)[0] != settings:
         raise ValueError("Normal configuration changed during startup")
     def activation():
         return (owner_granted(config_path, base.wallet, uid)
                 and sha256(config_path.read_bytes()).digest() == config_digest)
-    journal = ExecutionJournal(json.loads(config_path.with_name("journals.json").read_text()))
+    journal = NetSwapJournal(json.loads(config_path.with_name("journals.json").read_text()))
     session = ExecutionSession(journal, ownership, activation, None)
     if not activation():
         raise ValueError("Normal on hold: activation evidence incomplete")

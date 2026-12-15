@@ -1,40 +1,16 @@
-"""Read-only SaucerSwap/KuCoin integration for the first HBAR Worker."""
+"""Shared integrated read-only simulation cycle."""
 
 from dataclasses import dataclass, replace
-from decimal import Decimal
 
 from arbitrage import BalanceSnapshot, Evidence, Leg, Result, ZERO, evaluate
-from dex.saucerswap.config import HBAR_SCALE, USDC_SCALE, atomic
-from dex.saucerswap.execution import Fee
-from dex.saucerswap.rpc import ABI as HEDERA_ABI, RpcError, TransportError, calldata as hedera_calldata
 from paper_fee_samples import read_samples
-from network_read import read_budget
+from network_read import RpcError, TransportError, read_budget
 from execution_model import Policy
 from kucoin.client import FeePolicy, UnverifiedFeeTax, bounded_side
 from kucoin.transport import Unavailable
-from workers import HbarWorker, RELOADABLE
+from workers import Worker, RELOADABLE
 
-DEX = "SaucerSwap"
 CEX = "KuCoin"
-SYMBOL = "HBAR-USDT"
-
-
-@dataclass(frozen=True)
-class NativeCosts:
-    """Injected full fee evidence for the exact unsigned request and quote block.
-
-    The provider attests exact HBAR delivery and supplies any separate USDC
-    costs. Unsupported HTS behavior must not be represented by this record.
-    """
-
-    block_hash: str
-    side: str
-    amount: int
-    limit: int
-    associated: bool
-    operations: tuple[tuple[str, Fee], ...]
-    hts_usdc: Decimal
-    evidence: Evidence
 
 
 @dataclass(frozen=True)
@@ -43,7 +19,7 @@ class SimulationCycle:
     directions: tuple[tuple[str, Result], ...]
 
 
-class IntegratedSimulationWorker(HbarWorker):
+class IntegratedSimulationWorker(Worker):
     def __init__(self, dex, wallet, market, *, private_balances=False,
                  fee_policies=None, verified_account_fees=False, observe_account_fees=False,
                  public_fee_estimates=False, logger=None):
@@ -173,20 +149,6 @@ class IntegratedSimulationWorker(HbarWorker):
             values = {asset: item.available for asset, item in self.market.balances(refresh=True).items()}
             self._legacy_snapshot = BalanceSnapshot(values, self.clock(), self._legacy_due)
         return self._legacy_snapshot
-
-    def _amount(self, quote):
-        return quote.amount
-
-    def _connect_for_quote(self):
-        if not self._connected:
-            self.dex.connect()
-            self._connected = True
-
-    def _read_quote(self):
-        return self.dex.quote()
-
-    def _require_current(self, quote):
-        self.dex.require_canonical(quote)
 
     def _market_leg(self, meta, book, side, amount):
         policy = self.fee_policies.get(side)
@@ -334,156 +296,3 @@ class IntegratedSimulationWorker(HbarWorker):
         finally:
             if self.logger:
                 self.logger.info("%s Simulation cycle ended; no trade", self.base)
-
-
-class IntegratedHbarWorker(IntegratedSimulationWorker):
-    base, venue, symbol = "HBAR", DEX, SYMBOL
-
-    def __init__(self, dex, wallet, market, *, native_costs=None, relay_fee_diagnostic=False, **kwargs):
-        super().__init__(dex, wallet, market, **kwargs)
-        self.native_costs = native_costs
-        self.relay_fee_diagnostic = relay_fee_diagnostic
-        self._hts = None
-
-    def _read_dex_balance(self):
-        self._hts = None
-        self.dex.connect()
-        self._connected = True
-        with read_budget(3):
-            balance = self.dex.balances(self.wallet)
-        self._dex_balance = balance
-        if self.public_fee_estimates:
-            self._hts = self.dex.observe_hts(self.wallet)
-        if self.paper_fee_hashes:
-            methods = {"buy": "swapTokensForExactETH", "sell": "swapExactETHForTokens"}
-            self._refresh_paper_samples(
-                router=self.dex.router, methods=methods, abi=HEDERA_ABI,
-                selector=lambda side: bytes.fromhex(hedera_calldata(methods[side], *(
-                    (0, 0, [], self.wallet, 0) if side == "buy" else (0, [], self.wallet, 0)))[2:10]),
-                route={"buy": (self.dex.usdc, self.dex.whbar), "sell": (self.dex.whbar, self.dex.usdc)},
-                path_index={"buy": 2, "sell": 1},
-            )
-        return {"HBAR": Decimal(balance.hbar_units) / HBAR_SCALE,
-                "USDC": Decimal(balance.usdc_units) / USDC_SCALE}
-
-    def _full_native(self, quote, swap, need_approval, balance_known):
-        if self.native_costs is None or not balance_known:
-            return None
-        item = self.native_costs(quote, swap)
-        if (not isinstance(item, NativeCosts) or item.block_hash != quote.block_hash or item.side != swap.side
-                or item.amount != quote.hbar_units or item.limit != swap.usdc_limit
-                or not isinstance(item.evidence, Evidence) or item.evidence not in (Evidence.VERIFIED, Evidence.INDICATIVE)
-                or type(item.associated) is not bool or not isinstance(item.hts_usdc, Decimal)
-                or not item.hts_usdc.is_finite() or item.hts_usdc < 0):
-            return None
-        fees = dict(item.operations)
-        expected = {"swap"}
-        if not item.associated:
-            expected.add("associate_usdc")
-        if need_approval:
-            expected.add("approve_usdc")
-        cap = atomic(self.dex.settings.fee_cap, HBAR_SCALE)
-        if set(fees) != expected or len(fees) != len(item.operations) or any(
-            not isinstance(fee, Fee) or type(fee.estimated_tinybars) is not int
-            or type(fee.enforced_maximum_tinybars) is not int
-            or not 0 < fee.estimated_tinybars <= fee.enforced_maximum_tinybars <= cap
-            for fee in fees.values()
-        ):
-            return None
-        return item, sum(x.estimated_tinybars for x in fees.values()), sum(
-            x.enforced_maximum_tinybars for x in fees.values()
-        )
-
-    def _dex_leg(self, quote, side):
-        swap = self.dex.prepare(side.upper(), quote, self.wallet)
-        buy = side == "buy"
-        bound = Decimal(swap.usdc_limit) / USDC_SCALE
-        observed = quote.buy_total if buy else quote.sell_total
-        snapshot = self._snapshots.get(DEX)
-        balance = self._dex_balance if snapshot and self.clock() < snapshot.expires else None
-        allowance_cap = atomic(self.dex.settings.allowance_cap, USDC_SCALE)
-        blocks, funding_unknown = [], []
-        if buy and (swap.usdc_limit > allowance_cap or (balance and balance.usdc_allowance > allowance_cap)):
-            blocks.append("bounded USDC allowance policy exceeded")
-        need_approval = buy and balance is not None and balance.usdc_allowance < swap.usdc_limit
-        if buy and balance is None:
-            funding_unknown.append("USDC allowance unavailable")
-        try:
-            full = self._full_native(quote, swap, need_approval, not buy or balance is not None)
-        except (RpcError, Unavailable, OSError, ValueError, TypeError):
-            full = None
-        hts = ZERO
-        if full:
-            evidence, estimated, maximum = full
-            hts = evidence.hts_usdc
-            kind = evidence.evidence
-            notes = ("SaucerSwap fee operations: " + ", ".join(name for name, _ in evidence.operations),)
-        else:
-            estimated = None
-            if self.relay_fee_diagnostic:
-                try:
-                    with read_budget(min(0.8, max(0, quote.expires - self.clock() - 0.5))):
-                        estimated = self.dex.estimate_relay_fee(
-                            swap, quote, enforce_policy=not self.public_fee_estimates
-                        )
-                except (RpcError, OSError):
-                    pass
-            maximum = None
-            kind = Evidence.PARTIAL
-            notes = ("SaucerSwap complete native and prerequisite costs unknown"
-                     + ("; relay gas estimate shown separately" if estimated is not None else ""),)
-            hts_observation = self._hts if balance is not None else None
-            if hts_observation is not None:
-                for symbol, schedule in (("USDC", hts_observation.usdc_fees), ("WHBAR", hts_observation.whbar_fees)):
-                    if schedule is None:
-                        notes += (f"{symbol} HTS custom fee schedule unknown",)
-                    elif any(schedule):
-                        notes += (f"{symbol} HTS custom fees present; swap cost not valued",)
-                    else:
-                        notes += (f"{symbol} HTS custom fee schedule empty",)
-            else:
-                notes += ("SaucerSwap HTS custom fee schedules unknown",)
-            funding_unknown.append("complete native fee funding unknown")
-            if not buy:
-                associated = hts_observation.usdc_associated if hts_observation is not None else None
-                if associated is False:
-                    funding_unknown.append("USDC association or automatic association eligibility required")
-                elif associated is None:
-                    funding_unknown.append("USDC association unknown")
-            if need_approval:
-                funding_unknown.append("bounded approval required; cost unknown")
-            if self.public_fee_estimates and estimated is not None:
-                if (self.paper_ledger is not None and hts_observation is not None
-                        and hts_observation.usdc_fees == ((), (), ())
-                        and hts_observation.whbar_fees == ((), (), ())
-                        and (buy and balance is not None and not need_approval
-                             or not buy and hts_observation.usdc_associated is True)):
-                    kind = Evidence.INDICATIVE
-                    notes += ("Dry-Run swap gas estimated by Hedera RPC; no additional token fee observed",)
-                if estimated > atomic(self.dex.settings.fee_cap, HBAR_SCALE):
-                    blocks.append("relay gas estimate exceeds the native fee cap")
-                notes += ("Partial subtotal includes the available relay gas estimate",)
-            reference = self._paper_fee_samples.get(side)
-            if (kind == Evidence.PARTIAL and reference is not None and hts_observation is not None
-                    and hts_observation.usdc_fees == ((), (), ()) and hts_observation.whbar_fees == ((), (), ())):
-                estimated, samples = reference
-                kind = Evidence.INDICATIVE
-                notes = (f"Dry-Run swap gas uses {samples} historical EVM receipts; paper wallet starts ready",)
-        known = (quote.liquidity.usdc_fee(estimated) + hts if full
-                 else quote.liquidity.usdc_fee(estimated) if self.public_fee_estimates and estimated else ZERO)
-        bounded = quote.liquidity.usdc_fee(maximum) + hts if full else ZERO
-        required = [("HBAR", self.dex.settings.reserve + (ZERO if buy else quote.amount)
-                     + (Decimal(maximum) / HBAR_SCALE if full else ZERO))]
-        if buy:
-            required.append(("USDC", bound + hts))
-        leg = Leg(DEX, "HBAR", "USDC", side, quote.amount, quote.amount, observed, bound,
-                  known, bounded, None, None, tuple(required), "Router", quote.received, quote.expires,
-                  kind, notes, ("pool fee and price impact",), tuple(funding_unknown), tuple(blocks),
-                  quote.block, bool(full) or not self.public_fee_estimates,
-                  (("HBAR", Decimal(estimated) / HBAR_SCALE), ("USDC", hts)) if kind != Evidence.PARTIAL else None)
-        if self.logger:
-            self.logger.debug("SaucerSwap %s block=%s reserve_hbar=%s reserve_usdc=%s bound=%s "
-                              "known_cost=%s bounded_cost=%s relay_or_native_tinybars=%s expiry=%s",
-                              side, quote.block, quote.liquidity.hbar, quote.liquidity.usdc, bound,
-                              known, bounded, estimated, quote.expires)
-        return leg

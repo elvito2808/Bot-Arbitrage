@@ -17,12 +17,11 @@ from typing import Protocol
 from eth_account import Account
 from eth_utils import to_checksum_address
 
-from dex.saucerswap.config import address, atomic
-from dex.saucerswap.execution import Status
-from dex.saucerswap.opportunity import MarketQuote
-from dex.saucerswap.rpc import RpcError
+from execution_model import Status
+from arbitrage import MarketQuote
+from rpc import RpcError
 
-from .config import CHAIN_ID, M_USDT, ROUTER, STABLE_SCALE, native_units
+from .config import CHAIN_ID, M_USDT, ROUTER, STABLE_SCALE, address, atomic, native_units
 
 
 @dataclass(frozen=True)
@@ -115,7 +114,7 @@ def plan_trade(dex, side, quote, wallet, balances, market, estimate, nonce, *, p
         raise RpcError("secondary route requires the integrated settlement coordinator")
     steps, maximum = bounded_steps(dex, side, quote, wallet, balances, estimate, nonce)
     intent = steps[-1][0]
-    if (not isinstance(market, MarketQuote) or market.hbar_units != quote.amount
+    if (not isinstance(market, MarketQuote) or market.base_units != quote.amount
             or not isfinite(market.expires) or dex.clock() >= min(quote.expires, market.expires)):
         raise RpcError("fresh full-volume opposing market quote unavailable")
     amounts = (market.buy_total, market.sell_total, market.buy_fee, market.sell_fee)

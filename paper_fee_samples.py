@@ -7,15 +7,13 @@ import re
 from eth_abi import decode
 from eth_abi.exceptions import DecodingError
 
-from dex.saucerswap.config import WEIBARS_PER_TINYBAR
-from dex.saucerswap.rpc import RpcError, quantity
-from network_read import read_budget
+from network_read import RpcError, read_budget
 
 
 def load_hashes(path):
     try:
         raw = json.loads(Path(path).read_text())
-        if not isinstance(raw, dict) or raw.keys() - {"HBAR", "METIS"}:
+        if not isinstance(raw, dict) or raw.keys() - {"METIS"}:
             raise ValueError
         for sides in raw.values():
             if not isinstance(sides, dict) or sides.keys() - {"buy", "sell"}:
@@ -30,7 +28,7 @@ def load_hashes(path):
         raise ValueError("invalid Dry-Run fee transaction samples") from None
 
 
-def read_samples(dex, side, hashes, *, router, methods, abi, selector, route, path_index, finalized=None):
+def read_samples(dex, side, hashes, *, router, methods, abi, selector, route, path_index, finalized):
     values = []
     for identity in hashes:
         try:
@@ -50,21 +48,10 @@ def read_samples(dex, side, hashes, *, router, methods, abi, selector, route, pa
                     continue
                 if decode(abi[method][0], data[4:])[path_index[side]] != route[side]:
                     continue
-                if finalized is not None:
-                    observed = finalized(identity)
-                    if (observed is not None and observed.succeeded and observed.block_hash == tx.get("blockHash")
-                            and observed.network_fee > 0):
-                        values.append(observed.network_fee)
-                    continue
-                receipt = dex.rpc("eth_getTransactionReceipt", identity)
-                if (not isinstance(receipt, dict) or receipt.get("transactionHash") != identity
-                        or receipt.get("status") != "0x1" or receipt.get("blockNumber") != tx.get("blockNumber")
-                        or receipt.get("blockHash") != tx.get("blockHash")
-                        or dex._block_hash(receipt["blockNumber"]) != receipt.get("blockHash")):
-                    continue
-                bill = quantity(receipt.get("gasUsed")) * quantity(receipt.get("effectiveGasPrice"))
-                if bill:
-                    values.append(-(-bill // WEIBARS_PER_TINYBAR))
+                observed = finalized(identity)
+                if (observed is not None and observed.succeeded and observed.block_hash == tx.get("blockHash")
+                        and observed.network_fee > 0):
+                    values.append(observed.network_fee)
         except (RpcError, OSError, ValueError, KeyError, TypeError, DecodingError):
             continue
     if not values:

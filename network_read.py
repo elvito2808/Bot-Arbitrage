@@ -7,6 +7,14 @@ from time import monotonic
 import socket
 
 
+class RpcError(RuntimeError):
+    pass
+
+
+class TransportError(RpcError):
+    """Application-generated network diagnostic with no response text or URL."""
+
+
 _scope = ContextVar("network_read_scope", default=(float("inf"), None))
 
 

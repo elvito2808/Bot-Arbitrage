@@ -1,9 +1,8 @@
-"""Read-only JSON-RPC transport and source-derived ABI encoding."""
+"""Read-only JSON-RPC transport."""
 
 from contextvars import ContextVar
 import json
 import logging
-from pathlib import Path
 from http.client import HTTPException
 import socket
 import ssl
@@ -16,31 +15,9 @@ from urllib3.connectionpool import HTTPSConnectionPool
 from urllib3.exceptions import NameResolutionError
 from web3 import Web3
 
-from network_read import ReadRequests, dial
+from network_read import ReadRequests, RpcError, TransportError, dial
 
-from Crypto.Hash import keccak
-from eth_abi import decode, encode
-from eth_abi.exceptions import DecodingError, EncodingError
-
-from .config import https_rpc
-
-
-ABI = json.loads((Path(__file__).parent / "abi" / "v1.json").read_text())
-
-
-def calldata(method, *args):
-    inputs, _ = ABI[method]
-    signature = f"{method}({','.join(inputs)})"
-    selector = keccak.new(digest_bits=256, data=signature.encode("ascii")).digest()[:4]
-    return "0x" + (selector + encode(inputs, args)).hex()
-
-
-class RpcError(RuntimeError):
-    pass
-
-
-class TransportError(RpcError):
-    """Application-generated network diagnostic with no response text or URL."""
+from config import https_rpc
 
 
 def failure_reason(error):
@@ -307,22 +284,3 @@ def quantity(value):
     if result < 0 or hex(result) != value.lower():
         raise RpcError("invalid RPC quantity")
     return result
-
-
-def contract_call(rpc, block, target, method, *args):
-    raw = rpc("eth_call", {"to": target, "data": calldata(method, *args)}, block)
-    return decode_contract_result(method, raw)
-
-
-def decode_contract_result(method, raw):
-    try:
-        if not isinstance(raw, str) or not raw.startswith("0x"):
-            raise ValueError("invalid RPC data")
-        payload = bytes.fromhex(raw[2:])
-        outputs = ABI[method][1]
-        values = decode(outputs, payload)
-        if encode(outputs, values) != payload:
-            raise ValueError("noncanonical ABI response")
-    except (ValueError, TypeError, OverflowError, DecodingError, EncodingError):
-        raise RpcError(f"{method} returned invalid ABI data") from None
-    return values[0] if len(values) == 1 else values

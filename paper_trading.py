@@ -12,19 +12,23 @@ import sqlite3
 from arbitrage import ZERO, _money
 
 
-ASSETS = {"SaucerSwap": {"HBAR", "USDC"}, "NetSwap": {"METIS", "m.USDT"},
-          "KuCoin": {"HBAR", "METIS", "USDT"}}
+ASSETS = {"NetSwap": {"METIS", "m.USDT"},
+          "KuCoin": {"METIS", "USDT"}}
 
 
 def read_balances(path):
     try:
         raw = json.loads(Path(path).read_text(), parse_float=Decimal)
-        if set(raw) != ASSETS.keys():
+        # Older paper files may include unrelated venues and exchange assets.
+        # Only project active balances. Never rewrite the owner's source file.
+        if not isinstance(raw, dict) or not ASSETS.keys() <= raw.keys():
             raise ValueError
         balances = {}
         for venue, required in ASSETS.items():
             amounts = raw[venue]
             allowed = required | {"KuCoin": {"KCS"}, "NetSwap": {"m.USDC"}}.get(venue, set())
+            if venue == "KuCoin" and raw.keys() - ASSETS.keys():
+                amounts = {key: value for key, value in amounts.items() if key in allowed}
             if not required <= amounts.keys() <= allowed:
                 raise ValueError
             converted = {asset: Decimal(value) for asset, value in amounts.items()
