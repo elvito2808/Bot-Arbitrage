@@ -8,3 +8,10 @@ logs/
 /simulation-runs/
 
 /paper-balances.json
+
+# Local service account material
+readonly.env
+credentials/
+metis-signing-key
+kucoin-order
+kucoin-uid

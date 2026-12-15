@@ -99,7 +99,7 @@ class IntegratedSimulationWorker(Worker):
         mode = changes.get("mode", self.mode)
         if mode == "Normal":
             if self.execution is None or not self.execution.session.authorized():
-                raise ValueError("integrated Normal activation is unavailable")
+                raise ValueError("no active Normal execution session")
             return replace(self.dex.settings, **{key: value for key, value in changes.items() if key != "mode"}), mode
         return super()._candidate(changes)
 

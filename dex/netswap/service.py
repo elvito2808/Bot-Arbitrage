@@ -1,4 +1,4 @@
-"""METIS service. Dry-Run is read-only and Normal requires explicit owner authorization."""
+"""METIS service. One execution mode covers all enabled routes."""
 from dataclasses import dataclass, replace
 from decimal import Decimal
 import json
@@ -25,12 +25,12 @@ class ServiceSettings(Settings):
     mode: str = "Dry-Run"
 
 
-def config(path, *, allow_held=False):
+def config(path):
     raw = json.loads(path.read_text())
     if not isinstance(raw, dict):
         raise ValueError("configuration must be a JSON object")
-    if raw.get("mode") != "Dry-Run" and not (allow_held and raw.get("mode") == "Normal"):
-        raise ValueError("Normal on hold pending reconciliation, authorization")
+    if raw.get("mode") not in ("Dry-Run", "Normal"):
+        raise ValueError("expected Dry-Run or Normal")
     allowed = {"mode", "amount", "interval", "retry_interval", "balance_interval", "profit_threshold",
                "max_loss", "second_leg_retries", "enabled", "usdc"}
     if raw.keys() - allowed:
@@ -76,6 +76,8 @@ def diagnostic(stage, error):
         return f"{stage}: invalid setting; check mode, amounts, intervals and enabled flags"
     if isinstance(error, BlockingIOError):
         return f"{stage}: another process holds the lock"
+    if isinstance(error, sqlite3.Error):
+        return f"{stage}: execution database error ({getattr(error, 'sqlite_errorname', 'SQLite')})"
     reason = failure_reason(error)
     if isinstance(error, (RpcError, Unavailable)):
         # Map known failures to fixed categories without echoing any exception arguments.
@@ -84,6 +86,13 @@ def diagnostic(stage, error):
                                   ("429", "rate limited"), ("dns", "DNS resolution failed"),
                                   ("tls", "TLS failure"), ("reorg", "block reorganized"),
                                   ("depth", "insufficient depth"), ("credential", "credentials unavailable"),
+                                  ("allowance", "check allowance and stable balance"),
+                                  ("nonce", "ambiguous or unavailable nonce"),
+                                  ("insufficient", "insufficient funds or reserve"),
+                                  ("gas", "gas estimate or cap invalid"),
+                                  ("signing", "wallet key mismatch or signing failure"),
+                                  ("clock", "exchange time or request deadline invalid"),
+                                  ("mode", "service mode or runtime gate changed"),
                                   ("chain", "check chain ID"), ("rest", "REST request failed")):
             if keyword in message:
                 reason = category
@@ -104,12 +113,15 @@ class BalanceTimer:
     def ready(self):
         return not self.wake.is_set() and self.clock() < self.until
 
-    def run(self, stop, read, interval, retry, log, stage):
+    def run(self, stop, read, interval, retry, log, stage, *, timing=None):
         while not stop.is_set():
             self.until = 0
             self.wake.clear()
             if stop.is_set():
                 break
+            if timing:
+                current = timing()
+                interval, retry = current.balance_interval, current.retry_interval
             due = self.clock() + interval
             try:
                 read()

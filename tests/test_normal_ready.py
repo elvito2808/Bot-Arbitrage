@@ -1,33 +1,12 @@
-import json
-from hashlib import sha256
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from eth_utils import keccak
 from rpc import RpcError
-from dex.netswap.normal import MetisPort, owner_granted
+from dex.netswap.normal import MetisPort
 
 
 class NormalEvidenceTests(unittest.TestCase):
-    def test_separate_owner_grant_binds_time_config_wallet_and_uid(self):
-        with TemporaryDirectory() as directory:
-            config = Path(directory, "service.json")
-            config.write_text('{"mode":"Normal"}')
-            grant = config.with_name("owner-grant")
-            grant.write_text(json.dumps(dict(mission="METIS-OWNER-SIMPLIFY-001", authorize_normal=True, chain=1088,
-                                expires_unix=200, wallet="0xabc", kucoin_uid="123",
-                                config_sha256=sha256(config.read_bytes()).hexdigest())))
-            with patch("dex.netswap.normal.GRANT", grant), patch("dex.netswap.normal.time", return_value=100):
-                self.assertTrue(owner_granted(config, "0xABC", "123"))
-                self.assertFalse(owner_granted(config, "0xDEF", "123"))
-                self.assertFalse(owner_granted(config, "0xABC", "456"))
-                with patch("dex.netswap.normal.time", return_value=200):
-                    self.assertFalse(owner_granted(config, "0xABC", "123"))
-                config.write_text('{"mode":"Dry-Run"}')
-                self.assertFalse(owner_granted(config, "0xABC", "123"))
-
     def test_rpc_boundary_and_unknown_settlement(self):
         dex, writer = Mock(), Mock()
         port = MetisPort(dex, lambda: False, writer)

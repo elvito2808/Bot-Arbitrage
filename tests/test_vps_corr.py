@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 import execution_journal
 from lock_fixture import isolated_lock
 import metis_cli
+from dex.netswap import cli
 from metis_service import BalanceTimer, config, diagnostic
 from rpc import RpcError
 from kucoin.transport import Unavailable
@@ -60,7 +61,7 @@ class VPSRegression(unittest.TestCase):
         for mode in ("Normal", "Dry-Run"):
             path = self.root / "service.json"
             path.write_text(json.dumps({"mode": mode, "usdc": {}}))
-            settings, retry = config(path, allow_held=True)
+            settings, retry = config(path)
             for route in (settings, settings.usdc):
                 self.assertEqual((route.interval, retry, route.quote_validity, route.balance_interval),
                                  (5, 5, 10, 1800))
@@ -178,13 +179,13 @@ class VPSRegression(unittest.TestCase):
         log.parent.mkdir(parents=True)
         for back in ("", "0"):
             output = StringIO()
-            with patch.object(metis_cli, "CONFIG", path), patch.object(metis_cli, "STATE", self.root), patch(
+            with patch.object(cli, "CONFIG", path), patch.object(cli, "STATE", self.root), patch(
                     "builtins.input", side_effect=["5", "5", back, "8", "0", "0"]), patch(
-                    "metis_cli.subprocess.run") as tail, patch("metis_cli.edit") as edit, redirect_stdout(output):
+                    "dex.netswap.cli.subprocess.run") as tail, patch("dex.netswap.cli.edit") as edit, redirect_stdout(output):
                 metis_cli.menu()
             self.assertIn("Dry-Run", output.getvalue())
             self.assertIn("No trades recorded", output.getvalue())
             self.assertNotIn("failed", output.getvalue())
             edit.assert_not_called()
-            tail.assert_not_called()
+            self.assertTrue(all(call.args[0][:2] == ["systemctl", "show"] for call in tail.call_args_list))
             log.touch()

@@ -2,7 +2,8 @@
 
 from collections import defaultdict
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from contextvars import ContextVar
+from dataclasses import replace
 from decimal import Decimal, localcontext
 import json
 import sqlite3
@@ -17,19 +18,6 @@ from execution_model import Actual, Policy, ZERO
 from settlement import Observation, Position, reconcile
 
 
-@dataclass(frozen=True)
-class Activation:
-    stage_accepted: bool = False
-    offline_tests_verified: bool = False
-    owner_vps_verified: bool = False
-    deployment_verified: bool = False
-    fees_verified: bool = False
-    explicitly_authorized: bool = False
-
-    def granted(self):
-        return all(value is True for value in vars(self).values())
-
-
 def _costs(requirements):
     costs = defaultdict(Decimal)
     for req in requirements:
@@ -42,21 +30,21 @@ def _costs(requirements):
 class ExecutionSession:
     """Shared by all execution workers while host ownership is held."""
 
-    def __init__(self, journal, ownership, activation, account_audit, *, clock=monotonic):
-        self.journal, self.ownership, self.activation = journal, ownership, activation
-        self.account_audit, self.clock = account_audit, clock
+    def __init__(self, journal, ownership, read_mode, *, clock=monotonic):
+        self.journal, self.ownership, self.read_mode = journal, ownership, read_mode
+        self.clock = clock
         self.admission = Lock()
         self.restarted = {row["id"] for row in journal.open()}
         self.balances = BalanceManager(journal.inspect, clock=clock)
         self.budgets = {}
+        self.send_deadline = ContextVar("send_deadline", default=float("inf"))
 
     def authorized(self):
         try:
-            proof = self.activation()
-            granted = (proof is True if self.account_audit is None else
-                       isinstance(proof, Activation) and proof.granted() and self.account_audit() is True)
-            return (self.ownership() is True and granted and startup_admitted(self.journal.inspect)
-                    and self.journal.settlement_history_complete())
+            return (self.read_mode() == "Normal" and self.ownership() is True
+                    and startup_admitted(self.journal.inspect)
+                    and self.journal.settlement_history_complete()
+                    and self.clock() < self.send_deadline.get())
         except Exception:
             return False
 
@@ -66,10 +54,10 @@ class ExecutionSession:
 
 
 @contextmanager
-def owned_execution(journal, activation, account_audit, *, clock=monotonic):
+def owned_execution(journal, read_mode, *, clock=monotonic):
     """Keep ownership for the full lifetime of a shared execution session."""
     with execution_ownership() as ownership:
-        yield ExecutionSession(journal, ownership, activation, account_audit, clock=clock)
+        yield ExecutionSession(journal, ownership, read_mode, clock=clock)
 
 
 class TradeCoordinator:
@@ -81,6 +69,7 @@ class TradeCoordinator:
         self._lock = Lock()
         self.stop_requested = lambda: False
         self.reload_requested = lambda: False
+        self.report_failure = None
 
     @property
     def pending(self):
@@ -99,11 +88,15 @@ class TradeCoordinator:
                     for side in ("buy", "sell"):
                         try:
                             result = self._start(side, policy, report)
-                        except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError):
+                        except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError) as error:
+                            if self.report_failure:
+                                self.report_failure(side, error)
                             continue
                         if result is not None:
                             return result
-            except (OSError, sqlite3.Error, RuntimeError, ValueError, ArithmeticError, TypeError, KeyError):
+            except (OSError, sqlite3.Error, RuntimeError, ValueError, ArithmeticError, TypeError, KeyError) as error:
+                if self.report_failure:
+                    self.report_failure("journal or reconciliation", error)
                 return "BLOCKED"
         return None
 
@@ -188,9 +181,13 @@ class TradeCoordinator:
         identity = uuid4().hex
         expiry = min(first.expires, second.expires, baseline.expires)
         with session.admission:
-            if (self._admission_paused() or not session.can_admit() or costs.keys() & journal.uncertain_resources(identity)
+            if self._admission_paused() or not session.can_admit():
+                return None
+            if (costs.keys() & journal.uncertain_resources(identity)
                     or not session.balances.publish(ticket, values, expiry)
                     or not session.balances.reserve(identity, self.worker, requirements, expiry)):
+                if self.report_failure:
+                    self.report_failure("balance reservation unavailable (funds, holds or expiry)", ValueError())
                 return None
             try:
                 journal.start(identity, self.worker, side, policy.record(), resources, baseline.record(), floors)
@@ -231,13 +228,21 @@ class TradeCoordinator:
                                        action.proof, position.record())
                 if self._admission_paused() or not session.authorized() or session.clock() >= expiry:
                     return "UNKNOWN"
+                # A chain-ID read or exchange queue can consume the remaining quote lifetime.
+                token = session.send_deadline.set(expiry)
                 try:
                     action.send()
-                except Exception:
+                except Exception as error:
                     unknown = True
+                    if self.report_failure:
+                        self.report_failure(adapter.name, error)
+                finally:
+                    session.send_deadline.reset(token)
                 self._log(identity, "intent", action.identity, plan.operation, "pending", plan.net, (), None, seq)
             return "UNKNOWN" if unknown else "PENDING"
-        except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError, KeyError):
+        except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError, KeyError) as error:
+            if self.report_failure:
+                self.report_failure("preparation or dispatch", error)
             return "BLOCKED"
 
     def _paired_result(self, trade, timeout):
@@ -258,7 +263,9 @@ class TradeCoordinator:
                 start = session.clock()
                 try:
                     actual = adapter.reconcile(action["identity"], json.loads(action["intent"]), timeout)
-                except (OSError, RuntimeError, ValueError, TypeError, ArithmeticError, KeyError):
+                except (OSError, RuntimeError, ValueError, TypeError, ArithmeticError, KeyError) as error:
+                    if self.report_failure:
+                        self.report_failure(venue, error)
                     actual = None
                 if not isinstance(actual, Actual) or session.clock() - start >= timeout:
                     results[venue] = None
@@ -403,7 +410,7 @@ class TradeCoordinator:
             position.validate(resources, session.clock())
             journal.intent(identity, len(actions), adapter.name, action.identity, plan.operation, action.proof,
                            position.record())
-        # If the process dies or authorization is revoked here, only lookup
+        # If the process dies or Normal ends here, only lookup
         # this durable identity. An absent order/receipt is not proof of failure.
         if not self._send_allowed(plan, min(expiry, position.expires), initial=not actions):
             return "UNKNOWN"

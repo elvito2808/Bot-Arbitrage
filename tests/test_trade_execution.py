@@ -19,7 +19,7 @@ from dex.netswap.journal import NetSwapJournal
 from execution_model import Actual, FeeValue, Plan, Policy, PreparedAction
 from settlement_fixture import Ledger
 from kucoin.orders import Orders
-from trade_execution import Activation, ExecutionSession, TradeCoordinator
+from trade_execution import ExecutionSession, TradeCoordinator
 
 
 class Crash(BaseException):
@@ -100,7 +100,7 @@ class TradeTest(unittest.TestCase):
         self.journal = NetSwapJournal(self.paths)
         self.now = 100
         self.clock = lambda: self.now
-        self.activation = Activation(True, True, True, True, True, True)
+        self.mode = "Normal"
         self.session = self.restart()
         self.events = []
         self.dex = Venue("FixtureDex", "TEST", self.events, self.clock)
@@ -112,8 +112,7 @@ class TradeTest(unittest.TestCase):
         self.bot = self.coordinator()
 
     def restart(self):
-        return ExecutionSession(NetSwapJournal(self.paths), lambda: True, lambda: self.activation,
-                                lambda: True, clock=self.clock)
+        return ExecutionSession(NetSwapJournal(self.paths), lambda: True, lambda: self.mode, clock=self.clock)
 
     def coordinator(self, worker="TEST", dex=None, market=None):
         dex, market = dex or self.dex, market or self.market
@@ -147,8 +146,7 @@ class TradeTest(unittest.TestCase):
         market = Venue("KuCoin", "METIS", self.events, self.clock)
         dex.ledger = market.ledger = self.ledger
         def bot():
-            return TradeCoordinator(ExecutionSession(NetSwapJournal(self.paths), lambda: True, lambda: True,
-                                    None, clock=self.clock), "METIS", dex, market, self.available)
+            return TradeCoordinator(ExecutionSession(NetSwapJournal(self.paths), lambda: True, lambda: self.mode, clock=self.clock), "METIS", dex, market, self.available)
         worker = bot()
         self.assertEqual(worker.cycle(self.policy), "PENDING")
         dex.results = [(dex_status, 1 if dex_status == "success" else 0,
@@ -186,7 +184,7 @@ class TradeTest(unittest.TestCase):
         from test_kucoin import Rest, OrderPort
         from test_netswap import WALLET
 
-        session = ExecutionSession(self.journal, lambda: True, lambda: True, None, clock=self.clock)
+        session = ExecutionSession(self.journal, lambda: True, lambda: self.mode, clock=self.clock)
         relay = DualRelay()
         dex = NetSwap(relay, None, clock=self.clock)
         port = MetisPort(dex, session.authorized, Mock())
@@ -415,11 +413,11 @@ class TradeTest(unittest.TestCase):
         self.assertEqual(len(self.market.sent), 1)
 
     def test_revocation_after_prepare_and_stop_keep_gate_closed(self):
-        self.dex.on_prepare = lambda: setattr(self, "activation", Activation())
+        self.dex.on_prepare = lambda: setattr(self, "mode", "Dry-Run")
         self.assertEqual(self.cycle(), "PAUSED")
         self.assertFalse(self.dex.sent)
         self.assertEqual(self.cycle(draining=True, continue_trade=False), "ABORTED")
-        self.activation = Activation(True, True, True, True, True, True)
+        self.mode = "Normal"
         stop = Event()
         self.bot.stop_requested = stop.is_set
         self.dex.on_prepare = stop.set
@@ -540,11 +538,11 @@ class TradeTest(unittest.TestCase):
         self.assertEqual(self.cycle(), "BLOCKED")
         self.assertEqual(len(self.dex.sent), 1)
 
-    def test_activation_settings_alone_do_not_grant_and_incomplete_schema_denies(self):
-        self.activation = replace(self.activation, explicitly_authorized=False)
+    def test_dry_run_denies_dispatch_and_incomplete_schema_denies(self):
+        self.mode = "Dry-Run"
         self.assertIsNone(self.cycle())
         self.assertFalse(self.dex.sent)
-        self.activation = replace(self.activation, explicitly_authorized=True)
+        self.mode = "Normal"
         with sqlite3.connect(self.paths["netswap"]) as db:
             db.execute("DROP TABLE netswap")
             db.execute("CREATE TABLE netswap (hash TEXT)")
