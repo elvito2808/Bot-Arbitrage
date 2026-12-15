@@ -1,5 +1,9 @@
 # Bot-Arbitrage — Project Roadmap / نقشه راه
 
+## FINAL-OWNER-ACCEPT-001 — 2026-12-15
+
+مالک نسخه `86db6258262cb2e945e87b22443304817f1d754c` را پس از مشاهده چرخه‌های VPS و قالب جدید پذیرفت و دستور نهایی‌سازی main و حذف شاخه‌های اضافی را صادر کرد. PR #13 ادغام شد. توسعه محدوده فعلی METIS پایان یافت. 230 آزمون آفلاین طبق گزارش Codex؛ VPS طبق خروجی مالک، نه اجرای مستقل Agent 0. Normal و HBAR در سرویس فعلی غیرفعال هستند. این ثبت بر وضعیت‌های تاریخی متعارض مقدم است. [راهنمای نهایی](README.md) · [شواهد تحویل](project/evidence/METIS-LOG-FORMAT-001.md).
+
 ## METIS-VPS-CORR-001 — PR 13
 
 [Delivery evidence and owner VPS upgrade](project/evidence/METIS-VPS-CORR-001.md) · 226 offline tests passed. Install the shared tmpfiles lock before service startup. Both routes use 1800-second periodic refresh with immediate updates after successful or incomplete trades. Normal remains inactive. Owner validation precedes the final multi-day Dry-Run.
@@ -10,8 +14,8 @@
 
 > **مرجع اصلی و الزامی پروژه.** هر گفتگوی جدید، هر عامل کدنویسی و هر مرحله اجرا باید **قبل از هر اقدام** آخرین نسخه این فایل را از شاخه `main` بخواند و با تصمیمات، وضعیت و موارد باز آن هماهنگ شود.
 >
-> **آخرین به‌روزرسانی:** 2026-12-08
-> **وضعیت کل پروژه:** اصلاحات آفلاین FINAL-INTEGRATION-001 منتشر شدند. تکمیل نهایی باز و Normal غیرفعال است.
+> **آخرین به‌روزرسانی:** 2026-12-15
+> **وضعیت کل پروژه:** نسخه نهایی محدوده فعلی METIS پذیرفته و ادغام شد؛ Normal غیرفعال است.
 > **مخزن اصلی:** `elvito2808/Bot-Arbitrage` — private — `main`
 > **مالک تصمیمات:** مالک پروژه؛ هیچ فرض نامطمئنی به‌جای تأیید مالک ثبت نشود.
 
