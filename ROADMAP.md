@@ -1,5 +1,9 @@
 # Bot-Arbitrage — Project Roadmap / نقشه راه
 
+## CLI-TX-CONTROLS-001 — 2026-12-15
+
+Owner requested CLI editing of shared NetSwap `slippage_bps`, `deadline` (seconds), and `fee_cap` (METIS, L2 transaction gas). Defaults remain 1, 30, 0.01. Both routes inherit the controls; existing atomic config validation and reload boundaries are retained. Added offline CLI persistence and rejection test; suite not executed by Agent 0. Owner authorized merging PRs #15 and #16; no VPS or live execution authorized by this change.
+
 ## CLI-NORMAL-FINAL-CORR-001 — PR #16
 
 هر دو گزینهٔ Status فقط ActiveState را می‌خوانند. Profit سهم ارزش‌گذاری مستقل، سود محاسبه‌شده با Fill VWAP همان سفارش و مبالغ تاریخی فاقد نوع ارزش‌گذاری را جدا نمایش می‌دهد. نتیجهٔ نامعلوم در جمع وارد نمی‌شود.
