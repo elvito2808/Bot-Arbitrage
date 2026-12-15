@@ -156,6 +156,9 @@ class TradeTest(unittest.TestCase):
         market.results = [(market_status, 1 if market_status == "success" else 0,
                            101 if market_status == "success" else 0, 0)]
         self.assertEqual(bot().cycle(self.policy), expected)
+        with sqlite3.connect(self.paths["kucoin"]) as db:
+            pnl, = db.execute("SELECT realized FROM arb_trades").fetchone()
+        self.assertEqual(pnl, "0.99" if expected == "COMPLETE" else None)
         self.assertFalse(worker.pending)
         self.assertEqual((len(dex.sent), len(market.sent)), (1, 1))
 
@@ -229,7 +232,7 @@ class TradeTest(unittest.TestCase):
             self.assertFalse(bot.pending)
             with sqlite3.connect(self.paths["kucoin"]) as db:
                 realized, detail = db.execute("SELECT realized,disposition FROM arb_trades").fetchone()
-            self.assertIsNone(realized)
+            self.assertEqual(D(realized), D("9.81256799999999989"))
             self.assertIn("0.047", detail)
             self.assertIn("METIS", detail)
 
@@ -302,7 +305,7 @@ class TradeTest(unittest.TestCase):
                     self.assertEqual(market.sent[-1][1:], ("sell" if side == "buy" else "buy", D(1)))
                     with sqlite3.connect(self.paths["kucoin"]) as db:
                         self.assertEqual(db.execute("SELECT realized FROM arb_trades WHERE id=?", (trade["id"],)).fetchone(),
-                                         ("0.7",) if worker == "TEST" else (None,))
+                                         ("0.7",))
 
     def test_strict_threshold_and_loss_equality_for_completion(self):
         self.market.prices["sell"] = D("100.15")
@@ -734,7 +737,7 @@ class TradeTest(unittest.TestCase):
         self.assertEqual(self.cycle(), "COMPLETE")
         self.assertEqual(peer.cycle(self.policy), "COMPLETE")
         with sqlite3.connect(self.paths["kucoin"]) as db:
-            self.assertEqual(db.execute("SELECT realized FROM arb_trades ORDER BY worker").fetchall(), [(None,), ("1",)])
+            self.assertEqual(db.execute("SELECT realized FROM arb_trades ORDER BY worker").fetchall(), [("1",), ("1",)])
 
     def test_host_lock_fences_second_owner_and_releases(self):
         from lock_fixture import isolated_lock

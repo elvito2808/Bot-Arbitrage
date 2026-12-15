@@ -286,16 +286,32 @@ class TradeCoordinator:
             outcome = "INCOMPLETE"
         else:
             outcome = "FAILED"
+        realized, valuation = None, None
+        if outcome == "COMPLETE":
+            dex, market = results[self.dex.name], results[self.market.name]
+            # Adapter cash already includes pool impact and quote-currency fees.
+            # A DEX may value native fees using the matched fill after both legs settle.
+            buy = trade["side"] == "buy"
+            matched = dex.cash < 0 < market.cash if buy else market.cash < 0 < dex.cash
+            if matched and dex.net > 0 and dex.net == Decimal(json.loads(trade["policy"])["amount"]):
+                value_pair = getattr(self.dex, "value_pair", None)
+                if value_pair and dex.valuation is None:
+                    realized, valuation = value_pair(dex, market)
+                elif dex.realized is not None and market.realized is not None:
+                    realized = dex.realized + market.realized
         # Preserve legacy unresolved INCOMPLETE holds separately from final one-sided fills.
         state = "INCOMPLETE_FINAL" if outcome == "INCOMPLETE" else outcome
         with session.admission:
-            journal.finish(identity, state, None, {"venues": statuses, "outcome": outcome,
+            journal.finish(identity, state, realized, {"venues": statuses, "outcome": outcome,
+                           "operations": {a["venue"]: a["identity"] for a in actions},
+                           "valuation": valuation,
+                           "pnl_quality": "fill_vwap" if valuation else "exact" if realized is not None else "unknown",
                            "observed": {v: a.record() for v, a in results.items()}})
             session.balances.invalidate(self._resources(trade))
             session.balances.settle(identity, self.worker, "success" if outcome == "COMPLETE" else "failure",
                                     reconciled=True)
             session.budgets.pop(identity, None)
-        self._log(identity, "trade", "-", str(statuses), outcome, None, (), None, None)
+        self._log(identity, "trade", "-", str(statuses), outcome, None, (), realized, None)
         return outcome
 
     def _advance(self, trade, continue_trade, runtime_policy):

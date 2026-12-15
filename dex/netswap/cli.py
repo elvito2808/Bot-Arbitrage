@@ -1,6 +1,6 @@
 """NetSwap operator controls for the systemd-owned service."""
 from contextlib import closing, contextmanager
-from decimal import Decimal
+from decimal import Decimal, localcontext
 import fcntl
 import json
 import os
@@ -161,7 +161,14 @@ def history():
         rows = db.execute("SELECT id,state,realized FROM arb_trades WHERE worker IN ('METIS','METIS/m.USDC')").fetchall()
     terminal = {"COMPLETE", "FIRST_FAILED", "ABORTED", "FAILED", "INCOMPLETE_FINAL"}
     exact = [Decimal(pnl) for _, state, pnl in rows if state in terminal and pnl is not None]
-    print("Attributed actual net subtotal (USDT)", sum(exact, Decimal(0)))
+    with localcontext() as precision:
+        precision.prec = 100
+        print("Normal actual net subtotal (USDT)", sum(exact, Decimal(0)) if exact else "unknown")
+    print("Terminal trades with known P&L", len(exact))
+    print("Terminal trades with unknown P&L", sum(state in terminal and pnl is None for _, state, pnl in rows))
+    print("Completed with unknown P&L", [key for key, state, pnl in rows if state == "COMPLETE" and pnl is None])
+    print("Incomplete / open exposure", [key for key, state, _ in rows if state in {"INCOMPLETE", "INCOMPLETE_FINAL"}])
+    print("Failed / aborted", [key for key, state, _ in rows if state in {"FAILED", "FIRST_FAILED", "ABORTED"}])
     print("Unresolved operations", [key for key, state, _ in rows if state not in terminal])
     print("Terminal operations with unknown P&L", [key for key, state, pnl in rows if state in terminal and pnl is None])
 
