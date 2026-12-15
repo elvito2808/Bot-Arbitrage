@@ -79,6 +79,12 @@ def service_state():
     return result.stdout.strip()
 
 
+def status_label():
+    labels = {"active": "Running", "inactive": "Stopped", "failed": "Failed",
+              "activating": "Starting", "deactivating": "Stopping"}
+    return labels.get(service_state(), "Unknown")
+
+
 def clean_stop():
     result = subprocess.run(["systemctl", "show", "-p", "Result", "--value", UNIT],
                             capture_output=True, text=True, check=True)
@@ -158,25 +164,48 @@ def history():
         print("Actual P&L and unresolved operations unknown. No execution journal configured.")
         return
     with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        rows = db.execute("SELECT id,state,realized FROM arb_trades WHERE worker IN ('METIS','METIS/m.USDC')").fetchall()
+        columns = {col[1] for col in db.execute("PRAGMA table_info(arb_trades)")}
+        detail = "disposition" if "disposition" in columns else "NULL"
+        rows = db.execute(f"SELECT id,state,realized,{detail} FROM arb_trades "
+                          "WHERE worker IN ('METIS','METIS/m.USDC')").fetchall()
     terminal = {"COMPLETE", "FIRST_FAILED", "ABORTED", "FAILED", "INCOMPLETE_FINAL"}
-    exact = [Decimal(pnl) for _, state, pnl in rows if state in terminal and pnl is not None]
+    groups = {"exact": [], "fill_vwap": [], "unclassified": []}
+    trades = []
+    for identity, state, pnl, disposition in rows:
+        trades.append((identity, state, pnl))
+        if state not in terminal or pnl is None:
+            continue
+        # Older journals can contain amounts without method metadata.
+        try:
+            evidence = json.loads(disposition or "{}")
+        except (ValueError, TypeError):
+            evidence = {}
+        quality = evidence.get("pnl_quality") if isinstance(evidence, dict) else None
+        group = quality if quality in ("exact", "fill_vwap") else "unclassified"
+        groups[group].append(Decimal(pnl))
+    known = [value for amounts in groups.values() for value in amounts]
     with localcontext() as precision:
         precision.prec = 100
-        print("Normal actual net subtotal (USDT)", sum(exact, Decimal(0)) if exact else "unknown")
-    print("Terminal trades with known P&L", len(exact))
-    print("Terminal trades with unknown P&L", sum(state in terminal and pnl is None for _, state, pnl in rows))
-    print("Completed with unknown P&L", [key for key, state, pnl in rows if state == "COMPLETE" and pnl is None])
-    print("Incomplete / open exposure", [key for key, state, _ in rows if state in {"INCOMPLETE", "INCOMPLETE_FINAL"}])
-    print("Failed / aborted", [key for key, state, _ in rows if state in {"FAILED", "FIRST_FAILED", "ABORTED"}])
-    print("Unresolved operations", [key for key, state, _ in rows if state not in terminal])
-    print("Terminal operations with unknown P&L", [key for key, state, pnl in rows if state in terminal and pnl is None])
+        print("Combined Normal results include any Fill VWAP calculations shown below.")
+        print("Normal actual net subtotal (USDT)", sum(known, Decimal(0)) if known else "unknown")
+        for key, label in (("exact", "Independent valuation"),
+                           ("fill_vwap", "Calculated using matched KuCoin Fill VWAP for METIS gas (stablecoins 1:1)"),
+                           ("unclassified", "Valuation method unavailable")):
+            amounts = groups[key]
+            print(label, "| trades", len(amounts), "| USDT", sum(amounts, Decimal(0)) if amounts else "n/a")
+    print("Terminal trades with known P&L", len(known))
+    print("Terminal trades with unknown P&L", sum(state in terminal and pnl is None for _, state, pnl in trades))
+    print("Completed with unknown P&L", [key for key, state, pnl in trades if state == "COMPLETE" and pnl is None])
+    print("Incomplete / open exposure", [key for key, state, _ in trades if state in {"INCOMPLETE", "INCOMPLETE_FINAL"}])
+    print("Failed / aborted", [key for key, state, _ in trades if state in {"FAILED", "FIRST_FAILED", "ABORTED"}])
+    print("Unresolved operations", [key for key, state, _ in trades if state not in terminal])
+    print("Terminal operations with unknown P&L", [key for key, state, pnl in trades if state in terminal and pnl is None])
 
 
 def action(command):
     try:
         if command == "status":
-            control(command)
+            print("NetSwap Status:", status_label())
             return
         with operator_lock():
             if command in {"start", "restart"} and config(CONFIG)[0].mode == "Normal":
@@ -190,11 +219,10 @@ def menu():
     while True:
         try:
             try:
-                status = service_state()
+                label = status_label()
             except (OSError, subprocess.CalledProcessError) as error:
                 show_error(error)
                 return
-            label = {"active": "Running", "inactive": "Stopped"}.get(status, status or "Unknown")
             try:
                 mode = config(CONFIG)[0].mode
             except (OSError, ValueError, TypeError):

@@ -123,7 +123,8 @@ class MissionTest(unittest.TestCase):
         with patch("builtins.input", side_effect=["5", "4", "0", "0"]), patch(
                 "dex.netswap.cli.subprocess.run") as control:
             metis_cli.menu()
-        control.assert_any_call(["systemctl", "--no-pager", "status", cli.UNIT], check=True)
+        control.assert_any_call(["systemctl", "show", "-p", "ActiveState", "--value", cli.UNIT],
+                                capture_output=True, text=True, check=True)
         with patch("sys.argv", ["main_bot", "--integrated-hbar"]), patch("main_bot._market") as market:
             with self.assertRaises(SystemExit):
                 main_bot.main()

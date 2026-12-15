@@ -146,3 +146,21 @@ class NormalProfitTests(unittest.TestCase):
         self.assertIn("Terminal trades with unknown P&L 3", report)
         self.assertIn("Incomplete / open exposure ['open']", report)
         self.assertIn("Failed / aborted ['fail']", report)
+
+    def test_profit_methods_survive_reopening_without_reclassifying_history(self):
+        with sqlite3.connect(self.db) as db:
+            db.executemany("""INSERT INTO arb_trades(id,worker,side,policy,resources,state,realized,disposition)
+                            VALUES (?, 'METIS','buy','{}','[]','COMPLETE',?,?)""",
+                           [("profit", "3", '{"pnl_quality":"exact"}'),
+                            ("loss", "-2", '{"pnl_quality":"fill_vwap"}'),
+                            ("flat", "0", '{"pnl_quality":"fill_vwap"}'),
+                            ("legacy", "1", None), ("missing", None, '{"pnl_quality":"unknown"}')])
+        before = self.db.read_bytes()
+        report = self.profit()
+        self.assertEqual(report, self.profit())
+        self.assertEqual(before, self.db.read_bytes())
+        self.assertIn("Independent valuation | trades 1 | USDT 3", report)
+        self.assertIn("KuCoin Fill VWAP for METIS gas (stablecoins 1:1) | trades 2 | USDT -2", report)
+        self.assertIn("Valuation method unavailable | trades 1 | USDT 1", report)
+        self.assertIn("Terminal trades with unknown P&L 1", report)
+        self.assertIn("Normal actual net subtotal (USDT) 2", report)

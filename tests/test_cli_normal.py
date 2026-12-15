@@ -255,7 +255,8 @@ class OperatorTests(unittest.TestCase):
         with patch.dict(metis_cli.DEXES, entries, clear=True), patch("builtins.input", side_effect=["4", "0"]):
             metis_cli.menu()
         self.assertIn("Missing controls unavailable", self.output.getvalue())
-        self.assertEqual(self.actions, [("status", "Dry-Run")])
+        self.assertIn("NetSwap Status: Stopped", self.output.getvalue())
+        self.assertEqual(self.actions, [])
 
     def test_invalid_runtime_credentials_sanitized_in_service_log(self):
         self.choose("2")
