@@ -35,12 +35,12 @@ def edit(path, field, value, *, mode_change=False):
             if value.lower() not in {"true", "false"}:
                 raise ValueError("enabled must be true or false")
             value = value.lower() == "true"
-        elif field in {"interval", "retry_interval", "balance_interval"}:
+        elif field in {"interval", "retry_interval", "balance_interval", "slippage_bps", "deadline"}:
             value = int(value)
         elif field == "mode" and mode_change:
             if value not in {"Normal", "Dry-Run"}:
                 raise ValueError("invalid mode")
-        elif field not in {"amount", "profit_threshold", "max_loss"}:
+        elif field not in {"amount", "profit_threshold", "max_loss", "fee_cap"}:
             raise ValueError("unsupported setting")
         target[field] = value
         stat = path.stat()
@@ -246,6 +246,8 @@ def menu():
                               "enabled", route.enabled)
                 print("interval", settings.interval, "retry_interval", settings.retry_interval,
                       "balance_interval", settings.balance_interval, "max_loss", settings.max_loss)
+                print("slippage_bps", settings.slippage_bps, "(1 = 0.01%)",
+                      "deadline", settings.deadline, "(seconds)", "fee_cap", settings.fee_cap, "(METIS, L2)")
                 field = input("Setting (prefix usdc. for m.USDC, Enter or 0 to go back): ").strip()
                 if field in {"", "0"}:
                     continue
