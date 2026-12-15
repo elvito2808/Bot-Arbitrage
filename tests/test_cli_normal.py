@@ -117,6 +117,23 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual((settings.mode, settings.amount, settings.usdc.amount), ("Normal", 50, 25))
         self.assertFalse(hasattr(settings.usdc, "mode"))
 
+    def test_shared_transaction_controls(self):
+        settings, _ = service.config(self.path)
+        self.assertEqual((settings.slippage_bps, settings.deadline, str(settings.fee_cap)), (1, 30, "0.01"))
+        with patch("builtins.input", side_effect=["5", "slippage_bps", "2", "5", "deadline", "45",
+                                                   "5", "fee_cap", "0.02", "0"]):
+            cli.menu()
+        settings, _ = service.config(self.path)
+        for route in (settings, settings.usdc):
+            self.assertEqual((route.slippage_bps, route.deadline, str(route.fee_cap)), (2, 45, "0.02"))
+        saved = self.path.read_bytes()
+        for field, value in (("slippage_bps", "-1"), ("slippage_bps", "10000"), ("deadline", "0"),
+                             ("fee_cap", "0"), ("fee_cap", "NaN"), ("usdc.fee_cap", "0.03")):
+            with self.assertRaises(ValueError):
+                cli.edit(self.path, field, value)
+            self.assertEqual(self.path.read_bytes(), saved)
+        self.assertEqual(self.actions, [])
+
     def test_menu_add_remove_peer_and_no_pair_entries(self):
         prompts = []
         peer = Mock()
