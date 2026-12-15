@@ -1,12 +1,34 @@
-# Bot-Arbitrage
+# Bot-Arbitrage — نسخه نهایی
 
-## METIS-VPS-CORR-001 — PR 13
+**FINAL-OWNER-ACCEPT-001 — 2026-12-15**
 
-[Delivery evidence and owner VPS upgrade](project/evidence/METIS-VPS-CORR-001.md) · 226 offline tests passed. Install the shared tmpfiles lock before service startup. Both routes use 1800-second periodic refresh with immediate updates after successful or incomplete trades. Normal remains inactive. Owner validation precedes the final multi-day Dry-Run.
+نسخه اجرایی پذیرفته‌شده مالک: `86db6258262cb2e945e87b22443304817f1d754c`. [PR #13](https://github.com/elvito2808/Bot-Arbitrage/pull/13) در main ادغام شد. توسعه محدوده فعلی METIS پایان یافت. Normal غیرفعال است؛ HBAR در سرویس فعلی فعال نیست.
 
-راهنمای پروژه و تصمیمات مالک در [نقشه راه](ROADMAP.md) ثبت شده‌اند.
-ماژول SaucerSwap V1 شامل ابزار تشخیص فقط‌خواندنی و آزمون‌های داخلی است.
-جزئیات منابع، آزمون‌ها، مراحل بررسی روی VPS و موارد باز در [گزارش تحویل](project/evidence/saucerswap/SAUCERSWAP-IMPL-001.md) آمده‌اند.
+## راهنمای نسخه نهایی METIS
+
+- هر دو جهت NetSwap METIS/m.USDT و METIS/m.USDC در برابر KuCoin METIS/USDT؛ حجم پیش‌فرض 50، آستانه 0.15 USDT، چرخه و retry پنج ثانیه، اعتبار قیمت ده ثانیه، تازه‌سازی موجودی 1800 ثانیه.
+- مدل هزینه مصوب: KuCoin 0.1% در USDT، NetSwap/Metis مجموع 0.3% شامل هزینه استخر؛ استیبل‌کوین 1:1. سود Dry-Run فرضی است. هر سمت اجرای واقعی فقط یک تلاش دارد؛ Normal مجوز جداگانه مالک می‌خواهد.
+- تنظیمات در /etc/metis-bot/service.json و balances.json؛ اطلاعات اتصال فقط محلی در readonly.env. [نمونه تنظیمات](examples/metis-service.json)، [موجودی فرضی](examples/paper-balances.json)، [نصب و قفل مشترک VPS](project/evidence/METIS-VPS-CORR-001.md).
+
+```sh
+cd /opt/metis-bot
+.venv/bin/python -m metis_cli
+systemctl status metis-bot.service --no-pager -l
+systemctl start metis-bot.service
+systemctl stop metis-bot.service
+systemctl restart metis-bot.service
+journalctl -u metis-bot.service -f -o cat
+```
+
+منوی اصلی 5 برای METIS؛ زیرمنو 5 تنظیمات، 6 حالت، 7 کنسول، 8 معاملات، 9 خطاها، 10 سود، 0 بازگشت. لاگ‌ها در /var/lib/metis-bot/logs/METIS/ شامل arbitrage_bot.log، trades.log و errors.log هستند. تاریخچه SQLite حفظ می‌شود و موجودی فرضی در Session جدید از تنظیمات اولیه بارگذاری می‌شود.
+
+قالب INFO: شروع چرخه، قیمت واحد سه بازار، چهار مسیر با هزینه خرید و دریافتی خالص فروش، سود و نتیجه. Eligible opportunity به تنهایی اثبات ثبت معامله نیست؛ filled_dry_run ثبت فرضی و already_recorded جلوگیری از تکرار است. [شواهد قالب](project/evidence/METIS-LOG-FORMAT-001.md).
+
+230 آزمون آفلاین طبق گزارش Codex؛ مالک اجرای VPS و قالب نهایی را در 15 دسامبر تأیید کرد. گزارش کنترلر پیش از ارتقا 39.590406 USDT سود فرضی بود. معاملات واقعی آزموده نشده‌اند. [تصمیم مصوب هزینه و اجرا](project/evidence/METIS-OWNER-SIMPLIFY-001.md) و [نقشه راه](ROADMAP.md).
+
+## مستندات تاریخی
+
+بخش‌های زیر مربوط به مسیرهای قدیمی Simulation هستند؛ در تعارض، راهنمای نسخه نهایی بالا برای سرویس METIS مقدم است.
 
 ## نصب و اجرای همزمان Simulation
 
