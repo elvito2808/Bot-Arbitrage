@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 
-def worker_logging(worker, directory="logs", level="INFO", *, chain_id=295):
+def worker_logging(worker, directory="logs", level="INFO", *, chain_id="N/A"):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", worker) or level not in {"INFO", "DEBUG"}:
         raise ValueError("invalid Worker logging configuration")
     folder = Path(directory).resolve() / worker

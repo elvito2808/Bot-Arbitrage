@@ -16,7 +16,7 @@ import websocket
 
 from network_read import ReadRequests, dial
 
-from .config import API_HOST, WS_HOST
+from .config import API_HOST, SYMBOLS, WS_HOST
 
 
 class Unavailable(RuntimeError):
@@ -69,7 +69,7 @@ class ClassicRest:
             "balances": ("GET", "/api/v1/accounts", {"type": "trade"}),
             "fees": ("GET", "/api/v1/trade-fees", {"symbols": symbol}),
         }
-        if route not in endpoints or (route in {"symbol", "depth", "fees"} and symbol not in {"HBAR-USDT", "METIS-USDT"}):
+        if route not in endpoints or (route in {"symbol", "depth", "fees"} and symbol not in SYMBOLS):
             raise Unavailable("unsupported Classic Spot read")
         method, path, query = endpoints[route]
         target = path + ("?" + urlencode(query) if query else "")

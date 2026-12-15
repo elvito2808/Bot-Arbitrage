@@ -100,7 +100,7 @@ def menu():
     while True:
         prompt = ("METIS: 1 start  2 stop  3 restart  4 status  5 config  6 mode  "
                   "7 console  8 arbitrage log  9 error log  10 profit  0 back" if worker else
-                  "1 start bot  2 stop  3 restart  4 status  5 METIS  6 HBAR  0 exit")
+                  "1 start bot  2 stop  3 restart  4 status  5 METIS  0 exit")
         choice = input(prompt + "\n> ").strip()
         try:
             if choice in ACTIONS:
@@ -111,8 +111,6 @@ def menu():
                 worker = False
             elif not worker and choice == "5":
                 worker = True
-            elif not worker and choice == "6":
-                print("HBAR disabled")
             elif worker and choice == "5":
                 print(CONFIG.read_text())
                 field = input("Setting (prefix usdc. for m.USDC, Enter or 0 to go back): ").strip()

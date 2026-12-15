@@ -1,5 +1,19 @@
 # Bot-Arbitrage — Project Roadmap / نقشه راه
 
+## REMOVE-SAUCERSWAP-001
+
+مالک پروژه دستور حذف کامل SaucerSwap، Hedera و HBAR را صادر کرد. این تصمیم و قانون DEX-INDEPENDENCE-001 بر تمام برنامه‌ها و تصمیم‌های متعارض قبلی مقدم‌اند. تنها DEX فعال NetSwap است. اسناد مأموریت‌های گذشته و شواهد تحویل‌های قبلی برای سابقه حفظ می‌شوند.
+
+- **وضعیت** — پیاده‌سازی و آزمون آفلاین انجام شد. بررسی مستقل Agent 0 و تأیید مالک باز است. Normal غیرفعال است.
+- **مبنا** — `b00069ffa4429d60ffd9fabbe381d562a234fff5` روی `main`. تفاوت آن با نسخهٔ پذیرفته‌شدهٔ `86db6258262cb2e945e87b22443304817f1d754c` محدود به README و ROADMAP بود.
+- **نتیجه** — پیش از تغییر ۲۳۰ از ۲۳۰ و پس از تغییر ۱۹۳ از ۱۹۳ آزمون با منع سوکت گذشت. ۴۳ سناریوی اختصاصی حذف و ۶ آزمون پذیرش اضافه شد. بازپخش یکسان دو معاملهٔ فرضی روی هر دو نسخه سود 28.654244 USDT داد. قیمت‌ها، هزینه‌ها، موجودی نهایی و متن گزارش یکسان بودند.
+- **زیرساخت** — `config.py` برای address، https_rpc و خواندن فایل محلی، `network_read.py` برای RpcError و TransportError، `rpc.py` برای ReadOnlyRpc، quantity، rpc_reads و تشخیص خطا، `arbitrage.py` برای MarketQuote و Opportunity با base_units، `execution_model.py` برای Status، `workers.py` برای زمان‌بندی و reload و `simulation.py` برای چرخهٔ مشترک استفاده می‌شوند. قفل و تراکنش اتمی دفتر مشترک در `execution_journal.py` باقی ماند.
+- **ساختار** — `dex/__init__.py` و `dex/netswap/` شامل `__init__.py`، `config.py` (Settings، atomic و RPC پیش‌فرض)، `client.py` (ceil_div و runtime_hash)، `worker.py`، `execution.py`، `adapter.py`، `journal.py`، `normal.py`، `simulation.py`، `service.py` و `abi/exchange.json` است. ورودی‌های سرویس و CLI در ریشه باقی ماندند.
+- **وابستگی حذف‌شده** — `hiero-sdk-python==0.3.0` فقط برای مسیر حذف‌شده و آزمون‌های آن کاربرد داشت. در نصب مستقل جدید، ماژول SDK وجود نداشت.
+- **محدودیت‌ها** — اتصال واقعی، VPS، موجودی واقعی، امضا و اجرای واقعی بررسی نشدند. هیچ دسترسی به VPS انجام نشد. اگر فایل تاریخچه شامل دفتر اضافی باشد، شروع سرویس تا بررسی تاریخچه و رفع ابهام توسط مالک مسدود می‌ماند. هیچ مهاجرت یا حذف خودکار دفتر قدیمی انجام نمی‌شود.
+
+[شواهد و فهرست آزمون‌ها](project/evidence/REMOVE-SAUCERSWAP-001.md) · [قانون دائمی استقلال](#dex-independence-001)
+
 ## FINAL-OWNER-ACCEPT-001 — 2026-12-15
 
 مالک نسخه `86db6258262cb2e945e87b22443304817f1d754c` را پس از مشاهده چرخه‌های VPS و قالب جدید پذیرفت و دستور نهایی‌سازی main و حذف شاخه‌های اضافی را صادر کرد. PR #13 ادغام شد. توسعه محدوده فعلی METIS پایان یافت. 230 آزمون آفلاین طبق گزارش Codex؛ VPS طبق خروجی مالک، نه اجرای مستقل Agent 0. Normal و HBAR در سرویس فعلی غیرفعال هستند. این ثبت بر وضعیت‌های تاریخی متعارض مقدم است. [راهنمای نهایی](README.md) · [شواهد تحویل](project/evidence/METIS-LOG-FORMAT-001.md).
@@ -35,6 +49,39 @@
 6. **شروع هر گفتگو:** نخست `ROADMAP.md` در `main` خوانده شود؛ سپس فقط فایل‌های مرتبط و در صورت لزوم مخازن مرجع. اگر اطلاعات پیشین در دسترس نیست، صریح اعلام و سؤال مشخص پرسیده شود. هیچ‌گاه از کاربر خواسته نشود هر بار خلاصه کل پروژه را بازنویسی کند. در پاسخ‌ها مشخص باشد کدام موضوع تصمیم قطعی و کدام فقط پیشنهاد است.
 7. **حفظ کنترل مالک:** فایل‌ها و تنظیمات ساده و قابل توضیح باشند. از سخت‌کد کردن مقادیر Worker در اعتبارسنجی‌های پنهان و از کپی ناخواسته معماری پروژه قبلی پرهیز شود.
 8. **امنیت کلیدها:** `.env`، کلید خصوصی، API secret و سایر اسرار هرگز در GitHub، لاگ و خروجی تست ثبت نشوند. تست‌ها از داده آزمایشی استفاده کنند.
+
+### DEX-INDEPENDENCE-001
+
+هر DEX یک ماژول مستقل است و باید تمام منطق اختصاصی خود را در پوشه اختصاصی خود نگهداری کند.
+
+1. هیچ DEX مجاز به Import مستقیم یا غیرمستقیم از ماژول DEX دیگر نیست.
+2. هیچ Client، Worker، تنظیمات یا کلاس اجرایی اختصاصی یک DEX نباید از کلاس اختصاصی DEX دیگر ارث‌بری کند.
+3. اضافه شدن DEX جدید نباید مستلزم تغییر کد داخلی DEXهای موجود باشد.
+4. حذف یک DEX نباید باعث خطای Import، اختلال در راه‌اندازی یا تغییر رفتار سایر DEXها شود.
+5. غیرفعال بودن یا خرابی اتصال یک DEX نباید مانع عملکرد مستقل سایر DEXها شود.
+6. ابزارهای واقعاً مشترک باید در زیرساخت عمومی پروژه قرار بگیرند، نه در پوشه یک DEX خاص.
+7. زیرساخت عمومی نباید برای استفاده توسط یک DEX به بارگذاری اجباری DEX دیگری نیاز داشته باشد.
+8. تنظیمات شبکه، قراردادها، ABI، توکن‌ها، استخرها، قیمت‌گذاری، موجودی و عملیات معاملاتی اختصاصی هر DEX باید در محدوده همان DEX باقی بمانند.
+9. کتابخانه‌های اختصاصی یک DEX نباید برای Import یا اجرای سایر DEXها ضروری باشند.
+10. تغییرات لازم در ثبت Worker، تنظیمات عمومی، CLI و فهرست DEXهای پشتیبانی‌شده مجاز هستند؛ اما نباید منطق داخلی سایر DEXها را تغییر دهند.
+11. مدیریت منابع مشترک مانند موجودی KuCoin و قفل اجرای معاملات باید حفظ شود. استقلال DEXها به معنی حذف کنترل منابع مشترک یا کنترل‌های ایمنی نیست.
+12. رعایت این قانون شرط الزامی پذیرش تمام Pull Requestهای آینده است.
+
+این قانون تصمیم قطعی مالک پروژه است و هیچ عامل توسعه‌ای مجاز به نقض آن نیست.
+
+### فهرست تغییرات REMOVE-SAUCERSWAP-001
+
+مبنای شمارش مسیرها `git diff --no-renames` است. انتقال فایل در دو فهرست ثبت شده است.
+
+- **مسیرهای حذف‌شده (19)** — `dex/saucerswap/__init__.py`، `dex/saucerswap/abi/v1.json`، `dex/saucerswap/client.py`، `dex/saucerswap/config.py`، `dex/saucerswap/evidence.py`، `dex/saucerswap/execution.py`، `dex/saucerswap/native.py`، `dex/saucerswap/native_execution.py`، `dex/saucerswap/opportunity.py`، `dex/saucerswap/rpc.py`، `dex/saucerswap/wallet.py`، `dex_execution.py`، `examples/hbar-24h.json`، `examples/hbar.json`، `hbar_simulation.py`، `metis_normal.py`، `metis_simulation.py`، `tests/test_saucerswap.py`، `tools/check_saucerswap.py`
+
+- **اصلاح‌شده (43)** — `.env.example`، `README.md`، `ROADMAP.md`، `arbitrage.py`، `balance_manager.py`، `config.py`، `dex/netswap/client.py`، `dex/netswap/config.py`، `dex/netswap/execution.py`، `dex/netswap/worker.py`، `examples/paper-balances.json`، `execution_journal.py`، `execution_model.py`، `kucoin/__main__.py`، `kucoin/client.py`، `kucoin/config.py`، `kucoin/transport.py`، `logging_utils.py`، `main_bot.py`، `metis_cli.py`، `metis_service.py`، `network_read.py`، `paper_fee_samples.py`، `paper_trading.py`، `requirements.txt`، `tests/test_arbitrage_simulation.py`، `tests/test_correction.py`، `tests/test_execution_adapters.py`، `tests/test_final_integration.py`، `tests/test_kucoin.py`، `tests/test_metis_dual_pair.py`، `tests/test_metis_service.py`، `tests/test_netswap.py`، `tests/test_normal_ready.py`، `tests/test_read_transport.py`، `tests/test_simulation_reporting.py`، `tests/test_trade_execution.py`، `tests/test_vps_corr.py`، `tests/test_worker_coordination.py`، `tools/check_netswap.py`، `tools/run_offline_tests.py`، `tools/simulation_24h.py`، `workers.py`
+
+- **مسیرهای جدید (9)** — `dex/netswap/adapter.py`، `dex/netswap/journal.py`، `dex/netswap/normal.py`، `dex/netswap/service.py`، `dex/netswap/simulation.py`، `project/evidence/REMOVE-SAUCERSWAP-001.md`، `rpc.py`، `simulation.py`، `tests/test_dex_independence.py`
+
+## بایگانی طراحی و سوابق تحویل
+
+بخش‌های بعدی سوابق تاریخی هستند. برنامه‌ها و ساختارهای متعارض قدیمی اعتبار اجرایی ندارند. برای وضعیت جاری به ابتدای این فایل و README مراجعه کنید.
 
 ## 3. طراحی ساختار — مورد تأیید مالک (فهرست پیشنهادی فایل‌ها)
 

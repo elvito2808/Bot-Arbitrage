@@ -3,17 +3,17 @@
 from decimal import Decimal
 from time import monotonic
 
-from dex.saucerswap.config import address
-from dex.saucerswap.execution import Status
-from dex.saucerswap.opportunity import Opportunity
-from dex.saucerswap.rpc import RpcError
-from workers import Cycle, HbarWorker
+from config import address
+from execution_model import Status
+from arbitrage import Opportunity
+from rpc import RpcError
+from workers import Cycle, Worker
 
 from .config import STABLE_SCALE
 from .execution import plan_trade
 
 
-class MetisWorker(HbarWorker):
+class MetisWorker(Worker):
     def __init__(self, dex, wallet, *, market_quote=None, observation=None,
                  reservations=None, execution=None, clock=monotonic, logger=None):
         super().__init__(dex, wallet, market_quote=market_quote, clock=clock, logger=logger)

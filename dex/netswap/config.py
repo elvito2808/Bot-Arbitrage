@@ -4,8 +4,24 @@ from dataclasses import dataclass
 from decimal import Decimal
 import re
 
-from dex.saucerswap.config import Settings as WorkerSettings, address, atomic
+from config import address, rpc_endpoint
 
+
+def metis_endpoint():
+    return rpc_endpoint("metis", DEFAULT_RPC)
+
+
+def atomic(amount: Decimal, scale: int) -> int:
+    if not isinstance(amount, Decimal) or not amount.is_finite() or amount < 0:
+        raise ValueError("expected finite nonnegative Decimal")
+    numerator, denominator = amount.as_integer_ratio()
+    units, remainder = divmod(numerator * scale, denominator)
+    if remainder or units >= 2**63:
+        raise ValueError("amount outside supported range or precision")
+    return units
+
+
+DEFAULT_RPC = "https://andromeda.metis.io/?owner=1088"
 CHAIN_ID = 1088
 NATIVE_SCALE = 10**18
 STABLE_SCALE = 10**6
@@ -22,15 +38,29 @@ SHANGHAI_BLOCK = 18_118_000
 
 
 @dataclass(frozen=True)
-class Settings(WorkerSettings):
-    balance_interval: int = 1800
+class Settings:
     amount: Decimal = Decimal("50")
+    profit_threshold: Decimal = Decimal("0.15")
+    interval: int = 10
+    quote_validity: int = 5
+    deadline: int = 30
+    receipt_timeout: int = 30
+    balance_interval: int = 1800
+    slippage_bps: int = 1
+    allowance_cap: Decimal = Decimal("5000")
     fee_cap: Decimal = Decimal("0.01")
     reserve: Decimal = Decimal("1")
+    enabled: bool = True
+    log_level: str = "INFO"
+    max_loss: Decimal = Decimal("0.15")
+    second_leg_retries: int = 3
+
+    def validate_execution(self):
+        atomic(self.max_loss, STABLE_SCALE)
+        if type(self.second_leg_retries) is not int or not 0 <= self.second_leg_retries <= 3:
+            raise ValueError("second leg retry count must be between zero and three")
 
     def __post_init__(self):
-        # Native precision
-        # differs from Hedera's tinybar representation.
         if not native_units(self.amount) or not native_units(self.fee_cap):
             raise ValueError("METIS volume and fee cap must be positive")
         native_units(self.reserve)

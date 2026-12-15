@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
+from enum import StrEnum
 import re
 
 from balance_manager import Requirement, Resource
@@ -150,3 +151,9 @@ class Plan:
     prepare: object
     affected: tuple[Resource, ...] = ()
     display_price: Decimal | None = field(default=None, compare=False, repr=False)
+
+
+class Status(StrEnum):
+    SUCCESS = "SUCCESS"
+    FAILED = "FAILED"
+    UNKNOWN = "UNKNOWN"

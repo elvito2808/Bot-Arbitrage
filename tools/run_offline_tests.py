@@ -35,6 +35,7 @@ def deny_sockets():
 def main():
     deny_sockets()
     root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
     suite = unittest.defaultTestLoader.discover(str(root / "tests"))
     if not suite.countTestCases():
         raise RuntimeError("no tests discovered")

@@ -1,195 +1,30 @@
 from dataclasses import replace
 from decimal import Decimal as D
 import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
 from eth_account._utils.legacy_transactions import Transaction
-from hiero_sdk_python.crypto.private_key import PrivateKey
 
 from dex.netswap import Deployment, NetSwap
 from dex.netswap.config import ROUTER
-from dex.netswap.execution import Fee as MetisFee, Journal, NonceEvidence, Receipt as MetisReceipt, intent_hash
-from dex.saucerswap import SaucerSwap
-from dex.saucerswap.evidence import ContractRecord, DeploymentEvidence, runtime_hash
-from dex.saucerswap.execution import Status, TransactionJournal
-from dex.saucerswap.native_execution import NativeExecutor
-from dex.saucerswap.rpc import RpcError
-from dex_execution import MetisRecord, NetSwapExecution, SaucerExecution
-from execution_journal import ExecutionJournal
-from execution_model import FeeValue, Policy
-from settlement_fixture import Ledger
-from hbar_simulation import IntegratedHbarWorker
-from kucoin.client import FeePolicy, KuCoin, rounded
+from dex.netswap.execution import Fee as MetisFee, NonceEvidence, Receipt as MetisReceipt, intent_hash
+from dex.netswap.client import runtime_hash
+from execution_model import Status
+from rpc import RpcError
+from dex.netswap.adapter import MetisRecord, NetSwapExecution
+from execution_model import FeeValue
+from kucoin.client import FeePolicy, KuCoin
 from kucoin.config import API_HOST, Settings
 from kucoin.execution_adapter import AccountFees, KuCoinExecution
 from kucoin.execution_transport import ClassicOrderPort
-from kucoin.orders import Orders
 from kucoin.transport import Credentials, Unavailable
-from test_correction import NativeFixture
-from test_kucoin import HBAR, OrderPort, Rest
+from test_kucoin import METIS, OrderPort, Rest
 from test_netswap import KEY, PAIR, SIZE, WALLET, Relay as MetisRelay
-from test_saucerswap import ACCOUNT, Relay
-from trade_execution import Activation, TradeCoordinator, owned_execution
 
 
 def fixture_value(resource, quote):
     return FeeValue(resource.asset, D(".5"), "fixture-independent-mark", 9, 15, "bounded", True)
-
-
-class SaucerAdapterTest(unittest.TestCase):
-    def setUp(self):
-        self.relay = Relay()
-        self.dex = SaucerSwap(self.rpc, clock=lambda: 10, wall_clock=lambda: 1000)
-        digest = runtime_hash("0x6001")
-        self.deployment = DeploymentEvidence(295, *(
-            ContractRecord(getattr(self.dex.deployment, name), getattr(self.dex, name), digest)
-            for name in ("router", "factory", "pool")
-        ))
-        tmp = TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.journal = TransactionJournal(Path(tmp.name) / "journal")
-        self.counter = 0
-
-    def rpc(self, method, *args):
-        if method == "eth_getCode":
-            return "0x6001"
-        return self.relay(method, *args)
-
-    def make(self, ed25519=True, eligibility=lambda *_: True):
-        raw = bytes(range(1, 33))
-        key = (PrivateKey.from_bytes_ed25519 if ed25519 else PrivateKey.from_bytes_ecdsa)(raw)
-        port = NativeFixture(self.dex, self.relay, key)
-
-        def identity():
-            self.counter += 1
-            return f"0.0.1001@999.{self.counter}"
-
-        native = NativeExecutor(self.dex, self.journal, port, account_id="0.0.1001", account_address=ACCOUNT,
-                                node="0.0.3", deployment=self.deployment, key_export=Mock(return_value=raw.hex()),
-                                authorize=lambda: False, new_id=identity)
-        return SaucerExecution(native, eligibility, fixture_value), port
-
-    def test_both_directions_match_key_and_capture_consensus_amounts(self):
-        for side in ("buy", "sell"):
-            with self.subTest(side=side):
-                adapter, port = self.make(ed25519=side == "buy")
-                port.hbar_units = 10000 * 10**8
-                limit = self.dex.prepare(side.upper(), self.dex.quote(), ACCOUNT).usdc_limit
-                port.usdc_units = limit
-                plan = adapter.plan(side, D(10000))
-                adapter.native._key_export.assert_not_called()
-                action = plan.prepare()
-                action.send()
-                result = adapter.reconcile(action.identity, action.proof, 30)
-                self.assertEqual(result.net, D(10000))
-                self.assertEqual(result.cash, D(-limit if side == "buy" else limit) / 10**6)
-                self.assertEqual(result.fees, (("HBAR", D(".00002")),))
-                self.assertGreater(result.extra_cost, 0)
-                port.wrong_hash = True
-                self.assertIsNone(adapter.reconcile(action.identity, action.proof, 30))
-
-    def test_association_approval_fee_and_hts_eligibility_gate(self):
-        adapter, port = self.make()
-        port.associated = False
-        self.relay.set_contract(self.dex.usdc, "allowance", 0)
-        operations = []
-        for _ in range(2):
-            plan = adapter.plan("buy", D(10000))
-            operations.append(plan.operation)
-            action = plan.prepare()
-            action.send()
-            result = adapter.reconcile(action.identity, action.proof, 30)
-            self.assertEqual(result.net, 0)
-            self.assertGreater(result.extra_cost, 0)
-        self.assertEqual(operations, ["associate_usdc", "approve_usdc"])
-        adapter.eligibility = lambda *_: False
-        with self.assertRaisesRegex(RpcError, "KYC"):
-            adapter.plan("buy", D(10000))
-
-    def test_coordinator_executes_real_adapter_pipeline_with_synthetic_venues(self):
-        adapter, native_port = self.make()
-        native_port.hbar_units = 10000 * 10**8
-        native_port.usdc_units = 4990 * 10**6
-        rest = Rest(lambda: 10)
-        market_client = KuCoin(rest=rest, clock=lambda: 10, wall=lambda: 10)
-        market_port = Mock()
-        market_port.submit = Mock()
-
-        def details(*_):
-            payload = market_port.submit.call_args.args[0]
-            size, price = D(payload["size"]), D(payload["price"])
-            funds = size * price
-            fee = rounded(funds * D(".001"), D(".001"))
-            return payload | {"id": "fixture-trade", "active": False, "dealSize": str(size),
-                              "dealFunds": str(funds), "fee": str(fee), "feeCurrency": "USDT", "tax": "0"}
-
-        market_port.lookup.side_effect = details
-        market_port.fills.side_effect = lambda symbol, order_id, timeout: (
-            [details(symbol, "", timeout) | {
-                "id": 17, "orderId": order_id, "funds": details(symbol, "", timeout)["dealFunds"],
-            }], True
-        )
-        fees = lambda symbol, side: AccountFees("1234", symbol, side, FeePolicy("quote"), D(".001"),
-                                                9, 15, True, True, True, True)
-        market = KuCoinExecution(market_client, market_port, "1234", HBAR, fees)
-        with TemporaryDirectory() as directory:
-            paths = {name: Path(directory) / name for name in ExecutionJournal.LEGACY}
-            TransactionJournal(paths["saucerswap"])
-            Journal(paths["netswap"])
-            Orders(paths["kucoin"], market_client, market_port)
-            journal = ExecutionJournal(paths)
-
-            def auth():
-                return Activation(True, True, True, True, True, True)
-
-            from lock_fixture import isolated_lock
-            with isolated_lock(Path(directory)), owned_execution(journal, auth, lambda: True, clock=lambda: 10) as session:
-                def opening(keys):
-                    values = adapter.available() | market.available()
-                    return {key: values[key] for key in keys}
-
-                ledger = Ledger(lambda: 10, opening)
-                for venue in (adapter, market):
-                    original = venue.reconcile
-
-                    def observed(identity, proof, timeout, original=original, name=venue.name):
-                        actual = original(identity, proof, timeout)
-                        if actual is not None:
-                            ledger.apply(name, identity, actual)
-                        return actual
-
-                    venue.reconcile = observed
-                trader = TradeCoordinator(session, "HBAR", adapter, market, settlement=ledger)
-                policy = Policy(D(10000), D(".15"), D(".15"), 3)
-                self.assertEqual(trader.cycle(policy), "PENDING")
-                market_port.submit.assert_not_called()
-                self.assertEqual(trader.cycle(policy), "PENDING")
-                self.assertEqual(trader.cycle(policy), "COMPLETE")
-                market_port.submit.assert_called_once()
-                self.assertEqual(len(native_port.sent), 1)
-
-    def test_runtime_worker_freezes_reload_and_rejects_ordinary_normal(self):
-        market = Mock()
-        worker = IntegratedHbarWorker(self.dex, ACCOUNT, market)
-        with self.assertRaises(ValueError):
-            worker.control("RELOAD", {"mode": "Normal"})
-        coordinator = Mock(worker="HBAR", pending=False)
-        coordinator.session.authorized.return_value = True
-        worker.bind_execution(coordinator)
-        worker.control("RELOAD", {"mode": "Normal"})
-        coordinator.pending = True
-        self.assertEqual(worker.control("RELOAD", {"max_loss": D(".01"), "enabled": False}), "DEFERRED")
-        worker.tick()
-        used = coordinator.cycle.call_args.args[0]
-        self.assertIsInstance(used, Policy)
-        self.assertEqual(used.max_loss, D(".15"))
-        coordinator.pending = False
-        worker.tick()
-        self.assertEqual(worker.dex.settings.max_loss, D(".01"))
-        self.assertFalse(worker.dex.settings.enabled)
 
 
 class NetSwapAdapterTest(unittest.TestCase):
@@ -260,7 +95,7 @@ class KuCoinAdapterTest(unittest.TestCase):
         self.client = KuCoin(rest=self.rest, clock=lambda: self.now, wall=lambda: self.now)
         self.port = OrderPort()
         self.fee = FeePolicy("quote")
-        self.adapter = KuCoinExecution(self.client, self.port, "1234", HBAR, self.evidence)
+        self.adapter = KuCoinExecution(self.client, self.port, "1234", METIS, self.evidence)
 
     def evidence(self, symbol, side):
         return AccountFees("1234", symbol, side, self.fee, D(".001"), self.now - 1, self.now + 5,
@@ -283,10 +118,10 @@ class KuCoinAdapterTest(unittest.TestCase):
         plan = self.adapter.plan("buy", D(999))
         action = plan.prepare()
         action.send()
-        self.port.fee_currency, self.port.fee = "HBAR", "1"
+        self.port.fee_currency, self.port.fee = "METIS", "1"
         result = self.adapter.reconcile(action.identity, action.proof, 30)
         self.assertEqual((result.net, result.cash, result.extra_cost), (D(999), D(-1000), D(0)))
-        self.assertEqual(result.fees, (("HBAR", D(1)),))
+        self.assertEqual(result.fees, (("METIS", D(1)),))
 
     def test_kcs_requires_independent_valuation_and_records_separate_fee_debit(self):
         self.fee = FeePolicy("KCS", D(".001"), D(10), self.now + 5)
@@ -328,7 +163,7 @@ class OrderTransportTest(unittest.TestCase):
         authorize = Mock(return_value=True)
         port = ClassicOrderPort(Settings(), credentials, authorize, clock=lambda: 1000,
                                 wall=lambda: 1000, connection=connection, wait=lambda *_: None)
-        order = {"clientOid": "abcdef", "symbol": HBAR, "side": "buy", "type": "limit",
+        order = {"clientOid": "abcdef", "symbol": METIS, "side": "buy", "type": "limit",
                  "timeInForce": "FOK", "price": "1", "size": "10000"}
         self.assertEqual(port.submit(order), {"orderId": "a"})
         self.assertEqual(connection.call_args.args, (API_HOST,))
@@ -345,14 +180,14 @@ class OrderTransportTest(unittest.TestCase):
 
     def test_complete_fill_paging_and_duplicate_cursor_failure(self):
         port = ClassicOrderPort(Settings(), Credentials("a", "b", "c"), lambda: False, clock=lambda: 0)
-        a = {"id": 7, "orderId": "order", "symbol": HBAR}
+        a = {"id": 7, "orderId": "order", "symbol": METIS}
         b = dict(a, id=6)
         with patch.object(port, "_request", side_effect=[
             {"items": [a], "lastId": 7}, {"items": [b], "lastId": 6}, {"items": [], "lastId": 0},
         ]) as call:
-            self.assertEqual(port.fills(HBAR, "order", 30), ([a, b], True))
+            self.assertEqual(port.fills(METIS, "order", 30), ([a, b], True))
         self.assertTrue(call.call_args_list[1].args[1].endswith("lastId=7"))
         with patch.object(port, "_request", side_effect=[
             {"items": [a], "lastId": 7}, {"items": [b], "lastId": 7},
         ]):
-            self.assertEqual(port.fills(HBAR, "order", 30), ([], False))
+            self.assertEqual(port.fills(METIS, "order", 30), ([], False))

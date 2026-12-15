@@ -13,7 +13,7 @@ import execution_journal
 from lock_fixture import isolated_lock
 import metis_cli
 from metis_service import BalanceTimer, config, diagnostic
-from dex.saucerswap.rpc import RpcError
+from rpc import RpcError
 from kucoin.transport import Unavailable
 import test_metis_service as service_tests
 from paper_trading import paper_summary

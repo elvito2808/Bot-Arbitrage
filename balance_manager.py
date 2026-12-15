@@ -44,7 +44,7 @@ def startup_admitted(inspect):
     """
     try:
         evidence = inspect()
-        return (isinstance(evidence, dict) and set(evidence) == {"saucerswap", "netswap", "kucoin"}
+        return (isinstance(evidence, dict) and set(evidence) == {"netswap", "kucoin"}
                 and all(status == "complete_resolved" for status in evidence.values()))
     except Exception:
         return False

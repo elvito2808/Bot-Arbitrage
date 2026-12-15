@@ -1,4 +1,3 @@
-from dataclasses import replace
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -16,7 +15,7 @@ from kucoin.transport import ClassicRest, Credentials, Unavailable, connect_ws, 
 from kucoin.worker import QuoteWorker
 
 
-HBAR = "HBAR-USDT"
+TEST = "TEST-USDT"
 METIS = "METIS-USDT"
 QUOTE = FeePolicy("quote")
 
@@ -26,7 +25,7 @@ class Rest:
         self.now, self.calls = now, []
         self.rows = [
             {"currency": name, "type": "trade", "available": "100000", "holds": "1", "balance": "100001"}
-            for name in ("HBAR", "METIS", "USDT", "KCS")
+            for name in ("TEST", "METIS", "USDT", "KCS")
         ]
 
     def request(self, route, symbol=None):
@@ -80,6 +79,7 @@ class OrderPort:
                        "funds": row["dealFunds"], "size": row["dealSize"]}], True
 
 
+@patch.dict("kucoin.config.SYMBOLS", {TEST: Decimal(10000)})
 class KuCoinTest(unittest.TestCase):
     def setUp(self):
         self.now = 1800000000.0
@@ -90,7 +90,7 @@ class KuCoinTest(unittest.TestCase):
         self.path = Path(self.directory.name) / "orders.db"
         self.port = OrderPort()
 
-    def frame(self, name=HBAR, **changes):
+    def frame(self, name=TEST, **changes):
         data = self.rest.depth()
         data["timestamp"] = data.pop("time")
         data.pop("sequence")
@@ -100,10 +100,10 @@ class KuCoinTest(unittest.TestCase):
         return Orders(self.path, self.client, self.port, **kwargs)
 
     def attempt(self, executor, oid="synthetic001", qty="10000"):
-        return executor.attempt(HBAR, "buy", Decimal(qty), QUOTE, oid, profit_check=lambda *_: True)
+        return executor.attempt(TEST, "buy", Decimal(qty), QUOTE, oid, profit_check=lambda *_: True)
 
     def test_full_depth_exact_sizes_and_opposing_interface(self):
-        buy, sell = self.client.quotes(HBAR, Decimal(10000), QUOTE, QUOTE)
+        buy, sell = self.client.quotes(TEST, Decimal(10000), QUOTE, QUOTE)
         self.assertEqual((buy.gross, sell.gross), (Decimal(10060), Decimal(9860)))
         self.assertEqual((buy.fee, sell.fee), (Decimal("10.06"), Decimal("9.86")))
         self.assertEqual(buy.effective_price, Decimal("1.006"))
@@ -112,33 +112,33 @@ class KuCoinTest(unittest.TestCase):
         observed = self.client.opposing(METIS, 10**18, QUOTE, QUOTE)(50 * 10**18)
         self.assertEqual(observed.buy_total, Decimal(50))
         self.assertEqual(observed.buy_fee, Decimal(".05"))
-        self.assertEqual(observed.hbar_units, 50 * 10**18)
+        self.assertEqual(observed.base_units, 50 * 10**18)
 
     def test_insufficient_depth_and_invalid_increment(self):
         for size in ("12001", "10.0001"):
             with self.subTest(size=size), self.assertRaises(Unavailable):
-                self.client.quotes(HBAR, Decimal(size), QUOTE, QUOTE)
+                self.client.quotes(TEST, Decimal(size), QUOTE, QUOTE)
 
     def test_base_deduction_exact_or_rejected(self):
         policy = FeePolicy("base", Decimal("0.001"))
-        buy, _ = self.client.quotes(HBAR, Decimal(999), policy, QUOTE)
+        buy, _ = self.client.quotes(TEST, Decimal(999), policy, QUOTE)
         self.assertEqual((buy.gross_size, buy.net_size, buy.fee, buy.net_total),
                          (Decimal(1000), Decimal(999), Decimal(1), Decimal(1000)))
-        _, sell = self.client.quotes(HBAR, Decimal(1001), QUOTE, policy)
+        _, sell = self.client.quotes(TEST, Decimal(1001), QUOTE, policy)
         self.assertEqual((sell.gross_size, sell.fee, sell.net_total),
                          (Decimal(1000), Decimal(1), Decimal(990)))
         with self.assertRaisesRegex(Unavailable, "exact net"):
-            self.client.quotes(HBAR, Decimal("1.002"), QUOTE, policy)
+            self.client.quotes(TEST, Decimal("1.002"), QUOTE, policy)
 
     def test_kcs_valuation_and_unknown_currency(self):
         policy = FeePolicy("KCS", Decimal(".001"), Decimal(10), self.now + 1)
-        buy, _ = self.client.quotes(HBAR, Decimal(1000), policy, QUOTE)
+        buy, _ = self.client.quotes(TEST, Decimal(1000), policy, QUOTE)
         self.assertEqual((buy.fee, buy.fee_usdt), (Decimal(".1"), Decimal(1)))
         self.now += 1
         with self.assertRaisesRegex(Unavailable, "KCS valuation"):
-            self.client.quotes(HBAR, Decimal(1000), policy, QUOTE)
+            self.client.quotes(TEST, Decimal(1000), policy, QUOTE)
         with self.assertRaisesRegex(Unavailable, "unverified"):
-            self.client.quotes(HBAR, Decimal(1000), FeePolicy("unknown"), QUOTE)
+            self.client.quotes(TEST, Decimal(1000), FeePolicy("unknown"), QUOTE)
 
     def test_atomic_staleness_and_independent_ws_symbols(self):
         self.client.ingest(self.frame(), 0)
@@ -152,21 +152,21 @@ class KuCoinTest(unittest.TestCase):
         with self.assertRaisesRegex(Unavailable, "out-of-order"):
             self.client.ingest(self.frame(), 0)
         self.now += 5
-        self.assertEqual(self.client.snapshot(HBAR).source, "REST")
+        self.assertEqual(self.client.snapshot(TEST).source, "REST")
 
     def test_reconnect_keeps_watermark_and_rest_does_not_replace_new_ws(self):
         book = self.client.ingest(self.frame(), 0)
         epoch = self.client.disconnect()
         with self.assertRaisesRegex(Unavailable, "out-of-order"):
-            self.client.snapshot(HBAR)
+            self.client.snapshot(TEST)
         self.now += 1
-        self.assertEqual(self.client.snapshot(HBAR).source, "REST")
+        self.assertEqual(self.client.snapshot(TEST).source, "REST")
         self.now += 1
         with self.assertRaisesRegex(Unavailable, "generation"):
             self.client.ingest(self.frame(), 0)
         fresh = self.client.ingest(self.frame(), epoch)
         older = self.rest.depth() | {"time": book.exchange_ms}
-        self.assertIs(self.client._accept(HBAR, older, "REST", epoch), fresh)
+        self.assertIs(self.client._accept(TEST, older, "REST", epoch), fresh)
 
     def test_stream_handshake_heartbeat_and_symbol_subscription(self):
         stop, sock = Mock(), Mock()
@@ -183,8 +183,8 @@ class KuCoinTest(unittest.TestCase):
         sock.recv.side_effect = lambda: json.dumps(next(frames)())
         self.client._stream(sock, "test", 18, 10, stop, None)
         self.assertEqual([frame["type"] for frame in sent], ["subscribe", "ping"])
-        self.assertEqual(sent[0]["topic"], TOPIC + HBAR + "," + METIS)
-        self.assertEqual(self.client.snapshot(HBAR).source, "WS")
+        self.assertEqual(sent[0]["topic"], TOPIC + METIS + "," + TEST)
+        self.assertEqual(self.client.snapshot(TEST).source, "WS")
         self.assertEqual(self.client.snapshot(METIS).source, "WS")
 
     def test_missed_heartbeat_closes_session_boundary(self):
@@ -206,21 +206,21 @@ class KuCoinTest(unittest.TestCase):
             self.client._stream(sock, "test", 18, 10, stop, None)
 
     def test_balance_available_held_validation_and_refresh(self):
-        self.assertEqual(self.client.balances()["HBAR"].held, Decimal(1))
+        self.assertEqual(self.client.balances()["TEST"].held, Decimal(1))
         self.rest.rows[0]["holds"] = "0"
-        self.assertEqual(self.client.balances()["HBAR"].held, Decimal(1))
+        self.assertEqual(self.client.balances()["TEST"].held, Decimal(1))
         self.now += 300
         with self.assertRaisesRegex(Unavailable, "inconsistent"):
             self.client.balances()
 
     def test_fok_worst_price_limit_and_profit_recheck(self):
-        buy = prepare(self.client, HBAR, "buy", Decimal(10000), QUOTE, "test", profit_check=lambda *_: True)
-        sell = prepare(self.client, HBAR, "sell", Decimal(10000), QUOTE, "test", profit_check=lambda *_: True)
+        buy = prepare(self.client, TEST, "buy", Decimal(10000), QUOTE, "test", profit_check=lambda *_: True)
+        sell = prepare(self.client, TEST, "sell", Decimal(10000), QUOTE, "test", profit_check=lambda *_: True)
         self.assertEqual((buy.payload["price"], sell.payload["price"]), ("1.010", "0.980"))
         self.assertEqual(buy.payload["timeInForce"], "FOK")
         self.assertEqual(buy.maximum_quote, Decimal("10110.1"))
         with self.assertRaisesRegex(Unavailable, "profit"):
-            prepare(self.client, HBAR, "buy", Decimal(10000), QUOTE, "test", profit_check=lambda *_: False)
+            prepare(self.client, TEST, "buy", Decimal(10000), QUOTE, "test", profit_check=lambda *_: False)
 
     def test_unknown_restart_no_duplicate_and_terminal_zero_fill(self):
         self.port.behavior = "timeout"
@@ -260,7 +260,7 @@ class KuCoinTest(unittest.TestCase):
         self.assertFalse(self.port.sent)
 
     def test_worker_simulation_reload_and_no_private_side_effects(self):
-        worker = QuoteWorker(self.client, HBAR, buy_policy=QUOTE, sell_policy=QUOTE)
+        worker = QuoteWorker(self.client, TEST, buy_policy=QUOTE, sell_policy=QUOTE)
         with self.assertRaises(ValueError):
             worker.control("RELOAD", {"amount": "500", "mode": "Normal"})
         self.assertEqual(worker.amount, Decimal(10000))
@@ -269,7 +269,7 @@ class KuCoinTest(unittest.TestCase):
         self.assertEqual(worker.control("RELOAD", {"amount": "500", "interval": 12}), "APPLIED")
         self.assertEqual(worker.tick()[0].net_size, Decimal(500))
         self.assertNotIn(("balances", None), self.rest.calls)
-        self.assertIsNone(QuoteWorker(self.client, HBAR).tick())
+        self.assertIsNone(QuoteWorker(self.client, TEST).tick())
         self.assertFalse(self.port.sent)
 
     def test_transport_auth_rate_limit_and_scope(self):
@@ -293,7 +293,7 @@ class KuCoinTest(unittest.TestCase):
         self.assertEqual(conn.request.call_args.args, ("GET", "/api/v1/accounts?type=trade"))
         self.assertEqual(conn.request.call_args.kwargs["headers"]["KC-API-SIGN"], expected["KC-API-SIGN"])
         with self.assertRaises(Unavailable):
-            transport.request("depth", HBAR)
+            transport.request("depth", TEST)
         with self.assertRaisesRegex(Unavailable, "cooling down"):
             transport.request("depth", METIS)
         with self.assertRaisesRegex(Unavailable, "unsupported"):
@@ -308,7 +308,7 @@ class KuCoinTest(unittest.TestCase):
         self.client.run(stop, logger)
         self.assertEqual([call.args[0] for call in stop.wait.call_args_list],
                          [1, 2, 4, 8, 16, 32, 60, 60, 60])
-        self.assertNotIn(HBAR, self.client._books)
+        self.assertNotIn(TEST, self.client._books)
         self.assertNotIn("signed-header", str(logger.warning.call_args_list))
 
     def test_html_429_and_clock_skew(self):
@@ -321,7 +321,7 @@ class KuCoinTest(unittest.TestCase):
                                 connection=Mock(return_value=conn), clock=lambda: self.now,
                                 wall=lambda: self.now, wait=lambda _: None)
         with self.assertRaises(Unavailable):
-            transport.request("depth", HBAR)
+            transport.request("depth", TEST)
         with self.assertRaisesRegex(Unavailable, "cooling down"):
             transport.request("depth", METIS)
         self.now += 10
@@ -340,7 +340,7 @@ class KuCoinTest(unittest.TestCase):
             return True
 
         with self.assertRaisesRegex(Unavailable, "changed"):
-            prepare(self.client, HBAR, "buy", Decimal(10000), QUOTE, "test", profit_check=changed)
+            prepare(self.client, TEST, "buy", Decimal(10000), QUOTE, "test", profit_check=changed)
 
     def test_websocket_connect_binds_tls_host_and_refuses_redirect(self):
         with patch("kucoin.transport.dial") as dialer, patch(

@@ -14,7 +14,7 @@ from eth_utils import keccak
 from dex.netswap import Deployment, NetSwap
 from dex.netswap.client import ABI
 from dex.netswap.config import FACTORY, METIS, M_USDT, M_USDC, PAIR, USDC_PAIR, NATIVE_SCALE
-from dex.saucerswap.rpc import ReadOnlyRpc, RpcError, TransportError
+from rpc import ReadOnlyRpc, RpcError, TransportError
 from kucoin.client import KuCoin
 from kucoin.transport import Unavailable
 from metis_cli import edit
@@ -105,6 +105,31 @@ class DualPairTests(unittest.TestCase):
         with self.assertLogs("cycle-format", "INFO") as logs:
             self.worker.assess(self.stop)
         return [r.getMessage() for r in logs.records if r.levelno == logging.INFO]
+
+    def test_metis_regression_001(self):
+        # Captured from b00069f with this same DualRelay, book and opening inventory.
+        self.assertEqual(self.info_cycle(), [
+            "Starting arbitrage check cycle",
+            "Netswap Metis_m.USDC prices: Sell=0.59790194, Buy=0.60210648",
+            "Netswap Metis_m.USDT prices: Sell=0.79720258, Buy=0.80280864",
+            "KuCoin Metis/USDT prices: Sell=0.99000000, Buy=1.00000000",
+            "Sell Netswap, Buy KuCoin for Metis_m.USDC: Total Cost USDT=50.050000, m.USDC=29.895097, Profit=-20.154903",
+            "Buy Netswap, Sell KuCoin for Metis_m.USDC: Total Cost m.USDC=30.105324, USDT=49.450000, Profit=19.344676",
+            "Sell Netswap, Buy KuCoin for Metis_m.USDT: Total Cost USDT=50.050000, m.USDT=39.860129, Profit=-10.189871",
+            "Buy Netswap, Sell KuCoin for Metis_m.USDT: Total Cost m.USDT=40.140432, USDT=49.450000, Profit=9.309568",
+            "Eligible opportunity: Metis_m.USDC, Buy Netswap",
+            "Eligible opportunity: Metis_m.USDT, Buy Netswap",
+        ])
+        self.assertEqual(self.trades()["pnl_usdt"], Decimal("28.654244"))
+        self.assertEqual(paper_summary(self.path)["balances"], {
+            "NetSwap": {"METIS": "600", "m.USDT": "4959.859568", "m.USDC": "4969.894676"},
+            "KuCoin": {"METIS": "0", "USDT": "5098.900"},
+        })
+        self.worker.assess(self.stop)
+        self.assertEqual(self.trades()["trades"], 2)
+        self.settings.write_text('{"mode":"Normal"}')
+        with self.assertRaises(ValueError):
+            config(self.settings)
 
     def test_exact_owner_cycle_order_precision_and_no_arbitrage(self):
         for route in self.worker.routes.values():
@@ -330,8 +355,8 @@ class DualPairTests(unittest.TestCase):
             self.assertEqual(self.trades()["trades"], 2)
 
     def test_direct_normal_both_pairs_without_external_evidence(self):
-        from metis_normal import MetisPort
-        from dex_execution import NetSwapExecution
+        from dex.netswap.normal import MetisPort
+        from dex.netswap.adapter import NetSwapExecution
         from kucoin.execution_adapter import KuCoinExecution
         from test_kucoin import OrderPort
 
@@ -361,7 +386,7 @@ class DualPairTests(unittest.TestCase):
 
     def test_both_normal_routes_require_real_allowance_and_bound_fee(self):
         from dex.netswap.execution import Fee, NonceEvidence, intent_hash
-        from dex_execution import NetSwapExecution
+        from dex.netswap.adapter import NetSwapExecution
         from execution_model import FeeValue
 
         digest = "0x" + keccak(bytes.fromhex(self.relay.code[2:])).hex()

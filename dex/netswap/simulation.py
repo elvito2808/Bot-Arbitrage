@@ -4,11 +4,10 @@ from decimal import Decimal
 
 from arbitrage import Evidence, Leg, ZERO
 from dex.netswap.client import ABI, Intent, NetSwapQuoteUnavailable, calldata
-from dex.netswap.config import METIS, M_USDT, NATIVE_SCALE, ROUTER, STABLE_SCALE, native_units
+from dex.netswap.config import METIS, M_USDT, NATIVE_SCALE, ROUTER, STABLE_SCALE, atomic, native_units
 from dex.netswap.execution import require_bounded_fee
-from dex.saucerswap.config import atomic
-from dex.saucerswap.rpc import RpcError, TransportError
-from hbar_simulation import IntegratedSimulationWorker
+from rpc import RpcError, TransportError
+from simulation import IntegratedSimulationWorker
 from kucoin.transport import Unavailable
 from network_read import read_budget
 
@@ -46,11 +45,12 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         return Decimal(quote.amount) / NATIVE_SCALE
 
     def _connect_for_quote(self):
-        if not self.public_observation:
-            super()._connect_for_quote()
+        if not self.public_observation and not self._connected:
+            self.dex.connect()
+            self._connected = True
 
     def _read_quote(self):
-        return self.dex.pool_quote() if self.public_observation else super()._read_quote()
+        return self.dex.pool_quote() if self.public_observation else self.dex.quote()
 
     def _require_current(self, quote):
         if not self.public_observation:

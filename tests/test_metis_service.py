@@ -11,7 +11,7 @@ import main_bot
 import metis_cli
 import metis_service
 from dex.netswap import NetSwap
-from dex.saucerswap.rpc import RpcError
+from rpc import RpcError
 from kucoin.client import KuCoin
 from kucoin.transport import Unavailable
 from paper_trading import PaperLedger, paper_summary
@@ -118,8 +118,8 @@ class MissionTest(unittest.TestCase):
             metis_service.serve(self.config, self.root, self.stop)
         market.assert_not_called()
 
-    def test_operator_exit_and_hbar_disabled(self):
-        with patch("builtins.input", side_effect=["6", "5", "4", "0", "0"]), patch(
+    def test_operator_exit_and_removed_switch_rejected(self):
+        with patch("builtins.input", side_effect=["5", "4", "0", "0"]), patch(
                 "metis_cli.subprocess.run") as control:
             metis_cli.menu()
         control.assert_called_once_with(["systemctl", "--no-pager", "status", metis_cli.UNIT], check=True)
@@ -130,8 +130,8 @@ class MissionTest(unittest.TestCase):
 
     def test_timer_and_cycle_run_with_only_read_providers(self):
         self.config.write_text('{"mode":"Dry-Run","amount":"50","interval":1,"retry_interval":1,"balance_interval":1}')
-        balances = {"SaucerSwap": {"HBAR": "0", "USDC": "0"}, **self.balances}
-        balances["KuCoin"]["HBAR"] = "0"
+        balances = {"ArchivedVenue": {"OLD": "0"}, **self.balances}
+        balances["KuCoin"]["OLD"] = "0"
         self.config.with_name("balances.json").write_text(json.dumps(balances))
         first = self.market.balances
         attempts = 0

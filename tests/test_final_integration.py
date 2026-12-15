@@ -1,6 +1,5 @@
 from decimal import Decimal
 import os
-from threading import Barrier
 from tempfile import TemporaryDirectory
 from pathlib import Path
 import unittest
@@ -10,20 +9,17 @@ from Crypto.Hash import keccak
 from eth_abi import decode, encode
 import rlp
 
-from config import RPC_ENDPOINTS, rpc_endpoint
+from dex.netswap.config import DEFAULT_RPC, metis_endpoint
 from dex.netswap import NetSwap
 from dex.netswap.client import Intent, calldata
 from dex.netswap.config import FACTORY, GAS_PRICE_ORACLE, METIS, M_USDT, PAIR, ROUTER, SHANGHAI_BLOCK
-from dex.saucerswap import SaucerSwap
-from dex.saucerswap.rpc import RpcError
-from hbar_simulation import IntegratedHbarWorker
+from rpc import RpcError
 from kucoin.client import KuCoin, UnverifiedFeeTax
 from kucoin.orders import settle
 from main_bot import _run_workers_cli
-from metis_simulation import IntegratedMetisWorker
+from dex.netswap.simulation import IntegratedMetisWorker
 from test_kucoin import Rest
 from test_netswap import Relay, WALLET
-from test_saucerswap import ACCOUNT, Relay as HederaRelay
 
 
 class MarketRelay(Relay):
@@ -55,52 +51,16 @@ class MarketRelay(Relay):
 
 
 class FinalIntegrationTest(unittest.TestCase):
-    def test_hedera_hts_reads_wallet_and_both_token_rules_through_rpc(self):
-        from dex.saucerswap.rpc import calldata as hedera_calldata
-
-        hts = "0x0000000000000000000000000000000000000167"
-        fee_types = ["int64", "(int64,address,bool,bool,address)[]",
-                     "(int64,int64,int64,int64,bool,address)[]", "(int64,int64,int64,address,bool,address)[]"]
-        fractional = ((1, 100, 0, 0, False, ACCOUNT),)
-        rpc = Mock(side_effect=[
-            "0x" + encode(["bool"], [False]).hex(),
-            "0x" + encode(fee_types, [22, (), fractional, ()]).hex(),
-            "0x" + encode(fee_types, [22, (), (), ()]).hex(),
-        ])
-        dex = SaucerSwap(rpc)
-        result = dex.observe_hts(ACCOUNT, "0x9")
-        self.assertIs(result.usdc_associated, False)
-        self.assertEqual(result.usdc_fees, ((), fractional, ()))
-        self.assertEqual(result.whbar_fees, ((), (), ()))
-        self.assertEqual([call.args for call in rpc.call_args_list], [
-            ("eth_call", {"from": ACCOUNT, "to": dex.usdc, "data": "0x4d8fdd6d"}, "0x9"),
-            ("eth_call", {"from": ACCOUNT, "to": hts, "data": hedera_calldata("getTokenCustomFees", dex.usdc)}, "0x9"),
-            ("eth_call", {"from": ACCOUNT, "to": hts, "data": hedera_calldata("getTokenCustomFees", dex.whbar)}, "0x9"),
-        ])
-
-    def test_hedera_hts_bad_or_unsuccessful_reads_remain_unknown(self):
-        fee_types = ["int64", "(int64,address,bool,bool,address)[]",
-                     "(int64,int64,int64,int64,bool,address)[]", "(int64,int64,int64,address,bool,address)[]"]
-        dex = SaucerSwap(Mock(side_effect=[
-            "0x", "0x" + encode(fee_types, [1, (), (), ()]).hex(),
-            "0x" + encode(fee_types, [22, (), (), ()]).hex(),
-        ]))
-        result = dex.observe_hts(ACCOUNT)
-        self.assertIsNone(result.usdc_associated)
-        self.assertIsNone(result.usdc_fees)
-        self.assertEqual(result.whbar_fees, ((), (), ()))
-
     def test_rpc_config_uses_local_file_and_validates_https(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "rpc.local.toml"
             with patch("config.LOCAL_RPC_CONFIG", path):
-                self.assertEqual(rpc_endpoint("hedera"), RPC_ENDPOINTS["hedera"])
-                path.write_text('[rpc]\nhedera = "https://custom.example/private"\n')
-                self.assertEqual(rpc_endpoint("hedera"), "https://custom.example/private")
-                self.assertEqual(rpc_endpoint("metis"), RPC_ENDPOINTS["metis"])
-                path.write_text('[rpc]\nhedera = "http://custom.example/private"\n')
+                self.assertEqual(metis_endpoint(), DEFAULT_RPC)
+                path.write_text('[rpc]\nold = "https://unused.example"\nmetis = "https://custom.example/private"\n')
+                self.assertEqual(metis_endpoint(), "https://custom.example/private")
+                path.write_text('[rpc]\nmetis = "http://custom.example/private"\n')
                 with self.assertRaisesRegex(ValueError, "^configure a valid HTTPS RPC URL$"):
-                    rpc_endpoint("hedera")
+                    metis_endpoint()
 
     def test_source_derived_pair_available_without_manifest(self):
         def digest(data):
@@ -137,15 +97,6 @@ class FinalIntegrationTest(unittest.TestCase):
                 relay.pending = 3
                 with self.assertRaises(RpcError):
                     dex.observe_nonce(WALLET, quote)
-
-    def test_saucerswap_uses_configured_evm_pool_and_rejects_factory_mismatch(self):
-        relay = HederaRelay()
-        dex = SaucerSwap(relay)
-        self.assertEqual(dex.pool, "0xdb34c1ef944883f0e5a2fc18b6c1978b088bd31d")
-        self.assertEqual(dex.quote().hbar_units, 10_000 * 10**8)
-        relay.set_contract(dex.factory, "getPair", WALLET)
-        with self.assertRaisesRegex(RpcError, "fixed pool identity mismatch"):
-            dex.quote()
 
     def test_kucoin_account_tax_keeps_direction_incomplete(self):
         rest = Mock()
@@ -198,46 +149,32 @@ class FinalIntegrationTest(unittest.TestCase):
         self.assertEqual(settle(row, [fill], intent | {"tax_free": True}).status, "FULL_FILL")
         self.assertEqual(settle(row, [fill | {"taxRate": "0.1"}], intent | {"tax_free": True}).status, "ANOMALOUS")
 
-    def test_real_cli_workers_run_four_directions_with_public_synthetic_routes(self):
+    def test_real_cli_workers_run_both_directions_with_public_synthetic_routes(self):
         def now():
             return 1_800_000_000.0
-
-        class BalanceRelay(HederaRelay):
-            def __call__(self, method, *args):
-                if method == "eth_call" and args[1] == "latest":
-                    if args[0].get("from") is not None:
-                        raise RpcError("HTS not available on synthetic relay")
-                    args = (args[0], "0x9")
-                return super().__call__(method, *args)
 
         class Market(KuCoin):
             def run(self, stop, logger=None, *, symbols=None):
                 stop.wait(3)
 
         market = Market(rest=Rest(now), wall=now)
-        relays = {"https://hedera.example": BalanceRelay(), "https://metis.example": MarketRelay()}
-        barrier = Barrier(2, timeout=3)
+        relays = {"https://metis.example": MarketRelay()}
         cycles = {}
 
         def run(worker, stop):
             cycles[worker.base] = worker.tick()
-            barrier.wait()
             stop.set()
 
         with patch.dict(os.environ, {
-            "HEDERA_ACCOUNT_ADDRESS": ACCOUNT, "METIS_ACCOUNT_ADDRESS": WALLET,
+            "METIS_ACCOUNT_ADDRESS": WALLET,
         }, clear=True), patch("sys.argv", ["main_bot", "--integrated"]), patch("main_bot.load_dotenv"), patch(
             "main_bot.ReadOnlyRpc", side_effect=relays.__getitem__
-        ), patch("main_bot.rpc_endpoint", side_effect=lambda network: f"https://{network}.example"), patch(
+        ), patch("main_bot.metis_endpoint", return_value="https://metis.example"), patch(
             "main_bot.worker_logging", return_value=(Mock(), Mock())
         ), patch("main_bot._market", return_value=market), patch("main_bot.signal.signal"), patch.object(
-            IntegratedHbarWorker, "run", run
-        ), patch.object(IntegratedMetisWorker, "run", run):
-            self.assertEqual(_run_workers_cli(metis_only=False), 0)
-        self.assertEqual(set(cycles), {"HBAR", "METIS"})
-        for _, result in cycles["HBAR"].directions:
-            self.assertEqual(result.status, "partial")
-            self.assertIsNone(result.estimated_profit)
+            IntegratedMetisWorker, "run", run):
+            self.assertEqual(_run_workers_cli(), 0)
+        self.assertEqual(set(cycles), {"METIS"})
         for _, result in cycles["METIS"].directions:
             self.assertEqual(result.status, "estimated")
             self.assertIsNotNone(result.estimated_profit)

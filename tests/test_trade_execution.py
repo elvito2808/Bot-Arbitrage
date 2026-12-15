@@ -13,9 +13,9 @@ from balance_manager import Requirement, Resource
 from dex.netswap.client import Intent
 from dex.netswap.config import CHAIN_ID, ROUTER
 from dex.netswap.execution import Fee, Journal, intent_hash
-from dex.saucerswap.rpc import RpcError
-from dex.saucerswap.execution import TransactionJournal
-from execution_journal import ExecutionJournal, execution_ownership
+from rpc import RpcError
+from execution_journal import execution_ownership
+from dex.netswap.journal import NetSwapJournal
 from execution_model import Actual, FeeValue, Plan, Policy, PreparedAction
 from settlement_fixture import Ledger
 from kucoin.orders import Orders
@@ -94,18 +94,17 @@ class TradeTest(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.paths = {name: Path(tmp.name) / name for name in ExecutionJournal.LEGACY}
-        TransactionJournal(self.paths["saucerswap"])
+        self.paths = {name: Path(tmp.name) / name for name in NetSwapJournal.LEGACY}
         Journal(self.paths["netswap"])
         Orders(self.paths["kucoin"], Mock(), Mock())
-        self.journal = ExecutionJournal(self.paths)
+        self.journal = NetSwapJournal(self.paths)
         self.now = 100
         self.clock = lambda: self.now
         self.activation = Activation(True, True, True, True, True, True)
         self.session = self.restart()
         self.events = []
-        self.dex = Venue("SaucerSwap", "HBAR", self.events, self.clock)
-        self.market = Venue("KuCoin", "HBAR", self.events, self.clock)
+        self.dex = Venue("FixtureDex", "TEST", self.events, self.clock)
+        self.market = Venue("KuCoin", "TEST", self.events, self.clock)
         self.policy = Policy(D(1), D(".15"), D(".15"), 3)
         self.available = Mock(side_effect=lambda keys: dict.fromkeys(keys, D(100000)))
         self.ledger = Ledger(self.clock, self.available)
@@ -113,10 +112,10 @@ class TradeTest(unittest.TestCase):
         self.bot = self.coordinator()
 
     def restart(self):
-        return ExecutionSession(ExecutionJournal(self.paths), lambda: True, lambda: self.activation,
+        return ExecutionSession(NetSwapJournal(self.paths), lambda: True, lambda: self.activation,
                                 lambda: True, clock=self.clock)
 
-    def coordinator(self, worker="HBAR", dex=None, market=None):
+    def coordinator(self, worker="TEST", dex=None, market=None):
         dex, market = dex or self.dex, market or self.market
         dex.ledger = market.ledger = self.ledger
         return TradeCoordinator(self.session, worker, dex, market, self.available,
@@ -148,7 +147,7 @@ class TradeTest(unittest.TestCase):
         market = Venue("KuCoin", "METIS", self.events, self.clock)
         dex.ledger = market.ledger = self.ledger
         def bot():
-            return TradeCoordinator(ExecutionSession(ExecutionJournal(self.paths), lambda: True, lambda: True,
+            return TradeCoordinator(ExecutionSession(NetSwapJournal(self.paths), lambda: True, lambda: True,
                                     None, clock=self.clock), "METIS", dex, market, self.available)
         worker = bot()
         self.assertEqual(worker.cycle(self.policy), "PENDING")
@@ -163,7 +162,7 @@ class TradeTest(unittest.TestCase):
         self.assertEqual((len(dex.sent), len(market.sent)), (1, 1))
 
     def test_paired_refresh_only_after_confirmed_exposure(self):
-        from metis_normal import NormalWorker
+        from dex.netswap.normal import NormalWorker
         from metis_service import ServiceSettings
         worker = NormalWorker.__new__(NormalWorker)
         worker.stop, worker.session = Event(), self.session
@@ -178,11 +177,11 @@ class TradeTest(unittest.TestCase):
     def test_direct_metis_pipeline_with_mocked_transports(self):
         from dex.netswap.client import NetSwap
         from dex.netswap.execution import Receipt
-        from dex.saucerswap.execution import Status
-        from dex_execution import NetSwapExecution, MetisRecord
+        from execution_model import Status
+        from dex.netswap.adapter import NetSwapExecution, MetisRecord
         from kucoin.client import KuCoin
         from kucoin.execution_adapter import KuCoinExecution
-        from metis_normal import MetisPort
+        from dex.netswap.normal import MetisPort
         from test_metis_dual_pair import DualRelay
         from test_kucoin import Rest, OrderPort
         from test_netswap import WALLET
@@ -197,7 +196,7 @@ class TradeTest(unittest.TestCase):
         bot = TradeCoordinator(session, "METIS", NetSwapExecution(dex, WALLET, port, Mock(), None),
                                KuCoinExecution(client, orders, "1234", "METIS-USDT", None))
         policy = replace(self.policy, amount=D(50))
-        from metis_normal import NormalWorker
+        from dex.netswap.normal import NormalWorker
         from metis_service import ServiceSettings
         worker = NormalWorker.__new__(NormalWorker)
         worker.stop, worker.session, worker.logger = Event(), session, Mock()
@@ -211,7 +210,7 @@ class TradeTest(unittest.TestCase):
         self.assertFalse(orders.sent)
         identity = "0x" + "ac" * 32
         quote = dex.quote()
-        with patch("dex_execution.sign_intent", return_value=(identity, b"fixture")), patch.object(
+        with patch("dex.netswap.adapter.sign_intent", return_value=(identity, b"fixture")), patch.object(
                 port, "submit", side_effect=TimeoutError) as send:
             worker.routes = {"METIS": (bot, ServiceSettings(amount=policy.amount))}
             worker.logger.reset_mock()
@@ -249,7 +248,7 @@ class TradeTest(unittest.TestCase):
         self._paired_case("failed", "failed", "FAILED")
 
     def test_normal_worker_routes_through_shared_journal_and_drains(self):
-        from metis_normal import NormalWorker
+        from dex.netswap.normal import NormalWorker
         from metis_service import ServiceSettings
         from dex.netswap.config import M_USDT, Settings
 
@@ -268,8 +267,8 @@ class TradeTest(unittest.TestCase):
         base.dex.stable_token = M_USDT
         stop = Event()
         settings = ServiceSettings(amount=D(1), usdc=Settings(amount=D(1)), mode="Normal")
-        with patch("metis_normal.ClassicOrderPort"), patch("metis_normal.KuCoinExecution", return_value=market), patch(
-                "metis_normal.NetSwapExecution", side_effect=[primary, secondary]):
+        with patch("dex.netswap.normal.ClassicOrderPort"), patch("dex.netswap.normal.KuCoinExecution", return_value=market), patch(
+                "dex.netswap.normal.NetSwapExecution", side_effect=[primary, secondary]):
             worker = NormalWorker(base, Mock(), settings, self.session, site, Mock(), stop)
         self.assertEqual(worker.tick(), "PENDING")
         self.assertIsNotNone(self.journal.trade("METIS/m.USDC"))
@@ -283,7 +282,7 @@ class TradeTest(unittest.TestCase):
         self.assertEqual(len(secondary.sent), 1)
 
     def test_all_directions_dex_first_and_actual_pnl(self):
-        for venue, worker in (("SaucerSwap", "HBAR"), ("NetSwap", "METIS")):
+        for venue, worker in (("FixtureDex", "TEST"), ("NetSwap", "METIS")):
             for side in ("buy", "sell"):
                 with self.subTest(venue=venue, side=side):
                     dex = Venue(venue, worker, self.events, self.clock)
@@ -298,14 +297,14 @@ class TradeTest(unittest.TestCase):
                     self.bot = self.coordinator(worker, dex, market)
                     self.assertEqual(self.cycle(), "PENDING")
                     trade = self.journal.trade(worker)
-                    if worker == "HBAR":
+                    if worker == "TEST":
                         self.assertEqual(self.cycle(), "PENDING")
                     self.assertEqual(self.cycle(), "COMPLETE")
                     self.assertEqual(dex.sent[-1][1:], (side, D(1)))
                     self.assertEqual(market.sent[-1][1:], ("sell" if side == "buy" else "buy", D(1)))
                     with sqlite3.connect(self.paths["kucoin"]) as db:
                         self.assertEqual(db.execute("SELECT realized FROM arb_trades WHERE id=?", (trade["id"],)).fetchone(),
-                                         ("0.7",) if worker == "HBAR" else (None,))
+                                         ("0.7",) if worker == "TEST" else (None,))
 
     def test_strict_threshold_and_loss_equality_for_completion(self):
         self.market.prices["sell"] = D("100.15")
@@ -373,7 +372,7 @@ class TradeTest(unittest.TestCase):
             self.assertEqual(self.cycle(), "PENDING" if index < 3 else "INCOMPLETE")
         self.assertEqual(len(self.market.sent), 4)
         self.assertEqual(len({row[0] for row in self.market.sent}), 4)
-        self.assertIsNone(self.journal.trade("HBAR")["realized"])
+        self.assertIsNone(self.journal.trade("TEST")["realized"])
         self.assertEqual(self.cycle(), "INCOMPLETE")
 
     def test_crash_after_persist_before_dispatch_never_sends_on_restart(self):
@@ -383,7 +382,7 @@ class TradeTest(unittest.TestCase):
         )):
             with self.assertRaises(Crash):
                 self.cycle()
-        identity = self.journal.actions(self.journal.trade("HBAR")["id"])[0]["identity"]
+        identity = self.journal.actions(self.journal.trade("TEST")["id"])[0]["identity"]
         self.session = self.restart()
         self.bot = self.coordinator()
         self.assertFalse(self.session.can_admit())
@@ -479,7 +478,10 @@ class TradeTest(unittest.TestCase):
         self.assertEqual(self.cycle(), "UNKNOWN")
 
     def test_unlinked_legacy_corrupt_and_absent_journals_fail_closed(self):
-        TransactionJournal(self.paths["saucerswap"]).begin("HBAR", "unlinked")
+        with self.assertRaises(ValueError):
+            NetSwapJournal(self.paths | {"retired": self.paths["kucoin"]}, read_only=True)
+        with sqlite3.connect(self.paths["netswap"]) as db:
+            db.execute("INSERT INTO netswap(hash,wallet,nonce,intent,state) VALUES ('id','wallet','1','{}','UNKNOWN')")
         self.assertFalse(self.session.can_admit())
         self.paths["netswap"].write_bytes(b"corrupt")
         with self.assertRaises(sqlite3.DatabaseError):
@@ -562,15 +564,15 @@ class TradeTest(unittest.TestCase):
         self.market.results = self.outcomes(("101", ".02"))
         self.assertEqual(self.cycle(), "PENDING")
         self.assertEqual(self.cycle(), "PENDING")
-        return self.journal.trade("HBAR")["id"]
+        return self.journal.trade("TEST")["id"]
 
     def assert_unsettled(self, identity):
-        row = self.journal.trade("HBAR")
+        row = self.journal.trade("TEST")
         self.assertEqual(row["id"], identity)
         self.assertIsNone(row["realized"])
         self.assertIsNone(row["disposition"])
         self.assertIn(self.market.quote_resource, self.journal.uncertain_resources("peer"))
-        self.assertFalse(self.session.balances.cancel(identity, "HBAR"))
+        self.assertFalse(self.session.balances.cancel(identity, "TEST"))
 
     def test_inconsistent_fresh_post_balances_do_not_release(self):
         identity = self.ready_to_finish()
@@ -712,7 +714,7 @@ class TradeTest(unittest.TestCase):
         self.dex.operation = "approve"
         self.dex.results = [("failed", "0", "0", ".01")]
         self.assertEqual(self.cycle(), "PENDING")
-        identity = self.journal.trade("HBAR")["id"]
+        identity = self.journal.trade("TEST")["id"]
         with patch.object(self.ledger, "attribute", return_value=None):
             self.assertEqual(self.cycle(), "BLOCKED")
             self.assert_unsettled(identity)
@@ -734,7 +736,7 @@ class TradeTest(unittest.TestCase):
         self.assertEqual(self.cycle(), "COMPLETE")
         self.assertEqual(peer.cycle(self.policy), "COMPLETE")
         with sqlite3.connect(self.paths["kucoin"]) as db:
-            self.assertEqual(db.execute("SELECT realized FROM arb_trades ORDER BY worker").fetchall(), [("1",), (None,)])
+            self.assertEqual(db.execute("SELECT realized FROM arb_trades ORDER BY worker").fetchall(), [(None,), ("1",)])
 
     def test_host_lock_fences_second_owner_and_releases(self):
         from lock_fixture import isolated_lock

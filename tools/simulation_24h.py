@@ -56,7 +56,7 @@ def main():
     started = monotonic()
     deadline = started + args.days * 24 * 60 * 60
     command = [sys.executable, "-m", "main_bot", "--integrated", "--simulation-report-dir", str(directory),
-               "--settings", "examples/hbar-24h.json", "--metis-settings", str(args.metis_settings)]
+               "--metis-settings", str(args.metis_settings)]
     if args.kucoin_balances:
         command.append("--kucoin-balances")
     if args.paper_balances:

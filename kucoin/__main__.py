@@ -20,12 +20,9 @@ from .worker import QuoteWorker
 
 def main():
     parser = argparse.ArgumentParser(description="Read-only KuCoin Classic Spot feed")
-    parser.add_argument("--hbar-settings", type=Path)
     parser.add_argument("--metis-settings", type=Path)
     parser.add_argument("--balances", action="store_true")
     args = parser.parse_args()
-    if args.hbar_settings:
-        parser.error("HBAR disabled for this release")
     load_dotenv()
     try:
         settings = Settings()
