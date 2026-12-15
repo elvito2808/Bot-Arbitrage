@@ -111,6 +111,32 @@ class NetSwapExecution:
                     tuple(requirements), min(quote.expires, rate.expires if rate else quote.expires, stable_rate.expires if stable_rate else quote.expires), current, prepare, (self.base, self.stable),
                     display_price=quote.buy_price if buy else quote.sell_price)
 
+    def value_pair(self, swap, order):
+        """Value the direct route's actual gas at this matched order's gross fill VWAP."""
+        if (not self.direct or swap.net <= 0 or order.net != swap.net
+                or swap.valuation or swap.cash_valuation or order.valuation
+                or order.cash_valuation or swap.extra_cost or order.extra_cost
+                or len(swap.fees) != 1 or swap.fees[0][0] != "METIS"
+                or len(order.fees) != 1 or order.fees[0][0] != "USDT"
+                or not any(key == self.stable and amount == swap.cash for key, amount in swap.deltas)
+                or not any(key.asset == "USDT" and amount == order.cash for key, amount in order.deltas)):
+            return None, None
+        gas = swap.fees[0][1]
+        fee = order.fees[0][1]
+        # Both buy and sell cash are signed and already net of the actual USDT fee.
+        gross = order.cash + fee
+        if gross * order.cash <= 0 or not gas:
+            return None, None
+        vwap = abs(gross) / order.net
+        cost = gas * abs(gross) / order.net
+        return swap.cash + order.cash - cost, {
+            "source": "KuCoin gross fills", "order": order.venue_id,
+            "funds_usdt": str(abs(gross)), "size_metis": str(order.net),
+            "fee_usdt": str(fee), "vwap_usdt": str(vwap),
+            "gas_metis": str(gas), "gas_usdt": str(cost),
+            "stable": self.stable.asset, "stable_usdt": "1",
+        }
+
     def reconcile(self, identity, proof, timeout):
         if proof.get("stable_token", M_USDT) != self.dex.stable_token:
             return None

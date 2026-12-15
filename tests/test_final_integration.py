@@ -124,6 +124,11 @@ class FinalIntegrationTest(unittest.TestCase):
             }[method])
             dex = NetSwap(rpc, None)
             self.assertEqual(dex.finalized_transaction(identity).network_fee, expected)
+            if height >= SHANGHAI_BLOCK:
+                del receipt["l1Fee"]
+                with self.assertRaises(RpcError):
+                    dex.finalized_transaction(identity)
+                receipt["l1Fee"] = "0xf"
             finalized["number"] = hex(height - 1)
             self.assertIsNone(dex.finalized_transaction(identity))
             finalized["number"] = block

@@ -1,8 +1,5 @@
-"""METIS service. Dry-Run is read-only and Normal requires explicit owner authorization."""
+"""METIS service. Select the launch path from validated NetSwap settings."""
 import argparse
-from contextlib import contextmanager
-import fcntl
-import os
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -11,8 +8,9 @@ import sqlite3
 from threading import Event, Thread
 
 from rpc import RpcError
-from execution_journal import execution_ownership
+from execution_journal import execution_ownership, service_ownership
 from dex.netswap.journal import NetSwapJournal
+from dex.netswap.normal import ReadinessError, serve_normal
 from balance_manager import startup_admitted
 from kucoin.transport import Unavailable
 from logging_utils import worker_logging
@@ -24,16 +22,6 @@ from dex.netswap.service import BalanceTimer as BalanceTimer, ServiceSettings as
 from dex.netswap.service import MissionWorker, config, diagnostic
 
 
-@contextmanager
-def service_ownership(state):
-    fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
-    finally:
-        os.close(fd)
-
-
 def reconciled_history(manifest):
     journal = NetSwapJournal(json.loads(manifest.read_text()), read_only=True)
     if not startup_admitted(journal.inspect) or journal.open() or not journal.settlement_history_complete():
@@ -42,9 +30,10 @@ def reconciled_history(manifest):
 
 
 def serve(settings_path, state, stop, *, ownership=lambda: False):
-    settings, retry = config(settings_path, allow_held=True)
+    settings, retry = config(settings_path)
     if settings.mode == "Normal":
-        from dex.netswap.normal import serve_normal
+        if ownership() is not True:
+            raise ValueError("execution lock not held")
         return serve_normal(settings_path, settings, state, stop, ownership, _metis_worker, _market)
     manifest = settings_path.with_name("journals.json")
     if manifest.exists():
@@ -65,7 +54,8 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
             worker.diagnose(diagnostic_dex, diagnostic_market)
 
     thread = Thread(target=worker.timer.run, args=(stop, observe, settings.balance_interval, retry,
-                    log, "Optional balance diagnostic; SQLite inventory remains active"))
+                    log, "Optional balance diagnostic; SQLite inventory remains active"),
+                    kwargs={"timing": lambda: worker.dex.settings})
     thread.start()
     try:
         while not stop.is_set():
@@ -73,9 +63,12 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
             stage = "Configuration reload: check service.json"
             try:
                 updated, retry = config(settings_path)
-                updated = replace(updated, balance_interval=settings.balance_interval)
+                if updated.mode != "Dry-Run":
+                    log.error("Mode changed outside CLI. Stopping read-only worker.")
+                    break
                 if updated != worker.dex.settings:
                     worker.configure(updated)
+                    market.settings = replace(market.settings, balance_interval=updated.balance_interval)
                     worker.timer.request()
                 stage = "Paper balance frame: check SQLite inventory"
                 if worker.frame is None:
@@ -107,8 +100,11 @@ def main():
     stage = "State directory or shared host lock: check tmpfiles and service group"
     try:
         with service_ownership(options.state), execution_ownership() as ownership:
-            stage = "Service startup: check mode, authorization, configuration and journal permissions"
+            stage = "Service startup: check mode, account, configuration and journal permissions"
             serve(options.config, options.state, stop, ownership=ownership)
+    except ReadinessError as error:
+        # Only fixed messages from account and journal validation reach the console.
+        raise SystemExit(str(error)) from None
     except (ValueError, RuntimeError, OSError, ArithmeticError, KeyError, TypeError, sqlite3.Error) as error:
         raise SystemExit(diagnostic(stage, error)) from None
 

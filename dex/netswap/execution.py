@@ -1,6 +1,6 @@
 """Fee planning, local EVM signing and durable reconciliation for injected transports.
 
-The operator entry points have no transaction transport or signing path.
+The read-only Simulation entry point never constructs a signing transport.
 """
 
 from contextlib import closing

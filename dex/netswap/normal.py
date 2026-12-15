@@ -1,13 +1,17 @@
-"""Normal service composition. Real operation requires the separate owner grant."""
+"""Normal service composition. Single NetSwap mode, live ownership and durable recovery."""
 from dataclasses import replace
-from hashlib import sha256
+import os
+import re
+import sqlite3
+from eth_account import Account
 import json
 from eth_utils import keccak
 from web3 import HTTPProvider
 from dex.netswap.config import metis_endpoint
 from pathlib import Path
-from threading import Thread
-from time import time
+from threading import Event, Thread
+from balance_manager import startup_admitted
+from .service import BalanceTimer, config, diagnostic
 
 from dex.netswap.client import NetSwap
 from dex.netswap.config import CHAIN_ID, M_USDC, METIS, PAIR, USDC_PAIR
@@ -25,20 +29,63 @@ from logging_utils import MetisCycleLog
 from trade_execution import ExecutionSession, TradeCoordinator
 
 
-# Provisioned only by the service manager after independent owner authorization.
-CREDENTIALS = Path("/run/credentials/metis-bot.service")
-GRANT = CREDENTIALS / "normal-authorization.json"
+class ReadinessError(ValueError):
+    """Fixed operator-facing diagnostics. Never include a credential or provider response."""
 
 
-def owner_granted(config_path, wallet, uid):
+def account_files(directory, wallet, prefix=""):
+    def read(name):
+        try:
+            value = (directory / (prefix + name)).read_text().strip()
+        except (OSError, UnicodeError):
+            raise ReadinessError(f"Missing or unreadable {name}") from None
+        if not value:
+            raise ReadinessError(f"Empty {name}")
+        return value
+
+    uid = read("kucoin-uid")
+    if not re.fullmatch(r"[1-9][0-9]*", uid):
+        raise ReadinessError("Invalid KuCoin account UID")
     try:
-        grant = json.loads(GRANT.read_bytes())
-        return (grant["mission"] == "METIS-OWNER-SIMPLIFY-001" and grant["authorize_normal"] is True
-                and grant["chain"] == CHAIN_ID and grant["wallet"].lower() == wallet.lower()
-                and grant["kucoin_uid"] == uid and grant["config_sha256"] == sha256(config_path.read_bytes()).hexdigest()
-                and 0 < time() < int(grant["expires_unix"]))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
-        return False
+        credentials = Credentials(**json.loads(read("kucoin-order")))
+        if credentials.version != "3":
+            raise ValueError
+    except ReadinessError:
+        raise
+    except (ValueError, TypeError):
+        raise ReadinessError("Invalid KuCoin Classic v3 trading credentials") from None
+    key = read("metis-signing-key")
+    try:
+        matches = Account.from_key(key).address.lower() == wallet.lower()
+    except Exception:
+        raise ReadinessError("Invalid Metis signing key or wallet address") from None
+    if not matches:
+        raise ReadinessError("Metis signing key does not match METIS_ACCOUNT_ADDRESS")
+    return uid, credentials, key
+
+
+def execution_history(manifest, *, read_only=True):
+    try:
+        paths = json.loads(manifest.read_text())
+        if not isinstance(paths, dict) or set(paths) != set(NetSwapJournal.LEGACY):
+            raise ReadinessError("journals.json must specify netswap and kucoin")
+        for venue, path in paths.items():
+            if not isinstance(path, str) or not Path(path).is_absolute() or not Path(path).is_file():
+                raise ReadinessError(f"Missing or invalid {venue} journal path")
+        journal = NetSwapJournal(paths, read_only=read_only)
+        if not startup_admitted(journal.inspect):
+            raise ReadinessError("Unlinked venue history or invalid execution journal schema")
+        if not journal.settlement_history_complete():
+            raise ReadinessError("Incomplete settlement history")
+        if any(row["worker"] not in {"METIS", "METIS/m.USDC"} for row in journal.open()):
+            raise ReadinessError("Unrecognized pending route in execution journal")
+        return journal
+    except ReadinessError:
+        raise
+    except FileNotFoundError:
+        raise ReadinessError("Missing journals.json or execution database") from None
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+        raise ReadinessError("Invalid journals.json or unreadable execution history") from None
 
 
 class MetisPort:
@@ -58,10 +105,10 @@ class MetisPort:
 
     def submit(self, packet):
         if not self.authorized():
-            raise RpcError("Normal authorization revoked")
+            raise RpcError("Normal stopped or runtime checks failed")
         result = self.writer.make_request("eth_chainId", [])
         if result.get("result") != hex(CHAIN_ID) or not self.authorized():
-            raise RpcError("Metis submission network or authorization mismatch")
+            raise RpcError("Metis submission network or service mode mismatch")
         result = self.writer.make_request("eth_sendRawTransaction", ["0x" + bytes(packet).hex()])
         identity = "0x" + keccak(packet).hex()
         if result.get("result") != identity:
@@ -100,7 +147,18 @@ class MetisPort:
 
 
 class NormalWorker:
-    def __init__(self, base, market, settings, session, uid, trades, stop):
+    def __init__(self, base, market, settings, session, uid, trades, stop, *, signing_key=None):
+        if settings.mode != "Normal":
+            raise ReadinessError("Normal worker cannot use Dry-Run settings")
+
+        def load_key():
+            if stop.is_set() or not session.authorized() or not signing_key:
+                raise RpcError("Normal stopped or signing key unavailable")
+            return signing_key
+
+        def report_failure(stage, error):
+            base.logger.error("%s", diagnostic(f"Normal {stage}", error))
+
         self.session, self.stop = session, stop
         self.logger = base.logger
         self.routes = {}
@@ -115,9 +173,10 @@ class NormalWorker:
             controls = controls or replace(settings, enabled=False)
             dex = NetSwap(base.dex.rpc, base.dex.deployment, controls, stable_token=token, logger=base.logger)
             adapter = NetSwapExecution(dex, base.wallet, MetisPort(dex, session.authorized, writer),
-                                       lambda: (CREDENTIALS / "metis-signing-key").read_text().strip(), None)
+                                       load_key, None)
             coordinator = TradeCoordinator(session, name, adapter, exchange, trades=trades)
             coordinator.stop_requested = stop.is_set
+            coordinator.report_failure = report_failure
             self.routes[name] = coordinator, controls
 
     def tick(self, *, draining=False, continue_trade=True, refresh=None):
@@ -151,61 +210,72 @@ class NormalWorker:
 
 def serve_normal(config_path, settings, state, stop, ownership, build_worker, build_market):
     from logging_utils import worker_logging
-    if not GRANT.is_file():
-        raise ValueError("Normal on hold pending explicit owner authorization")
-    log, trades = worker_logging("METIS", state / "logs", chain_id=1088)
-    base, market = build_worker(log), build_market(True)
-    uid = (CREDENTIALS / "kucoin-uid").read_text().strip()
-    market.rest.credentials = Credentials(**json.loads((CREDENTIALS / "kucoin-order").read_bytes()))
-    market.settings = replace(market.settings, freshness=10, balance_interval=settings.balance_interval)
-    config_digest = sha256(config_path.read_bytes()).digest()
-    from .service import config, BalanceTimer
-    if config(config_path, allow_held=True)[0] != settings:
-        raise ValueError("Normal configuration changed during startup")
-    def activation():
-        return (owner_granted(config_path, base.wallet, uid)
-                and sha256(config_path.read_bytes()).digest() == config_digest)
-    journal = NetSwapJournal(json.loads(config_path.with_name("journals.json").read_text()))
-    session = ExecutionSession(journal, ownership, activation, None)
-    if not activation():
-        raise ValueError("Normal on hold: activation evidence incomplete")
-    worker = NormalWorker(base, market, settings, session, uid, trades, stop)
-    timer = BalanceTimer()
-
-    def read_balances(cancel):
-        with read_budget(30, cancel):
-            base.dex.connect()
-            market.balances(refresh=True)
-            for coordinator, controls in worker.routes.values():
-                if controls.enabled or coordinator.pending:
-                    coordinator.dex.available()
-
-    thread = Thread(target=timer.run, args=(stop, lambda: read_balances(stop), settings.balance_interval,
-                    settings.retry_interval, log, "Normal real balances unavailable; admission paused"))
-    thread.start()
+    if settings.mode != "Normal" or ownership() is not True:
+        raise ReadinessError("Normal requires a running service with the shared lock")
+    log, trades = worker_logging("METIS", state / "logs", chain_id=CHAIN_ID)
     try:
-        while not stop.is_set():
-            if sha256(config_path.read_bytes()).digest() != config_digest:
-                updated, _ = config(config_path, allow_held=True)
-                if (updated.mode != "Normal" or journal.open() or not owner_granted(config_path, base.wallet, uid)
-                        or updated.balance_interval != settings.balance_interval):
-                    log.warning("Normal configuration change held for stop, reconciliation and authorization")
-                    break
-                config_digest = sha256(config_path.read_bytes()).digest()
-                if config(config_path, allow_held=True)[0] != updated:
-                    raise ValueError("configuration changed during reload")
-                settings = updated
-                worker = NormalWorker(base, market, settings, session, uid, trades, stop)
-                timer.request()
-            admit = timer.ready()
-            result = worker.tick(draining=not admit, continue_trade=admit, refresh=timer.request)
-            if result:
-                log.info("Normal coordinator outcome %s", result)
-            stop.wait(settings.interval if timer.ready() else settings.retry_interval)
-    finally:
-        stop.set()
-        timer.request()
+        base = build_worker(log)
+    except (ValueError, OSError, TypeError):
+        message = "Check METIS_ACCOUNT_ADDRESS, RPC and deployment settings"
+        log.error("Normal startup failed: %s", message)
+        raise ReadinessError(message) from None
+    directory = Path(os.environ.get("CREDENTIALS_DIRECTORY", "/run/credentials/metis-bot.service"))
+    try:
+        uid, credentials, key = account_files(directory, base.wallet, "account_")
+        journal = execution_history(config_path.with_name("journals.json"), read_only=False)
+    except ReadinessError as error:
+        log.error("Normal startup failed: %s", error)
+        raise
+    market = build_market(False)
+    market.rest.credentials = credentials
+
+    def current_mode():
+        if stop.is_set() or cancel.is_set() or not timer.ready():
+            return None
+        current, _ = config(config_path)
+        return current.mode if current == settings else None
+
+    session = ExecutionSession(journal, ownership, current_mode)
+    while not stop.is_set():
+        timer = BalanceTimer()
+        market.settings = replace(market.settings, freshness=10, balance_interval=settings.balance_interval)
+        worker = NormalWorker(base, market, settings, session, uid, trades, stop, signing_key=key)
+        cancel = Event()
+
+        def read_balances(*, final=False):
+            with read_budget(10 if final else 30, None if final else cancel):
+                base.dex.connect()
+                market.balances(refresh=True)
+                for coordinator, controls in worker.routes.values():
+                    if controls.enabled or coordinator.pending:
+                        coordinator.dex.available()
+
+        thread = Thread(target=timer.run, args=(cancel, read_balances, settings.balance_interval,
+                        settings.retry_interval, log, "Normal balance refresh"))
+        thread.start()
         try:
-            worker.tick(draining=True, continue_trade=False, refresh=lambda: read_balances(None))
+            while not stop.is_set():
+                try:
+                    updated, _ = config(config_path)
+                except (OSError, ValueError, TypeError) as error:
+                    log.error("%s", diagnostic("Configuration reload", error))
+                    updated = None
+                if updated is not None and updated.mode != "Normal":
+                    stop.set()
+                    break
+                if updated and updated != settings and not journal.open():
+                    settings = updated
+                    break
+                admit = timer.ready() and updated == settings
+                result = worker.tick(draining=not admit, continue_trade=admit, refresh=timer.request)
+                if result:
+                    emit = log.error if result in {"UNKNOWN", "BLOCKED", "INCOMPLETE", "FAILED"} else log.info
+                    emit("Normal coordinator outcome %s", result)
+                stop.wait(settings.interval if admit else settings.retry_interval)
         finally:
+            cancel.set()
+            timer.request()
             thread.join()
+            if stop.is_set() and journal.open():
+                result = worker.tick(draining=True, continue_trade=False, refresh=lambda: read_balances(final=True))
+                log.warning("Shutdown reconciliation %s", result)

@@ -1,26 +1,89 @@
-# Bot-Arbitrage — نسخه نهایی
+# Bot-Arbitrage
 
-**FINAL-OWNER-ACCEPT-001 — 2026-12-15**
+## کنترل NetSwap از CLI
 
-نسخه اجرایی پذیرفته‌شده مالک: `86db6258262cb2e945e87b22443304817f1d754c`. [PR #13](https://github.com/elvito2808/Bot-Arbitrage/pull/13) در main ادغام شد. توسعه محدوده فعلی METIS پایان یافت. Normal غیرفعال است.
+**انتخاب Normal برای همهٔ جفت‌های فعال NetSwap اجازهٔ معاملهٔ واقعی می‌دهد.** تأیید دوم یا فایل مجوز وجود ندارد. حالت ذخیره‌شده پس از راه‌اندازی دوباره و بوت هم معتبر است. نمونهٔ نصب روی Dry-Run است. پیش از ارتقا، حالت ذخیره‌شدهٔ نصب قبلی را بررسی کنید. در نسخهٔ قدیمی ممکن بود Normal ذخیره‌شده بدون مجوز جداگانه غیرفعال بماند.
 
-## راهنمای نسخه نهایی METIS
-
-- هر دو جهت NetSwap METIS/m.USDT و METIS/m.USDC در برابر KuCoin METIS/USDT؛ حجم پیش‌فرض 50، آستانه 0.15 USDT، چرخه و retry پنج ثانیه، اعتبار قیمت ده ثانیه، تازه‌سازی موجودی 1800 ثانیه.
-- مدل هزینه مصوب: KuCoin 0.1% در USDT، NetSwap/Metis مجموع 0.3% شامل هزینه استخر؛ استیبل‌کوین 1:1. سود Dry-Run فرضی است. هر سمت اجرای واقعی فقط یک تلاش دارد؛ Normal مجوز جداگانه مالک می‌خواهد.
-- تنظیمات در /etc/metis-bot/service.json و balances.json؛ اطلاعات اتصال فقط محلی در readonly.env. [نمونه تنظیمات](examples/metis-service.json)، [موجودی فرضی](examples/paper-balances.json)، [نصب و قفل مشترک VPS](project/evidence/METIS-VPS-CORR-001.md).
+اپراتور مجاز سیستم با دسترسی به مدیریت سرویس و فایل‌های پیکربندی، از مسیر نصب مورد اعتماد اجرا می‌کند.
 
 ```sh
 cd /opt/metis-bot
 .venv/bin/python -m metis_cli
-systemctl status metis-bot.service --no-pager -l
-systemctl start metis-bot.service
-systemctl stop metis-bot.service
-systemctl restart metis-bot.service
-journalctl -u metis-bot.service -f -o cat
 ```
 
-منوی اصلی 5 برای METIS؛ زیرمنو 5 تنظیمات، 6 حالت، 7 کنسول، 8 معاملات، 9 خطاها، 10 سود، 0 بازگشت. لاگ‌ها در /var/lib/metis-bot/logs/METIS/ شامل arbitrage_bot.log، trades.log و errors.log هستند. تاریخچه SQLite حفظ می‌شود و موجودی فرضی در Session جدید از تنظیمات اولیه بارگذاری می‌شود.
+- در BOT-ARBITRAGE گزینه‌های ۱ تا ۴ همهٔ سرویس‌های ثبت‌شده را مدیریت می‌کنند. گزینهٔ ۵ منوی NetSwap را باز می‌کند.
+- در NETSWAP گزینه‌های ۱ تا ۴ شروع، توقف، راه‌اندازی مجدد و وضعیت هستند. گزینهٔ ۵ تنظیمات هر دو مسیر را نشان می‌دهد. گزینهٔ ۶ حالت مشترک را انتخاب می‌کند. در EXECUTION MODE گزینهٔ ۱ برای Dry-Run، ۲ برای Normal و ۰ برای بازگشت است.
+- گزینه‌های ۷ تا ۱۰ کنسول، معاملات، خطاها و سود هستند. گزارش‌های فایل در `/var/lib/metis-bot/logs/METIS/` می‌مانند. سود فرضی از سود واقعی معلوم جداست. سود نامعلوم در جمع سود واقعی وارد نمی‌شود.
+- در حالت متوقف، انتخاب ذخیره می‌شود و Start آن را اجرا می‌کند. اگر سرویس در حال اجرا باشد، CLI پیش‌نیازها را بررسی می‌کند، پذیرش معامله را با توقف سرویس می‌بندد، نتیجهٔ توقف و دفتر را زیر قفل بررسی می‌کند، تنظیمات را اتمی ذخیره و سرویس را راه‌اندازی می‌کند.
+- در صورت عملیات نامعلوم، حالت عوض نمی‌شود. اگر سرویس متوقف شده باشد، Start در همان Normal ابتدا شناسه‌های قبلی را پیگیری می‌کند. پس از تعیین تکلیف، معاملات جدید می‌توانند از سر گرفته شوند. دفتر را حذف نکنید و سفارش یا تراکنش را مجدداً ارسال نکنید. اگر تنها یک سمت موفق شود، ریسک موقعیت باز باقی است.
+- تغییر حجم، آستانه، فعال بودن، زمان‌بندی و سقف زیان از Configuration انجام می‌شود. از `usdc.amount`، `usdc.profit_threshold` و `usdc.enabled` برای مسیر دوم استفاده کنید. تغییر معتبر پس از تعیین تکلیف عملیات جاری اعمال می‌شود. برای بارگذاری دوبارهٔ RPC یا اطلاعات حساب پس از تغییرات مدیریتی از Restart استفاده کنید.
+
+## نصب اولیه و ارتقا
+
+۱. سرویس را هنگام نصب متوقف نگه دارید. از فایل‌های محلی و تمام دفترهای موجود نسخهٔ پشتیبان محافظت‌شده بگیرید. کاربر و گروه سرویس `metis-bot` و محیط مجازی نصب باید وجود داشته باشند. در محل نصب از کد و محیطی استفاده کنید که کاربر غیرمجاز نتواند تغییر دهد. برای نصب اولیه، فایل‌های [نمونهٔ سرویس](examples/metis-service.json) و [موجودی فرضی](examples/paper-balances.json) را به `/etc/metis-bot/service.json` و `balances.json` منتقل کنید. فایل موجود را جایگزین نکنید. در `readonly.env` نشانی عمومی `METIS_ACCOUNT_ADDRESS` را تنظیم کنید. اطلاعات اختیاری فقط‌خواندنی KuCoin را از اطلاعات معاملاتی جدا نگه دارید.
+
+۲. فایل‌های [واحد سرویس](deploy/metis-bot.service) و [tmpfiles](deploy/metis-bot.conf) را با دسترسی مدیر نصب کنید. از نسخهٔ systemd دارای پشتیبانی بارگذاری پوشهٔ Credentials استفاده کنید. فایل‌های تنظیمات باید برای سرویس خواندنی و فقط برای مدیر قابل‌نوشتن باشند.
+
+```sh
+sudo install -m 0644 deploy/metis-bot.conf /etc/tmpfiles.d/metis-bot.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/metis-bot.conf
+sudo install -m 0644 deploy/metis-bot.service /etc/systemd/system/metis-bot.service
+sudo systemctl daemon-reload
+```
+
+۳. برای Dry-Run پوشهٔ خالی `/etc/metis-bot/credentials` کافی است. برای Normal در همین پوشهٔ محلی با مالک root و مجوز 0700 سه فایل فقط‌خواندنی برای مدیر قرار دهید. از گذاشتن اطلاعات محرمانه در Git، آرگومان فرمان، تاریخچهٔ پوسته یا خروجی CLI خودداری کنید.
+
+| فایل | دادهٔ مورد نیاز |
+|---|---|
+| `metis-signing-key` | کلید امضای Metis به شکل hex متناظر با نشانی عمومی تنظیم‌شده |
+| `kucoin-order` | شیء JSON شامل `key`، `secret`، `passphrase` و `version` رشته‌ای ۳ برای KuCoin Classic Spot، با دسترسی لازم برای خواندن و معامله |
+| `kucoin-uid` | UID عددی همان حساب KuCoin |
+
+systemd فایل‌ها را در `CREDENTIALS_DIRECTORY` با پیشوند `account_` به سرویس تحویل می‌دهد. دسترسی به CLI و تنظیمات معادل اختیار معامله است. اپراتور برای بررسی اولیهٔ حساب به دسترسی مدیریتی نیاز دارد.
+
+۴. برای اجرای واقعی، `/etc/metis-bot/journals.json` باید مسیرهای مطلق و پایدار `netswap` و `kucoin` را مشخص کند. نمونهٔ زیر فقط برای نصب تازه و بدون سابقه است.
+
+```json
+{
+  "netswap": "/var/lib/metis-bot/netswap.sqlite3",
+  "kucoin": "/var/lib/metis-bot/kucoin.sqlite3"
+}
+```
+
+فقط در نصب کاملاً تازه، با سرویس متوقف و پس از اطمینان از نبود هرگونه تاریخچهٔ قبلی، ساخت اولیهٔ جدول‌ها را یک بار انجام دهید. این مرحله هیچ سفارش یا ارتباط شبکه‌ای ندارد. در ارتقا، دفترهای اصلی را حفظ کنید و مسیرها را تغییر ندهید. فایل گمشده را با دفتر خالی جایگزین نکنید.
+
+```sh
+sudo -u metis-bot .venv/bin/python - <<'PY'
+from pathlib import Path
+from dex.netswap.execution import Journal
+from dex.netswap.journal import NetSwapJournal
+from kucoin.orders import Orders
+from execution_journal import execution_ownership, service_ownership
+import json
+import os
+
+os.umask(0o077)
+state = Path("/var/lib/metis-bot")
+with service_ownership(state), execution_ownership():
+    paths = json.loads(Path("/etc/metis-bot/journals.json").read_text())
+    if set(paths) != {"netswap", "kucoin"} or len(set(paths.values())) != 2:
+        raise SystemExit("Check journal paths")
+    if any(Path(p).parent != state or Path(p).exists() for p in paths.values()):
+        raise SystemExit("Existing history or unexpected path")
+    for path in paths.values():
+        Path(path).touch(mode=0o600, exist_ok=False)
+    Journal(paths["netswap"])
+    Orders(paths["kucoin"], None, None)
+    NetSwapJournal(paths)
+PY
+```
+
+در صورت خطای حساب، دفتر یا مجوز دسترسی، علت را از CLI و Error Log بررسی کنید. کنترل محلی تطابق کلید و قالب حساب نمی‌تواند اعتبار API، وضعیت واقعی Allowance، دسترسی شبکه یا نهایی‌شدن تراکنش را اثبات کند. هیچ Approval خودکاری انجام نمی‌شود.
+
+## رفتار دو مسیر
+
+- هر دو جهت NetSwap METIS/m.USDT و METIS/m.USDC در برابر KuCoin METIS/USDT؛ حجم پیش‌فرض 50، آستانه 0.15 USDT، چرخه و retry پنج ثانیه، اعتبار قیمت ده ثانیه، تازه‌سازی موجودی 1800 ثانیه.
+- مدل هزینه مصوب: KuCoin 0.1% در USDT، NetSwap/Metis مجموع 0.3% شامل هزینه استخر؛ استیبل‌کوین 1:1. سود Dry-Run فرضی است. هر سمت اجرای واقعی فقط یک تلاش دارد.
 
 قالب INFO: شروع چرخه، قیمت واحد سه بازار، چهار مسیر با هزینه خرید و دریافتی خالص فروش، سود و نتیجه. Eligible opportunity به تنهایی اثبات ثبت معامله نیست؛ filled_dry_run ثبت فرضی و already_recorded جلوگیری از تکرار است. [شواهد قالب](project/evidence/METIS-LOG-FORMAT-001.md).
 
@@ -48,11 +111,11 @@ cp -n examples/metis.json metis.json
 python tools/run_offline_tests.py
 ```
 
-آزمون‌ها پس از مسدود شدن `socket` و `socketpair` شروع می‌شوند. [گزارش تغییرات و نتایج](project/evidence/REMOVE-SAUCERSWAP-001.md)
+آزمون‌ها پس از مسدود شدن `socket` و `socketpair` شروع می‌شوند. [گزارش تغییرات و نتایج](project/evidence/CLI-NORMAL-SIMPLIFY-001.md)
 
 ## سازگاری و کنترل اجرا
 
-فرمان systemd و مسیرهای فایل سرویس تغییری نکرده‌اند. سرویس فقط موجودی‌های فعال را از فایل‌های فرضی چندصرافی می‌خواند. فایل اصلی بازنویسی نمی‌شود. در صورت وجود `journals.json`، کلیدهای مورد انتظار `netswap` و `kucoin` هستند. دفتر اضافه، ناقص یا حل‌نشده مانع شروع است. پیش از هر تغییر در فهرست دفترها، مالک باید تاریخچهٔ قبلی و عملیات باز را بررسی کند. هیچ دفتر یا پایگاه داده‌ای را برای عبور از این کنترل حذف نکنید.
+فرمان systemd و مسیرهای فایل سرویس تغییری نکرده‌اند. سرویس فقط موجودی‌های فعال را از فایل‌های فرضی چندصرافی می‌خواند. فایل اصلی بازنویسی نمی‌شود. در صورت وجود `journals.json`، کلیدهای مورد انتظار `netswap` و `kucoin` هستند. دفتر نامعتبر مانع شروع است. عملیات حل‌نشده فقط در Normal با شناسهٔ اصلی پیگیری می‌شود و شروع Dry-Run را مسدود می‌کند. پیش از هر تغییر در فهرست دفترها، مالک باید تاریخچهٔ قبلی و عملیات باز را بررسی کند. هیچ دفتر یا پایگاه داده‌ای را برای عبور از این کنترل حذف نکنید.
 
 نشانی پیش‌فرض RPC در `dex/netswap/config.py` است. نمونهٔ جایگزینی در فایل محلی و خارج از Git به نام `rpc.local.toml` در ریشهٔ مخزن
 
@@ -67,7 +130,7 @@ The production-development Dry-Run entry point is `python -m metis_service`, und
 
 Copy the pair controls from [examples/metis-service.json](examples/metis-service.json). Top-level `enabled`, `amount` and `profit_threshold` control METIS/m.USDT. The same fields under `usdc` control METIS/m.USDC. An existing service file without `usdc` keeps its single-pair behavior. Menu 5 → 5 accepts fields such as `usdc.amount` and `usdc.enabled`. Set each starting paper balance independently under NetSwap in [examples/paper-balances.json](examples/paper-balances.json). Both routes share wallet METIS and the KuCoin Classic inventory.
 
-The [current owner override and operating notes](project/evidence/METIS-OWNER-SIMPLIFY-001.md) supersede earlier METIS fee, verifier and retry instructions. Both pairs work without a deployment manifest. Dry-Run uses hypothetical balances and fixed cost assumptions of 0.1% KuCoin in USDT and 0.3% aggregate NetSwap/Metis including embedded pool fees. Menu 5 → 10 separates paper results from actual history. Normal requires separate owner authorization and stays inactive. Each leg has one submission attempt. One-sided execution leaves exposure and triggers a balance refresh.
+The [owner fee and execution notes](project/evidence/METIS-OWNER-SIMPLIFY-001.md) supersede earlier METIS fee, verifier and retry instructions. Both pairs work without a deployment manifest. Dry-Run uses hypothetical balances and fixed cost assumptions of 0.1% KuCoin in USDT and 0.3% aggregate NetSwap/Metis including embedded pool fees. Menu 5 → 10 separates paper results from actual history. Selecting Normal in the NetSwap menu enables real trading for all active routes after the technical checks pass. Each leg has one submission attempt. One-sided execution leaves exposure and triggers a balance refresh.
 
 ## ابزارهای جداگانهٔ Simulation
 

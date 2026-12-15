@@ -28,7 +28,9 @@ class ClassicOrderPort:
         headers = self.rest.credentials.headers(target, stamp, method=method, body=body)
         headers.update({"Accept": "application/json", "Content-Type": "application/json"})
         return self.rest._request(method, target, "private", headers, body=body or None,
-                                  timeout=deadline - self.clock())
+                                  timeout=deadline - self.clock(),
+                                  before_send=(lambda: self.authorize() is True and self.clock() < deadline)
+                                  if method == "POST" else None)
 
     @staticmethod
     def _identity(value):

@@ -1,5 +1,5 @@
 [Unit]
-Description=METIS arbitrage Dry-Run worker
+Description=NetSwap arbitrage service
 Requires=systemd-tmpfiles-setup.service
 After=network-online.target systemd-tmpfiles-setup.service
 Wants=network-online.target
@@ -11,11 +11,12 @@ User=metis-bot
 Group=metis-bot
 WorkingDirectory=/opt/metis-bot
 EnvironmentFile=/etc/metis-bot/readonly.env
+LoadCredential=account:/etc/metis-bot/credentials
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/opt/metis-bot/.venv/bin/python -m metis_service
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=45
+TimeoutStopSec=120
 StateDirectory=metis-bot
 StateDirectoryMode=0750
 UMask=0077

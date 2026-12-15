@@ -204,3 +204,13 @@ class ExecutionJournal(ABC):
                 )
             """, (exclude,)).fetchall()
         return {Resource(**key) for row in rows for key in json.loads(row[0])}
+
+
+@contextmanager
+def service_ownership(state):
+    fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)

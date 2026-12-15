@@ -91,7 +91,7 @@ class ClassicRest:
         except (TimeoutError, InterruptedError):
             raise Unavailable("KuCoin REST read deadline reached or cancelled") from None
 
-    def _request(self, method, target, pool, headers, *, body=None, timeout=None):
+    def _request(self, method, target, pool, headers, *, body=None, timeout=None, before_send=None):
         timeout = self.settings.timeout if timeout is None else min(timeout, self.settings.timeout)
         with self._lock:
             now = self.clock()
@@ -110,6 +110,8 @@ class ClassicRest:
         try:
             conn = self.connection(API_HOST, timeout=timeout)
             conn._create_connection = lambda addr, timeout, source: dial(*addr, timeout, self.settings.ipv4)
+            if before_send is not None and before_send() is not True:
+                raise Unavailable("Normal stopped or order deadline elapsed")
             if body is None:
                 conn.request(method, target, headers=headers)
             else:

@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import main_bot
 import metis_cli
+from dex.netswap import cli
 import metis_service
 from dex.netswap import NetSwap
 from rpc import RpcError
@@ -108,21 +109,22 @@ class MissionTest(unittest.TestCase):
         settings, retry = metis_service.config(self.config)
         self.assertEqual((settings.interval, retry, settings.balance_interval, settings.quote_validity,
                           settings.max_loss, settings.second_leg_retries), (5, 5, 1800, 10, Decimal(".15"), 0))
-        metis_cli.edit(self.config, "amount", "40")
+        cli.edit(self.config, "amount", "40")
         self.assertEqual(metis_service.config(self.config)[0].amount, 40)
         with self.assertRaises(ValueError):
-            metis_cli.edit(self.config, "amount", "-5")
+            cli.edit(self.config, "amount", "-5")
         self.assertEqual(metis_service.config(self.config)[0].amount, 40)
         self.config.write_text('{"mode":"Normal"}')
-        with patch("metis_service._market") as market, self.assertRaisesRegex(ValueError, "hold"):
+        with patch("metis_service._market") as market, self.assertRaisesRegex(ValueError, "execution lock"):
             metis_service.serve(self.config, self.root, self.stop)
         market.assert_not_called()
 
     def test_operator_exit_and_removed_switch_rejected(self):
         with patch("builtins.input", side_effect=["5", "4", "0", "0"]), patch(
-                "metis_cli.subprocess.run") as control:
+                "dex.netswap.cli.subprocess.run") as control:
             metis_cli.menu()
-        control.assert_called_once_with(["systemctl", "--no-pager", "status", metis_cli.UNIT], check=True)
+        control.assert_any_call(["systemctl", "show", "-p", "ActiveState", "--value", cli.UNIT],
+                                capture_output=True, text=True, check=True)
         with patch("sys.argv", ["main_bot", "--integrated-hbar"]), patch("main_bot._market") as market:
             with self.assertRaises(SystemExit):
                 main_bot.main()
@@ -160,20 +162,15 @@ class MissionTest(unittest.TestCase):
         submit.assert_called_once()
         self.assertGreaterEqual(attempts, 1)
 
-    def test_mode_change_and_double_start_require_stopped_owner(self):
+    def test_stopped_mode_selection_and_exclusive_service_lock(self):
         from metis_service import service_ownership
         with service_ownership(self.root), self.assertRaises(BlockingIOError):
             with service_ownership(self.root):
                 self.fail("duplicate owner")
-        with patch("metis_cli.CONFIG", self.config), patch("builtins.input", return_value="2"), patch(
-                "metis_cli.subprocess.run", return_value=Mock(stdout="active")), self.assertRaisesRegex(
-                ValueError, "stop the service"):
-            metis_cli.select_mode()
-        with patch("metis_cli.CONFIG", self.config), patch("metis_cli.STATE", self.root), patch(
-                "builtins.input", return_value="2"), patch("metis_cli.subprocess.run",
-                return_value=Mock(stdout="inactive")), self.assertRaises(FileNotFoundError):
-            metis_cli.select_mode()
-        self.assertEqual(json.loads(self.config.read_text())["mode"], "Dry-Run")
+        with patch("dex.netswap.cli.CONFIG", self.config), patch("dex.netswap.cli.STATE", self.root), patch(
+                "builtins.input", return_value="2"), patch("dex.netswap.cli.service_state", return_value="inactive"):
+            cli.select_mode()
+        self.assertEqual(json.loads(self.config.read_text())["mode"], "Normal")
 
     def test_unit_boot_stop_and_privileges(self):
         import configparser
@@ -184,3 +181,6 @@ class MissionTest(unittest.TestCase):
         self.assertEqual(unit["Service"]["Restart"], "on-failure")
         self.assertIn("-m metis_service", unit["Service"]["ExecStart"])
         self.assertEqual(unit["Service"]["ProtectSystem"], "strict")
+        self.assertEqual(unit["Service"]["LoadCredential"], "account:/etc/metis-bot/credentials")
+        rules = Path(__file__).resolve().parents[1] / "deploy/metis-bot.conf"
+        self.assertIn("d /etc/metis-bot/credentials 0700 root root -", rules.read_text())

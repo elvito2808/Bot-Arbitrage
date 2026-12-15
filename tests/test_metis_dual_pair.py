@@ -17,7 +17,7 @@ from dex.netswap.config import FACTORY, METIS, M_USDT, M_USDC, PAIR, USDC_PAIR, 
 from rpc import ReadOnlyRpc, RpcError, TransportError
 from kucoin.client import KuCoin
 from kucoin.transport import Unavailable
-from metis_cli import edit
+from dex.netswap.cli import edit
 from metis_service import MissionWorker, config, serve
 from paper_trading import PaperLedger, paper_summary
 from test_final_integration import MarketRelay
@@ -128,8 +128,7 @@ class DualPairTests(unittest.TestCase):
         self.worker.assess(self.stop)
         self.assertEqual(self.trades()["trades"], 2)
         self.settings.write_text('{"mode":"Normal"}')
-        with self.assertRaises(ValueError):
-            config(self.settings)
+        self.assertEqual(config(self.settings)[0].mode, "Normal")
 
     def test_exact_owner_cycle_order_precision_and_no_arbitrage(self):
         for route in self.worker.routes.values():
