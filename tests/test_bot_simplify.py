@@ -188,6 +188,26 @@ class RetryTests(unittest.TestCase):
         self.assertEqual((len(self.dex.sent), len(self.market.sent)), (2, 1))
         self.assertFalse(self.bot.pending)
 
+    def test_delayed_success_after_both_unresolved_sends_one_order(self):
+        self.begin()
+        with patch.object(self.dex, "reconcile", return_value=None):
+            self.assertEqual(self.bot.cycle(self.case.policy), "UNKNOWN")
+        self.assertEqual(len(self.dex.sent), 2)
+        self.assertFalse(self.market.sent)
+        self.dex.results = [("failed", 0, "0", ".1"), ("success", 1, "-100", ".1")]
+        self.assertEqual(self.bot.cycle(self.case.policy), "COMPLETE")
+        self.assertEqual((len(self.dex.sent), len(self.market.sent)), (2, 1))
+
+    def test_delayed_success_after_retry_preflight_failure(self):
+        self.begin()
+        with patch.object(self.dex, "reconcile", return_value=None), patch.object(
+                self.dex, "plan", side_effect=RpcError("retry preflight failed")):
+            self.assertEqual(self.bot.cycle(self.case.policy), "UNKNOWN")
+        self.assertFalse(self.market.sent)
+        self.dex.results = self.case.outcomes(("-100", ".1"))
+        self.assertEqual(self.bot.cycle(self.case.policy), "COMPLETE")
+        self.assertEqual((len(self.dex.sent), len(self.market.sent)), (1, 1))
+
     def test_both_timeouts_recovery_never_sends(self):
         self.begin()
         for _ in range(3):
