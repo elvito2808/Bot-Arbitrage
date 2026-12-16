@@ -1,5 +1,9 @@
 # Bot-Arbitrage — Project Roadmap / نقشه راه
 
+## BALANCE-REPORTING-001
+
+Owner requires identical opportunity/funding reporting in Normal and Dry-Run, with persistent hypothetical inventory in Dry-Run and actual account funds in Normal. Record above-threshold opportunities independently of funding, report insufficient balances with amounts when available, and suppress misleading No Arbitrage summaries. Existing settlement, refresh scheduling, safety gates and pricing are retained. Changes on fix/arbitrage-balance-reporting; offline tests not executed by Agent 0. No merge authorized.
+
 ## BOT-SIMPLIFY-001 — Agent 0 delayed receipt correction
 
 Owner requested correction of PR #17. Retain the live process's original KuCoin FOK plan across unresolved DEX polls until an order is journaled or the trade terminates. Consume the single retry opportunity even when preflight fails or the signed hash is unchanged; preserve the two-attempt cap and read-only restart recovery. Delayed completion retains the original admitted FOK limit, not a fresh or widened price; an expired snapshot does not guarantee execution. Added two offline regression tests for delayed success after unresolved attempts and failed retry preflight. Agent 0 has not executed the suite or contacted live services. No merge authorized.
