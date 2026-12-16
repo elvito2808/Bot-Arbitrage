@@ -264,6 +264,7 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
                 for coordinator, controls in worker.routes.values():
                     if (controls.enabled and not coordinator.dex.dex.invalid) or coordinator.pending:
                         coordinator.dex.available()
+                log.info("Balances updated (Normal real accounts)")
 
         thread = Thread(target=timer.run, args=(cancel, read_balances, settings.balance_interval,
                         settings.retry_interval, log, "Normal balance refresh"))
