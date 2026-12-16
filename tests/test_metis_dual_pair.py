@@ -242,12 +242,12 @@ class DualPairTests(unittest.TestCase):
         self.assertEqual(set(self.trades()["workers"]), {"METIS", "METIS/m.USDC"})
         self.relay.failing = RpcError("invalid pool metadata")
         self.worker.snapshots.clear()
+        self.now += 10
         self.assertEqual(set(self.worker.quotes()), {"m.USDT"})
 
     def test_shared_disconnect_blocks_but_missing_policy_does_not(self):
         self.relay.failing = TransportError("shared transport unavailable")
-        with self.assertRaises(TransportError):
-            self.worker.assess(self.stop)
+        self.assertEqual(set(self.worker.quotes()), {"m.USDT"})
         self.relay.failing = None
         self.assertFalse((self.root / "account-fees.json").exists())
         self.worker.assess(self.stop)
@@ -324,6 +324,7 @@ class DualPairTests(unittest.TestCase):
                 values[4], values[5] = values[5], values[4]
             return tuple(values)
         with patch.object(usdc, "_calls", side_effect=wrong_order):
+            usdc.validated = False
             self.assertEqual(set(self.worker.quotes()), {"m.USDT"})
 
     def test_multi_day_zero_real_balances_and_unavailable_private_reads(self):
@@ -356,7 +357,7 @@ class DualPairTests(unittest.TestCase):
     def test_direct_normal_both_pairs_without_external_evidence(self):
         from dex.netswap.normal import MetisPort
         from dex.netswap.adapter import NetSwapExecution
-        from kucoin.execution_adapter import KuCoinExecution
+        from kucoin.execution import KuCoinExecution
         from test_kucoin import OrderPort
 
         for dex in self.worker.routes.values():

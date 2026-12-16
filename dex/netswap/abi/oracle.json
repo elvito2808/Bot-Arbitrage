@@ -1,0 +1,9 @@
+[
+  {
+    "type": "function",
+    "name": "getL1Fee",
+    "stateMutability": "view",
+    "inputs": [{"name": "_data", "type": "bytes"}],
+    "outputs": [{"name": "", "type": "uint256"}]
+  }
+]

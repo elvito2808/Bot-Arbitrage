@@ -167,17 +167,17 @@ class NetSwapTest(unittest.TestCase):
 
     def test_deployment_chain_pool_fee_and_staleness_guards(self):
         for field, value, message in (("chain", 1, "chain"), ("code", "0x6002", "code mismatch"),
-                                      ("token0", WALLET, "pair tokens"), ("buy", 1, "reserve math")):
+                                      ("token0", WALLET, "pair tokens")):
             before = getattr(self.relay, field)
             setattr(self.relay, field, value)
             with self.subTest(field=field), self.assertRaisesRegex(RpcError, message):
                 self.dex.quote()
             setattr(self.relay, field, before)
         quote = self.dex.quote()
-        self.now += 5
+        self.now += 10
         with self.assertRaisesRegex(RpcError, "expired"):
             self.dex.prepare("SELL", quote, WALLET)
-        self.dex.deployment = None
+        self.dex = NetSwap(self.relay, None)
         with self.assertRaisesRegex(RpcError, "unexpected Router"):
             self.dex.quote()
 

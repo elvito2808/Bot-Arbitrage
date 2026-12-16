@@ -7,14 +7,17 @@ from eth_account import Account
 import json
 from eth_utils import keccak
 from web3 import HTTPProvider
+from web3.exceptions import Web3Exception
+from eth_abi.exceptions import DecodingError
 from dex.netswap.config import metis_endpoint
 from pathlib import Path
-from threading import Event, Thread
+from time import monotonic, sleep
+from threading import Event, Thread, Lock
 from balance_manager import startup_admitted
-from .service import BalanceTimer, config, diagnostic
+from .service import BalanceTimer, config, diagnostic, initialize, monitor_liquidity
 
-from dex.netswap.client import NetSwap
-from dex.netswap.config import CHAIN_ID, M_USDC, METIS, PAIR, USDC_PAIR
+from dex.netswap.client import NetSwap, contract
+from dex.netswap.config import CHAIN_ID, M_USDC, METIS
 from kucoin.transport import Credentials
 from dex.netswap.execution import NonceEvidence, Receipt, Fee, intent_hash
 from execution_model import Status
@@ -22,7 +25,7 @@ from rpc import RpcError
 from dex.netswap.adapter import NetSwapExecution, MetisRecord
 from dex.netswap.journal import NetSwapJournal
 from execution_model import Policy
-from kucoin.execution_adapter import KuCoinExecution
+from kucoin.execution import KuCoinExecution
 from kucoin.execution_transport import ClassicOrderPort
 from network_read import read_budget
 from logging_utils import MetisCycleLog
@@ -101,7 +104,7 @@ class MetisPort:
     def estimate(self, intent, wallet, nonce, quote):
         units, price = self.dex.diagnostic_gas(intent, quote, wallet)
         # Reserve transaction gas only. No independent L1 guarantee is assumed.
-        return Fee(units, price, 0, None, intent_hash(intent, wallet, nonce), quote.block_hash)
+        return Fee(units, price * self.dex.settings.gas_multiplier, 0, None, intent_hash(intent, wallet, nonce), quote.block_hash)
 
     def submit(self, packet):
         if not self.authorized():
@@ -117,25 +120,32 @@ class MetisPort:
 
     def receipt(self, identity, timeout):
         with read_budget(timeout):
-            obs = self.dex.finalized_transaction(identity)
-            if not obs:
-                return None
+            deadline = monotonic() + timeout
+            while True:
+                obs = self.dex.finalized_transaction(identity)
+                if obs:
+                    break
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return None
+                sleep(min(0.5, remaining))
+                if monotonic() >= deadline:
+                    return None
             native = stable = 0
             side = None
             if obs.succeeded:
-                row = self.dex.rpc("eth_getTransactionReceipt", identity)
-                if row["transactionHash"] != identity or row["blockHash"] != obs.block_hash:
-                    return None
-                pair = USDC_PAIR if self.dex.stable_token == M_USDC else PAIR
-                topic = "0x" + keccak(text="Swap(address,uint256,uint256,uint256,uint256,address)").hex()
-                swaps = [log for log in row["logs"] if log["address"].lower() == pair
-                         and log["topics"][:1] == [topic] and not log.get("removed")]
+                pair = self.dex.pair
+                event = contract("pair", pair).events.Swap()
+                swaps = [log for log in obs.logs if log["address"].lower() == pair
+                         and log["topics"][:1] == [event.topic] and not log.get("removed")]
                 if len(swaps) != 1:
                     return None
-                data = swaps[0]["data"]
-                if len(data) != 258 or not data.startswith("0x"):
+                try:
+                    amounts = event.process_log(swaps[0])["args"]
+                except (Web3Exception, DecodingError, ValueError, TypeError, KeyError):
                     return None
-                a, b, c, d = (int(data[i:i+64], 16) for i in range(2, 258, 64))
+                a, b = amounts["amount0In"], amounts["amount1In"]
+                c, d = amounts["amount0Out"], amounts["amount1Out"]
                 if not ((a and d and not (b or c)) or (b and c and not (a or d))):
                     return None
                 native, stable = (a + c, b + d) if METIS < self.dex.stable_token else (b + d, a + c)
@@ -193,6 +203,7 @@ class NormalWorker:
                 report.finish()
 
     def _tick(self, pending, draining, continue_trade, refresh, report):
+        frame = {}
         for name, (worker, controls) in self.routes.items():
             if pending and name not in pending:
                 continue
@@ -200,8 +211,9 @@ class NormalWorker:
                             0, controls.receipt_timeout,
                             tuple((k, str(v)) for k, v in vars(controls).items() if k != "usdc"))
             result = worker.cycle(policy, draining=draining or self.stop.is_set() or not controls.enabled,
-                                  continue_trade=continue_trade, report=report)
-            if result in {"COMPLETE", "INCOMPLETE"} and refresh:
+                                  continue_trade=continue_trade, report=report, frame=frame)
+            waiting = isinstance(worker.followup, tuple)
+            if refresh and not waiting and result in {"COMPLETE", "INCOMPLETE", "FAILED", "UNKNOWN"}:
                 refresh()
             if result or worker.pending:
                 return result
@@ -241,17 +253,23 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
         market.settings = replace(market.settings, freshness=10, balance_interval=settings.balance_interval)
         worker = NormalWorker(base, market, settings, session, uid, trades, stop, signing_key=key)
         cancel = Event()
+        lock = Lock()
+        routes = [coordinator.dex.dex for coordinator, _ in worker.routes.values()]
+        if not initialize(routes, stop, log) and not journal.open():
+            return
 
         def read_balances(*, final=False):
-            with read_budget(10 if final else 30, None if final else cancel):
-                base.dex.connect()
+            with lock, read_budget(10 if final else 30, None if final else cancel):
                 market.balances(refresh=True)
                 for coordinator, controls in worker.routes.values():
-                    if controls.enabled or coordinator.pending:
+                    if (controls.enabled and not coordinator.dex.dex.invalid) or coordinator.pending:
                         coordinator.dex.available()
 
         thread = Thread(target=timer.run, args=(cancel, read_balances, settings.balance_interval,
                         settings.retry_interval, log, "Normal balance refresh"))
+        liquidity = Thread(target=monitor_liquidity, args=(lambda: routes, cancel,
+                           settings.liquidity_interval, log, lock))
+        liquidity.start()
         thread.start()
         try:
             while not stop.is_set():
@@ -267,7 +285,13 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
                     settings = updated
                     break
                 admit = timer.ready() and updated == settings
-                result = worker.tick(draining=not admit, continue_trade=admit, refresh=timer.request)
+                with lock:
+                    if any(dex.disconnected for dex in routes) and not journal.open():
+                        if not initialize(routes, stop, log, reconnect=True):
+                            break
+                    result = worker.tick(draining=not admit, continue_trade=admit, refresh=timer.request)
+                    if any(c.followup for c, _ in worker.routes.values()):
+                        result = worker.tick(draining=stop.is_set(), refresh=timer.request)
                 if result:
                     emit = log.error if result in {"UNKNOWN", "BLOCKED", "INCOMPLETE", "FAILED"} else log.info
                     emit("Normal coordinator outcome %s", result)
@@ -276,6 +300,7 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
             cancel.set()
             timer.request()
             thread.join()
+            liquidity.join()
             if stop.is_set() and journal.open():
                 result = worker.tick(draining=True, continue_trade=False, refresh=lambda: read_balances(final=True))
                 log.warning("Shutdown reconciliation %s", result)

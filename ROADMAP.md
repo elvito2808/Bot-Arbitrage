@@ -1,5 +1,11 @@
 # Bot-Arbitrage — Project Roadmap / نقشه راه
 
+## BOT-SIMPLIFY-001
+
+شاخهٔ `refactor/bot-simplify` از `3c455ec` برای بررسی مالک آماده شده است. این مأموریت در موضوع ترتیب اجرا و تلاش مجدد بر یادداشت‌های قدیمی‌تر تقدم دارد. ابتدا تأیید DEX و سپس یک سفارش KuCoin انجام می‌شود. سقف دو تلاش با ضریب پیش‌فرض ثابت ۲ و خطر اجرای تکراری پس از Timeout مستند شده است.
+
+ABI استاندارد NetSwap، اعتبارسنجی راه‌اندازی، پایش نقدینگی، قیمت مستقل هر مسیر، هماهنگی موجودی و تنظیمات CLI در [گزارش مأموریت](project/evidence/BOT-SIMPLIFY-001.md) آمده‌اند. منتظر بازبینی مالک هستیم. ادغام و استقرار انجام نشده‌اند.
+
 ## CLI-TX-CONTROLS-001 — 2026-12-15
 
 Owner requested CLI editing of shared NetSwap `slippage_bps`, `deadline` (seconds), and `fee_cap` (METIS, L2 transaction gas). Defaults remain 1, 30, 0.01. Both routes inherit the controls; existing atomic config validation and reload boundaries are retained. Added offline CLI persistence and rejection test; suite not executed by Agent 0. Owner authorized merging PRs #15 and #16; no VPS or live execution authorized by this change.

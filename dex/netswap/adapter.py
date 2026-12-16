@@ -57,18 +57,30 @@ class NetSwapExecution:
                                "m.USDT" if dex.stable_token == M_USDT else "m.USDC")
 
     def available(self):
-        self.dex.connect()
+        if not self.dex.validated:
+            self.dex.connect()
         b = self.dex.balances(self.wallet)
         return {self.base: Decimal(b.native) / NATIVE_SCALE, self.stable: Decimal(b.stable) / STABLE_SCALE}
 
-    def plan(self, side, net):
+    def observe(self, frame):
+        return self.dex.quote(frame) if self.direct else None
+
+    def preview(self, quote, side, net):
+        """Price both directions without reading funds, nonce or gas."""
+        intent = self.dex._prepare_intent(side.upper(), quote, self.wallet)
+        limit = Decimal(intent.limit) / STABLE_SCALE
+        cash = (-limit if side == "buy" else limit) - quote.owner_cost(side)
+        return Plan("preview", net, cash, (), quote.expires, None, None,
+                    display_price=quote.buy_price if side == "buy" else quote.sell_price)
+
+    def plan(self, side, net, *, previous=None, quote=None):
         dex = self.dex
-        quote = dex.quote()
+        quote = quote or dex.quote()
         if Decimal(quote.amount) / NATIVE_SCALE != net or (not self.direct and self.token_evidence(quote, self.wallet) is not True):
             raise RpcError("verified NetSwap token behavior or exact volume unavailable")
         balances = dex.balances(self.wallet, quote.block)
-        evidence = verified_nonce(self.port, self.wallet, quote)
-        nonce = evidence.confirmed
+        evidence = verified_nonce(self.port, self.wallet, quote, previous)
+        nonce = evidence.pending
         steps, maximum = bounded_steps(dex, side.upper(), quote, self.wallet, balances, self.port.estimate, nonce, direct=self.direct)
         intent, fee = steps[0]
         operation = "swap"
@@ -87,7 +99,7 @@ class NetSwapExecution:
             dex.require_current(quote, intent)
             if buy and not intent.limit <= dex.balances(self.wallet).allowance <= dex.settings.allowance_cap * STABLE_SCALE:
                 return False
-            return verified_nonce(self.port, self.wallet, quote) == evidence
+            return verified_nonce(self.port, self.wallet, quote, previous) == evidence
 
         def prepare():
             identity, packet = sign_intent(intent, fee, self.wallet, nonce, self.key)

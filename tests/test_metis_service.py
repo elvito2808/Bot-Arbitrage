@@ -100,7 +100,7 @@ class MissionTest(unittest.TestCase):
         self.market.settings = replace(self.market.settings, freshness=10)
         first = self.worker.quotes()["m.USDT"]
         self.now += 9
-        self.assertIs(self.worker.quotes()["m.USDT"], first)
+        self.assertIsNot(self.worker.quotes()["m.USDT"], first)
         self.now += 1
         self.assertIsNot(self.worker.quotes()["m.USDT"], first)
         self.assertEqual(self.worker.quotes()["m.USDT"].dex.amount, 50 * 10**18)

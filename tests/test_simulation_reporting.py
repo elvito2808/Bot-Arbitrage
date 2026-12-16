@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from main_bot import run_workers
 from paper_trading import PaperLedger, paper_summary, read_balances, write_trades_csv
 from paper_fee_samples import read_samples
-from dex.netswap.client import ABI, calldata
+from dex.netswap.client import contract, calldata
 from dex.netswap.config import M_USDT, METIS, ROUTER
 from simulation_reporting import SimulationReport
 from tools.simulation_24h import main as run_24h, totals
@@ -142,9 +142,8 @@ class SimulationReportingTests(unittest.TestCase):
         rpc.return_value = tx
 
         def estimate():
-            return read_samples(dex, "buy", [identity], router=ROUTER, methods={"buy": method}, abi=ABI,
-                                selector=lambda _: bytes.fromhex(tx["input"][2:10]),
-                                route={"buy": (M_USDT, METIS)}, path_index={"buy": 2},
+            return read_samples(dex, "buy", [identity], router=contract("router", ROUTER),
+                                methods={"buy": method}, route={"buy": (M_USDT, METIS)},
                                 finalized=lambda _: settled)
 
         self.assertEqual(estimate(), (1000, 1))

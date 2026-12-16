@@ -32,7 +32,8 @@ def config(path):
     if raw.get("mode") not in ("Dry-Run", "Normal"):
         raise ValueError("expected Dry-Run or Normal")
     allowed = {"mode", "amount", "interval", "retry_interval", "balance_interval", "profit_threshold",
-               "max_loss", "second_leg_retries", "enabled", "usdc", "slippage_bps", "deadline", "fee_cap"}
+               "max_loss", "second_leg_retries", "enabled", "usdc", "quote_validity", "liquidity_interval", "receipt_timeout",
+               "gas_multiplier", "max_attempts", "slippage_bps", "deadline", "fee_cap"}
     if raw.keys() - allowed:
         raise ValueError("unknown service setting")
     retry = raw.pop("retry_interval", 5)
@@ -50,8 +51,7 @@ def config(path):
             raw["fee_cap"] = Decimal(raw["fee_cap"])
         except ArithmeticError:
             raise ValueError("invalid fee_cap") from None
-    values = {"interval": 5, **reload_values(raw)}
-    base = Settings(quote_validity=10, **values)
+    base = Settings(**reload_values(raw))
     second = None
     if usdc is not None:
         controls = {"amount": Decimal("50"), "profit_threshold": Decimal("0.15"), "enabled": True}
@@ -105,6 +105,58 @@ def diagnostic(stage, error):
                 reason = category
                 break
     return f"{stage}: {type(error).__name__} ({reason})"
+
+
+def initialize(routes, stop, log, *, reconnect=False):
+    """Connect once, validate all routes, then inspect reserves."""
+    active = [dex for dex in routes if dex.settings.enabled]
+    if not active:
+        return False
+    delay = 1
+    while not stop.is_set():
+        try:
+            active[0].connect()
+            if stop.is_set():
+                return False
+            if reconnect and all(dex.validated or dex.invalid for dex in active):
+                for dex in active:
+                    dex.disconnected = False
+                return True
+            for dex in active:
+                try:
+                    dex.validate(connected=True)
+                    dex.invalid = False
+                except TransportError:
+                    raise
+                except (RpcError, ValueError) as error:
+                    dex.invalid = True
+                    log.error("%s disabled: %s", dex.stable_token, diagnostic("validation", error))
+            for dex in active:
+                if dex.validated:
+                    try:
+                        dex.liquidity()
+                    except TransportError:
+                        raise
+                    except RpcError:
+                        log.warning("Initial liquidity unavailable for %s", dex.stable_token)
+            return any(dex.validated for dex in active)
+        except (RpcError, OSError) as error:
+            log.warning("%s; retry in %ss", diagnostic("Metis connection", error), delay)
+            stop.wait(delay)
+            delay = min(delay * 2, 60)
+    return False
+
+
+def monitor_liquidity(routes, stop, interval, log, lock):
+    while not stop.wait(interval() if callable(interval) else interval):
+        with lock:
+            for dex in routes():
+                if dex.validated and dex.liquid is False:
+                    try:
+                        if dex.liquidity():
+                            log.info("Liquidity restored for %s", dex.stable_token)
+                    except RpcError as error:
+                        log.warning("%s", diagnostic("liquidity", error))
 
 
 class BalanceTimer:
@@ -188,12 +240,12 @@ class MissionWorker(IntegratedMetisWorker):
     def diagnose(self, dex, market):
         prior, self.observed = self.observed, None
         with read_budget(5):
-            dex.connect()
             block, anchor = dex._head()
             real = {}
             for stable, route in self.routes.items():
-                reader = NetSwap(dex.rpc, dex.deployment, route.settings, stable_token=route.stable_token)
-                real[stable] = reader.balances(self.wallet, block)
+                if route.invalid:
+                    continue
+                real[stable] = dex.balances(self.wallet, block, token=route.stable_token)
             if dex._hash(block) != anchor:
                 raise RpcError("balance block reorganized")
             exchange = market.balances(refresh=True) if market.rest.credentials else None
@@ -204,15 +256,12 @@ class MissionWorker(IntegratedMetisWorker):
                          len(real), "observed" if exchange is not None else "disabled")
 
     def quotes(self):
-        observed = {}
+        observed, frame = {}, {}
         for stable, dex in self.routes.items():
             try:
-                cached = self.snapshots.get(stable)
-                quote = cached.dex if cached and self.clock() < cached.expires else dex.observe_market()
-                dex.require_current(quote)
-                observed[stable] = quote
-            except TransportError:
-                raise
+                quote = dex.quote(frame)
+                if self.clock() < quote.expires:
+                    observed[stable] = quote
             except RpcError as error:
                 self.logger.warning("%s buy/sell unavailable: %s", stable, diagnostic("route quote", error))
         if not observed:
@@ -225,15 +274,14 @@ class MissionWorker(IntegratedMetisWorker):
             expires = min(quote.expires, book.expires)
             if self.clock() >= expires:
                 continue
-            cached = self.snapshots.get(stable)
-            snapshots[stable] = (cached if cached and cached.dex is quote and cached.book is book
-                                 else Snapshot(quote, book, metadata, expires))
+            snapshots[stable] = Snapshot(quote, book, metadata, expires)
         self.snapshots = snapshots
         return snapshots
 
     def dex_leg(self, stable, quote, side):
         dex = self.routes[stable]
-        intent = dex.prepare(side.upper(), quote, self.wallet)
+        dex._require_fresh(quote)
+        intent = dex._prepare_intent(side.upper(), quote, self.wallet)
         if side == "buy" and intent.limit > dex.settings.allowance_cap * STABLE_SCALE:
             raise RpcError("swap exceeds simulated allowance policy")
         required = (("METIS", dex.settings.reserve + Decimal(intent.value) / NATIVE_SCALE),)
@@ -362,8 +410,6 @@ class MissionWorker(IntegratedMetisWorker):
                 dex, snap = self.routes[stable], snapshots[stable]
                 try:
                     dex.require_current(snap.dex)
-                except TransportError:
-                    raise
                 except RpcError as error:
                     self.logger.warning("Quote discarded: %s", diagnostic("final freshness check", error))
                     continue

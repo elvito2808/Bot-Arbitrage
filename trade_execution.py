@@ -70,12 +70,13 @@ class TradeCoordinator:
         self.stop_requested = lambda: False
         self.reload_requested = lambda: False
         self.report_failure = None
+        self.followup = None
 
     @property
     def pending(self):
         return self.session.journal.trade(self.worker) is not None
 
-    def cycle(self, policy, *, draining=False, continue_trade=True, report=None):
+    def cycle(self, policy, *, draining=False, continue_trade=True, report=None, frame=None):
         with self._lock, localcontext() as precision:
             precision.prec = 100
             try:
@@ -85,9 +86,17 @@ class TradeCoordinator:
                 if trade:
                     return self._advance(trade, continue_trade, policy)
                 if not draining and not self._admission_paused() and self.session.can_admit():
+                    quote = None
+                    if self.paired and hasattr(self.dex, "observe"):
+                        try:
+                            quote = self.dex.observe(frame)
+                        except RuntimeError as error:
+                            if self.report_failure:
+                                self.report_failure("route quote", error)
+                            return None
                     for side in ("buy", "sell"):
                         try:
-                            result = self._start(side, policy, report)
+                            result = self._start(side, policy, report, quote)
                         except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError) as error:
                             if self.report_failure:
                                 self.report_failure(side, error)
@@ -155,13 +164,21 @@ class TradeCoordinator:
     def _resources(trade):
         return {Resource(**key) for key in json.loads(trade["resources"])}
 
-    def _start(self, side, policy, report=None):
+    def _start(self, side, policy, report=None, quote=None):
         session, journal = self.session, self.session.journal
-        first, second = self._plans(side, policy)
+        if quote is not None:
+            first = self.dex.preview(quote, side, policy.amount)
+            second = self.market.plan("sell" if side == "buy" else "buy", policy.amount)
+            self._valid_plan(second, policy.amount)
+        else:
+            first, second = self._plans(side, policy)
         if first.cash_floor + second.cash_floor <= policy.threshold:
             if report is not None:
                 report.normal(self.worker, side, first, second, False)
             return None
+        if quote is not None:
+            first = self.dex.plan(side, policy.amount, quote=quote)
+            self._valid_plan(first, policy.amount)
         requirements = first.requirements + second.requirements
         if not self.paired and side == "sell":
             # Prefund quote headroom for a worse completion buy within the
@@ -204,7 +221,7 @@ class TradeCoordinator:
         return self._send(journal.trade(self.worker), (), self.dex, self._joint(first, second), expiry)
 
     def _send_pair(self, identity, first, second, baseline, expiry):
-        # Both plans are prepared before any submission. Recovery only reads durable identities.
+        # Keep the original FOK limit, but send only after confirmed DEX success.
         session = self.session
         try:
             joint = self._joint(first, second)
@@ -217,33 +234,51 @@ class TradeCoordinator:
             if any(position.positions[key].available < value + floors[key]
                    for key, value in _costs(joint.requirements).items()):
                 return "BLOCKED"
-            actions = (first.prepare(), second.prepare())
+            action = first.prepare()
             if not self._send_allowed(joint, expiry, initial=True):
                 return "PAUSED"
-            unknown = False
-            for seq, (adapter, plan, action) in enumerate(zip((self.dex, self.market), (first, second), actions)):
-                if not self._send_allowed(plan, expiry, initial=True):
-                    break
-                session.journal.intent(identity, seq, adapter.name, action.identity, plan.operation,
-                                       action.proof, position.record())
-                if self._admission_paused() or not session.authorized() or session.clock() >= expiry:
-                    return "UNKNOWN"
-                # A chain-ID read or exchange queue can consume the remaining quote lifetime.
-                token = session.send_deadline.set(expiry)
-                try:
-                    action.send()
-                except Exception as error:
-                    unknown = True
-                    if self.report_failure:
-                        self.report_failure(adapter.name, error)
-                finally:
-                    session.send_deadline.reset(token)
-                self._log(identity, "intent", action.identity, plan.operation, "pending", plan.net, (), None, seq)
-            return "UNKNOWN" if unknown else "PENDING"
-        except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError, KeyError) as error:
+            self.followup = (identity, second, action)
+            return self._dispatch(identity, 0, self.dex, first, action, position.record(), expiry)
+        except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError) as error:
             if self.report_failure:
-                self.report_failure("preparation or dispatch", error)
+                self.report_failure("preparation", error)
             return "BLOCKED"
+
+    def _dispatch(self, trade, seq, adapter, plan, action, position, expiry):
+        session = self.session
+        if self._admission_paused() or not session.authorized() or session.clock() >= expiry:
+            return "PAUSED"
+        session.journal.intent(trade, seq, adapter.name, action.identity, plan.operation, action.proof, position)
+        self._log(trade, "intent", action.identity, plan.operation, "pending", plan.net, (), None, seq)
+        token = session.send_deadline.set(expiry)
+        try:
+            if not session.authorized() or self._admission_paused():
+                return "UNKNOWN"
+            action.send()
+            return "PENDING"
+        except Exception as error:
+            if self.report_failure:
+                self.report_failure(adapter.name, error)
+            return "UNKNOWN"
+        finally:
+            session.send_deadline.reset(token)
+
+    def _read_action(self, trade, action, timeout):
+        if action["actual"] is not None:
+            return Actual.read(json.loads(action["actual"]))
+        adapter = self.dex if action["venue"] == self.dex.name else self.market
+        try:
+            actual = adapter.reconcile(action["identity"], json.loads(action["intent"]), timeout)
+        except (OSError, RuntimeError, ValueError, TypeError, ArithmeticError, KeyError) as error:
+            if self.report_failure:
+                self.report_failure(adapter.name, error)
+            return None
+        if not isinstance(actual, Actual):
+            return None
+        self.session.journal.actual(trade, action["seq"], actual.record())
+        self._log(trade, "result", action["identity"], action["operation"], actual.status,
+                  actual.net, actual.fees, None, action["seq"])
+        return actual
 
     def _paired_result(self, trade, timeout):
         session, identity = self.session, trade["id"]
@@ -252,35 +287,68 @@ class TradeCoordinator:
             return "BLOCKED"
         actions = journal.actions(identity)
         if not actions:
+            self.followup = None
             return self._finish(trade, "ABORTED", ZERO)
-        results = {}
-        for action in actions:
-            venue = action["venue"]
-            adapter = self.dex if venue == self.dex.name else self.market
-            if venue != adapter.name or venue in results:
-                return "BLOCKED"
-            if action["actual"] is None:
-                start = session.clock()
+        swaps = [a for a in actions if a["venue"] == self.dex.name]
+        orders = [a for a in actions if a["venue"] == self.market.name]
+        if not 1 <= len(swaps) <= 2 or len(orders) > 1 or len(actions) != len(swaps) + len(orders):
+            return "BLOCKED"
+        observed = [self._read_action(identity, a, timeout) for a in swaps]
+        # Only the live process retains the original FOK limit. Recovery is read-only.
+        followup, self.followup = self.followup, None
+        if (followup and followup[0] == identity and not orders and not self._admission_paused()
+                and session.authorized()):
+            _, market_plan, original = followup
+            policy = json.loads(trade["policy"])
+            attempts = int(dict(policy["settings"]).get("max_attempts", 2))
+            position = json.loads(swaps[0]["observation"])
+            if len(swaps) == 1 and attempts == 2 and (not observed[0] or observed[0].status == "failed"):
                 try:
-                    actual = adapter.reconcile(action["identity"], json.loads(action["intent"]), timeout)
-                except (OSError, RuntimeError, ValueError, TypeError, ArithmeticError, KeyError) as error:
+                    options = {"previous": original.proof["nonce"]} if observed[0] is None else {}
+                    retry = self.dex.plan(trade["side"], Decimal(policy["amount"]), **options)
+                    if self._send_allowed(retry, retry.expires, initial=True):
+                        action = retry.prepare()
+                        if action.identity == original.identity:
+                            if observed[0] is None:
+                                original.send()
+                                observed[0] = self._read_action(identity, swaps[0], timeout)
+                        else:
+                            self._dispatch(identity, 1, self.dex, retry, action, position, retry.expires)
+                            actions = journal.actions(identity)
+                            if len(actions) == 2:
+                                swaps.append(actions[-1])
+                                observed.append(self._read_action(identity, swaps[-1], timeout))
+                except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError) as error:
                     if self.report_failure:
-                        self.report_failure(venue, error)
-                    actual = None
-                if not isinstance(actual, Actual) or session.clock() - start >= timeout:
-                    results[venue] = None
-                    continue
-                journal.actual(identity, action["seq"], actual.record())
-                self._log(identity, "result", action["identity"], action["operation"], actual.status,
-                          actual.net, actual.fees, None, action["seq"])
-            else:
-                actual = Actual.read(json.loads(action["actual"]))
-            results[venue] = actual
-        if None in results.values():
+                        self.report_failure("DEX retry", error)
+            if any(a and a.status == "success" for a in observed):
+                self._dispatch(identity, len(swaps), self.market, market_plan, market_plan.prepare(),
+                               position, float("inf"))
+                actions = journal.actions(identity)
+                orders = actions[len(swaps):]
+        results = {}
+        if orders:
+            results[self.market.name] = self._read_action(identity, orders[0], timeout)
+        # Finality of one hash excludes the other only when they use the very same nonce.
+        if len(swaps) == 2 and observed.count(None) == 1:
+            proofs = [json.loads(a["intent"]) for a in swaps]
+            if proofs[0]["nonce"] == proofs[1]["nonce"] and proofs[0]["wallet"] == proofs[1]["wallet"]:
+                index = observed.index(None)
+                displaced = swaps[index]
+                actual = Actual("failed", ZERO, ZERO, ZERO, (), (), displaced["identity"])
+                journal.actual(identity, displaced["seq"], actual.record())
+                observed[index] = actual
+                self._log(identity, "result", displaced["identity"], "same nonce", "superseded",
+                          ZERO, (), None, displaced["seq"])
+        if None in observed or None in results.values():
             return "UNKNOWN"
+        successful = [a for a in observed if a.status == "success"]
+        results[self.dex.name] = successful[0] if successful else observed[-1]
         statuses = {venue: results[venue].status if venue in results else "not_submitted"
                     for venue in (self.dex.name, self.market.name)}
-        if all(status == "success" for status in statuses.values()) and len({a.net for a in results.values()}) == 1:
+        if len(successful) > 1:
+            outcome = "INCOMPLETE"
+        elif all(status == "success" for status in statuses.values()) and len({a.net for a in results.values()}) == 1:
             outcome = "COMPLETE"
         elif any(a.status != "failed" or a.net for a in results.values()):
             outcome = "INCOMPLETE"
@@ -299,6 +367,17 @@ class TradeCoordinator:
                     realized, valuation = value_pair(dex, market)
                 elif dex.realized is not None and market.realized is not None:
                     realized = dex.realized + market.realized
+            if realized is not None and len(observed) == 2:
+                failed = next(a for a in observed if a.status == "failed")
+                if valuation and failed.fees and failed.fees[0][0] == "METIS":
+                    gas = sum(value for _, value in failed.fees)
+                    cost = gas * Decimal(valuation["vwap_usdt"])
+                    realized -= cost
+                    valuation.update(retry_gas_metis=str(gas), retry_gas_usdt=str(cost))
+                elif failed.realized is not None:
+                    realized += failed.realized
+                else:
+                    realized = valuation = None
         # Preserve legacy unresolved INCOMPLETE holds separately from final one-sided fills.
         state = "INCOMPLETE_FINAL" if outcome == "INCOMPLETE" else outcome
         with session.admission:

@@ -236,8 +236,8 @@ class OperatorTests(unittest.TestCase):
                     "logging_utils.worker_logging", return_value=(log, Mock())), patch(
                     "dex.netswap.normal.HTTPProvider", return_value=writer), patch(
                     "dex.netswap.normal.ClassicOrderPort", side_effect=order_port), patch(
-                    "dex.netswap.adapter.sign_intent", side_effect=sign), patch.object(
-                    NetSwap, "finalized_transaction", return_value=None), patch.object(
+                    "dex.netswap.adapter.sign_intent", side_effect=sign), patch(
+                    "dex.netswap.normal.MetisPort.receipt", return_value=None), patch.object(
                     NormalWorker, "tick", cycle), patch.object(stop, "wait", side_effect=wait):
                 from threading import Timer
                 watchdog = Timer(3, stop.set)
@@ -251,11 +251,11 @@ class OperatorTests(unittest.TestCase):
         run()
         self.assertEqual([call.args[0] for call in writer.make_request.call_args_list],
                          ["eth_chainId", "eth_sendRawTransaction"])
-        self.assertEqual(len(orders.sent), 1)
+        self.assertEqual(len(orders.sent), 0)
         self.assertTrue(all(pair == ("METIS", "METIS/m.USDC") for pair in routes))
         self.assertEqual(len(self.journal.open()), 1)
         run()
-        self.assertEqual(len(orders.sent), 1)
+        self.assertEqual(len(orders.sent), 0)
         self.assertEqual(writer.make_request.call_count, 2)
         self.assertEqual(len(self.journal.open()), 1)
         self.assertNotIn("test-only-hidden", str(log.method_calls))

@@ -35,7 +35,8 @@ def edit(path, field, value, *, mode_change=False):
             if value.lower() not in {"true", "false"}:
                 raise ValueError("enabled must be true or false")
             value = value.lower() == "true"
-        elif field in {"interval", "retry_interval", "balance_interval", "slippage_bps", "deadline"}:
+        elif field in {"interval", "retry_interval", "balance_interval", "quote_validity", "liquidity_interval", "receipt_timeout",
+               "gas_multiplier", "max_attempts", "slippage_bps", "deadline"}:
             value = int(value)
         elif field == "mode" and mode_change:
             if value not in {"Normal", "Dry-Run"}:
@@ -244,6 +245,8 @@ def menu():
                     if route:
                         print(label, "amount", route.amount, "profit_threshold", route.profit_threshold,
                               "enabled", route.enabled)
+                for field in ("quote_validity", "liquidity_interval", "receipt_timeout", "gas_multiplier", "max_attempts"):
+                    print(field, getattr(settings, field))
                 print("interval", settings.interval, "retry_interval", settings.retry_interval,
                       "balance_interval", settings.balance_interval, "max_loss", settings.max_loss)
                 print("slippage_bps", settings.slippage_bps, "(1 = 0.01%)",

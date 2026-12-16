@@ -74,6 +74,7 @@ class FinalIntegrationTest(unittest.TestCase):
         self.assertEqual(dex.observe_market().buy, relay.buy)
         self.assertEqual(dex.quote().buy, relay.buy)
         relay.code = "0x"
+        dex.validated = False
         with self.assertRaises(RpcError):
             dex.observe_market()
 

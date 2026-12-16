@@ -41,8 +41,11 @@ SHANGHAI_BLOCK = 18_118_000
 class Settings:
     amount: Decimal = Decimal("50")
     profit_threshold: Decimal = Decimal("0.15")
-    interval: int = 10
-    quote_validity: int = 5
+    interval: int = 5
+    quote_validity: int = 10
+    liquidity_interval: int = 300
+    gas_multiplier: int = 2
+    max_attempts: int = 2
     deadline: int = 30
     receipt_timeout: int = 30
     balance_interval: int = 1800
@@ -68,9 +71,13 @@ class Settings:
         atomic(self.profit_threshold, STABLE_SCALE)
         atomic(self.allowance_cap, STABLE_SCALE)
         for seconds in (self.interval, self.quote_validity, self.deadline,
-                        self.receipt_timeout, self.balance_interval):
+                        self.receipt_timeout, self.balance_interval, self.liquidity_interval):
             if type(seconds) is not int or seconds <= 0:
                 raise ValueError("time intervals must be positive integer seconds")
+        if type(self.gas_multiplier) is not int or self.gas_multiplier < 1:
+            raise ValueError("gas multiplier must be a positive integer")
+        if type(self.max_attempts) is not int or self.max_attempts not in (1, 2):
+            raise ValueError("expected one or two DEX attempts")
         if type(self.slippage_bps) is not int or not 0 <= self.slippage_bps < 10000:
             raise ValueError("slippage must be between 0 and 9999 basis points")
         if type(self.enabled) is not bool or self.log_level not in {"INFO", "DEBUG"}:

@@ -14,7 +14,7 @@ from dex.netswap.adapter import NetSwapExecution, MetisRecord
 from dex.netswap.config import M_USDC, M_USDT, ROUTER
 from dex.netswap.execution import Receipt
 from execution_model import FeeValue, Status
-from kucoin.execution_adapter import KuCoinExecution
+from kucoin.execution import KuCoinExecution
 from test_kucoin import OrderPort
 import test_trade_execution as harness
 

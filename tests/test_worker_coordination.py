@@ -262,6 +262,7 @@ class MetisSimulationTest(unittest.TestCase):
         self.assertIsNone(second.bounded_profit)
         self.assertNotIn(("balances", None), self.rest.calls)
         self.relay.code = "0x6002"
+        self.dex.validated = False
         self.assertTrue(all(result.status == "unknown" for _, result in self.worker().tick().directions))
 
     def test_public_metis_zero_balance_keeps_both_quote_comparisons(self):
@@ -280,7 +281,7 @@ class MetisSimulationTest(unittest.TestCase):
             self.assertEqual(day["trades"], 1)
             self.assertEqual(day["pnl_usdt"], cycle.directions[0][1].estimated_profit)
             self.assertEqual(report["balances"]["NetSwap"]["METIS"], "50")
-        self.assertEqual(self.relay.methods, ["eth_call"])
+        self.assertEqual(self.relay.methods.count("eth_call"), 10)
         for _, result in cycle.directions:
             self.assertEqual(result.status, "estimated")
             self.assertIsNotNone(result.estimated_profit)
@@ -291,11 +292,13 @@ class MetisSimulationTest(unittest.TestCase):
         from dex.netswap.config import PAIR
         from eth_abi import encode
 
+        self.dex.validate()
         def pool_only(method, *args):
-            self.assertEqual(method, "eth_call")
-            self.assertEqual(args, ({"to": PAIR, "data": "0x" + calldata("getReserves").hex()}, "latest"))
-            return "0x" + encode(ABI["getReserves"][1],
-                                 (87_277_265_000, 49_470_389 * 10**15, 1)).hex()
+            if method == "eth_call" and args[0]["data"] == "0x" + calldata("getReserves").hex():
+                self.assertEqual(args[0]["to"], self.dex.pair)
+                return "0x" + encode(ABI["getReserves"][1],
+                                     (87_277_265_000, 49_470_389 * 10**15, 1)).hex()
+            return self.relay(method, *args)
 
         self.dex.rpc = pool_only
         worker = self.worker(public_observation=True)
