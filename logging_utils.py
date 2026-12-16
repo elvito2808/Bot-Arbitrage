@@ -46,6 +46,7 @@ class MetisCycleLog:
         self.market = {}
         self.totals = {}
         self.eligible = set()
+        self.opportunities = set()
         self.incomplete = False
         logger.info("Starting arbitrage check cycle")
 
@@ -60,6 +61,14 @@ class MetisCycleLog:
         self.totals[stable, side] = (-buy.cash_floor, sell.cash_floor, first.cash_floor + second.cash_floor)
         if eligible:
             self.eligible.add((stable, side))
+
+    def opportunity(self, stable, side, profit, threshold):
+        self.opportunities.add((stable, side))
+        self.logger.info("Arbitrage opportunity detected: Metis_%s, %s Netswap, Profit=%s, Threshold=%s",
+                         stable, side.capitalize(), profit, threshold)
+
+    def skipped(self, stable, side, reason):
+        self.logger.warning("Arbitrage skipped: Metis_%s, %s Netswap: %s", stable, side.capitalize(), reason)
 
     @staticmethod
     def prices(values):
@@ -106,5 +115,5 @@ class MetisCycleLog:
                 info(f"Eligible opportunity: Metis_{stable}, {side.capitalize()} Netswap")
         if not complete:
             info("Arbitrage check incomplete")
-        elif not self.eligible:
+        elif not self.eligible and not self.opportunities:
             info("No Arbitrage")
