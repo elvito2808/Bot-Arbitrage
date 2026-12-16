@@ -362,6 +362,13 @@ class MissionWorker(IntegratedMetisWorker):
                                                        sell.gross - sell.observed_cost, result.estimated_profit)
                         if result.funding == "unknown":
                             report.incomplete = True
+                    if result.estimated_above_threshold:
+                        if report is not None:
+                            report.opportunity(stable, side, result.estimated_profit, dex.settings.profit_threshold)
+                        if result.funding != "sufficient":
+                            reason = ("Insufficient balance" if result.funding == "insufficient" else "Balance unavailable")
+                            self.logger.warning("Arbitrage skipped: Metis_%s, %s Netswap: %s; %s",
+                                                stable, side.capitalize(), reason, "; ".join(result.reasons))
                     if result.estimated_above_threshold and result.funding == "sufficient":
                         if report is not None:
                             report.eligible.add((stable, side))
@@ -431,6 +438,7 @@ class MissionWorker(IntegratedMetisWorker):
                 if status == "filled_dry_run":
                     filled.add(stable)
                     self.refresh()
+                    self.logger.info("Balances updated (Dry-Run inventory)")
                     self.timer.request()
                     with self.frame_lock:
                         frame = self.frame
