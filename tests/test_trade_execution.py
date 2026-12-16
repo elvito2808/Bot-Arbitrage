@@ -41,7 +41,7 @@ class Venue:
         self.fee_quality = "exact"
         self.quote_resource = Resource(name, "1", self.resource.network, "USDT" if name == "KuCoin" else "USDC")
 
-    def plan(self, side, net):
+    def plan(self, side, net, *, previous=None):
         self.plans.append((side, net))
         rate = self.prices[side]
         identity = f"{self.name}-{self.base}-{len(self.plans)}"
@@ -151,6 +151,15 @@ class TradeTest(unittest.TestCase):
         self.assertEqual(worker.cycle(self.policy), "PENDING")
         dex.results = [(dex_status, 1 if dex_status == "success" else 0,
                         -100 if dex_status == "success" else 0, ".01")]
+        self.assertFalse(market.sent)
+        if dex_status == "failed":
+            dex.nonce += 1
+            dex.results *= 2
+            self.assertEqual(worker.cycle(self.policy), "FAILED")
+            self.assertEqual(len(dex.sent), 2)
+            self.assertFalse(market.sent)
+            self.assertFalse(worker.pending)
+            return
         self.assertEqual(worker.cycle(self.policy), "UNKNOWN")
         self.assertTrue(worker.pending)
         market.results = [(market_status, 1 if market_status == "success" else 0,
@@ -173,7 +182,7 @@ class TradeTest(unittest.TestCase):
             refresh = Mock()
             route.cycle.return_value = outcome
             self.assertEqual(worker.tick(refresh=refresh), outcome)
-            self.assertEqual(refresh.call_count, int(outcome in {"COMPLETE", "INCOMPLETE"}))
+            self.assertEqual(refresh.call_count, int(outcome in {"COMPLETE", "INCOMPLETE", "UNKNOWN", "FAILED"}))
 
     def test_direct_metis_pipeline_with_mocked_transports(self):
         from dex.netswap.client import NetSwap
@@ -181,7 +190,7 @@ class TradeTest(unittest.TestCase):
         from execution_model import Status
         from dex.netswap.adapter import NetSwapExecution, MetisRecord
         from kucoin.client import KuCoin
-        from kucoin.execution_adapter import KuCoinExecution
+        from kucoin.execution import KuCoinExecution
         from dex.netswap.normal import MetisPort
         from test_metis_dual_pair import DualRelay
         from test_kucoin import Rest, OrderPort
@@ -221,7 +230,7 @@ class TradeTest(unittest.TestCase):
             self.assertIn("Arbitrage check incomplete", lines)
             self.assertNotIn("No Arbitrage", lines)
             worker.logger.reset_mock()
-            self.assertEqual(len(orders.sent), 1)
+            self.assertFalse(orders.sent)
             receipt = Receipt(identity, relay.confirmed, WALLET, ROUTER, Status.SUCCESS, True, 110)
             record = MetisRecord(receipt, quote.amount, quote.buy, 10, 100, True, "buy")
             with patch.object(port, "receipt", return_value=record):
@@ -243,7 +252,7 @@ class TradeTest(unittest.TestCase):
         self._paired_case("success", "failed", "INCOMPLETE")
 
     def test_paired_exchange_only(self):
-        self._paired_case("failed", "success", "INCOMPLETE")
+        self._paired_case("failed", "success", "FAILED")
 
     def test_paired_failed(self):
         self._paired_case("failed", "failed", "FAILED")
@@ -275,10 +284,10 @@ class TradeTest(unittest.TestCase):
         self.assertIsNotNone(self.journal.trade("METIS/m.USDC"))
         self.assertEqual((len(primary.sent), len(secondary.sent)), (0, 1))
         stop.set()
-        self.assertEqual(worker.tick(draining=True), "COMPLETE")
+        self.assertEqual(worker.tick(draining=True), "INCOMPLETE")
         worker.tick(draining=True)
         self.assertFalse(self.journal.open())
-        self.assertEqual(len(market.sent), 1)
+        self.assertFalse(market.sent)
         worker.tick(draining=True)
         self.assertEqual(len(secondary.sent), 1)
 

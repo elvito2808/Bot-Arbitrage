@@ -3,7 +3,7 @@
 from decimal import Decimal
 
 from arbitrage import Evidence, Leg, ZERO
-from dex.netswap.client import ABI, Intent, NetSwapQuoteUnavailable, calldata
+from dex.netswap.client import contract, Intent, NetSwapQuoteUnavailable, calldata
 from dex.netswap.config import METIS, M_USDT, NATIVE_SCALE, ROUTER, STABLE_SCALE, atomic, native_units
 from dex.netswap.execution import require_bounded_fee
 from rpc import RpcError, TransportError
@@ -32,10 +32,8 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         if self.paper_fee_hashes:
             methods = {"buy": "swapTokensForExactMetis", "sell": "swapExactMetisForTokens"}
             self._refresh_paper_samples(
-                router=ROUTER, methods=methods, abi=ABI,
-                selector=lambda side: calldata(methods[side], *(
-                    (0, 0, [], self.wallet, 0) if side == "buy" else (0, [], self.wallet, 0)))[:4],
-                route={"buy": (M_USDT, METIS), "sell": (METIS, M_USDT)}, path_index={"buy": 2, "sell": 1},
+                router=contract("router", ROUTER), methods=methods,
+                route={"buy": (M_USDT, METIS), "sell": (METIS, M_USDT)},
                 finalized=self.dex.finalized_transaction,
             )
         return {"METIS": Decimal(balance.native) / NATIVE_SCALE,
@@ -50,7 +48,7 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
             self._connected = True
 
     def _read_quote(self):
-        return self.dex.pool_quote() if self.public_observation else self.dex.quote()
+        return self.dex.quote()
 
     def _require_current(self, quote):
         if not self.public_observation:
@@ -85,8 +83,6 @@ class IntegratedMetisWorker(IntegratedSimulationWorker):
         if not self.public_observation or not allowance_known:
             return None, False
         try:
-            if quote.block == "latest":
-                quote = self.dex.anchor_fee_quote(quote)
             confirmed, pending = self.dex.observe_nonce(self.wallet, quote)
         except (RpcError, OSError):
             return None, False

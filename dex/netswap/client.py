@@ -1,6 +1,6 @@
 """Fixed-route source-derived quoting, with optional runtime pins."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -8,12 +8,13 @@ import re
 from time import monotonic, time
 
 import rlp
-from Crypto.Hash import keccak
-from eth_abi import decode, encode
+from eth_utils import get_abi_input_types, get_abi_output_types
+from web3 import Web3
+from functools import lru_cache
 from eth_abi.exceptions import DecodingError, EncodingError
 
 from config import address
-from rpc import ReadOnlyRpc, RpcError, quantity, rpc_reads
+from rpc import TransportError, ReadOnlyRpc, RpcError, quantity, rpc_reads
 
 from .config import (
     CHAIN_ID, FACTORY, GAS_PRICE_ORACLE, METIS, M_USDT, M_USDC, USDC_PAIR, NATIVE_SCALE,
@@ -28,36 +29,32 @@ def ceil_div(numerator, denominator):
 def runtime_hash(code):
     if not isinstance(code, str) or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", code):
         raise RpcError("missing or malformed deployed runtime bytecode")
-    return "0x" + keccak.new(digest_bits=256, data=bytes.fromhex(code[2:])).hexdigest()
+    return "0x" + Web3.keccak(hexstr=code).hex()
 
 
-ABI = json.loads((Path(__file__).parent / "abi" / "exchange.json").read_text())
-
-
-POOL_FEE_BPS = 30
+WEB3 = Web3()
+ABIS = {name: json.loads((Path(__file__).parent / "abi" / f"{name}.json").read_text())
+        for name in ("pair", "erc20", "factory", "oracle", "router")}
+FUNCTIONS = {item["name"]: (name, item) for name, entries in ABIS.items()
+             for item in entries if item["type"] == "function"}
+ABI = {method: (get_abi_input_types(item), get_abi_output_types(item))
+       for method, (_, item) in FUNCTIONS.items()}
 PAPER_SLIPPAGE_BPS = 50
 
 
-def get_v2_amount_out_int(amount_in, reserve_in, reserve_out, fee_bps):
-    amount_in_with_fee = amount_in * (10000 - fee_bps) // 10000
-    denominator = reserve_in + amount_in_with_fee
-    if denominator == 0:
-        return 0
-    return amount_in_with_fee * reserve_out // denominator
+@lru_cache(maxsize=None)
+def contract(name, target=None):
+    return WEB3.eth.contract(address=Web3.to_checksum_address(target) if target else None, abi=ABIS[name])
 
 
-def get_v2_amount_in_int(amount_out, reserve_in, reserve_out, fee_bps):
-    numerator = reserve_in * amount_out
-    denominator = (reserve_out - amount_out) * (10000 - fee_bps) // 10000
-    if denominator <= 0:
-        return float("inf")
-    return numerator // denominator + 1
-
-
-def calldata(method, *args):
-    inputs, _ = ABI[method]
-    signature = f"{method}({','.join(inputs)})".encode()
-    return keccak.new(digest_bits=256, data=signature).digest()[:4] + encode(inputs, args)
+def calldata(method, *args, target=None):
+    name, _ = FUNCTIONS[method]
+    if method == "factory" and target and target != ROUTER:
+        name = "pair"
+    values = [Web3.to_checksum_address(v) if t == "address" else
+              list(map(Web3.to_checksum_address, v)) if t == "address[]" else v
+              for t, v in zip(ABI[method][0], args, strict=True)]
+    return Web3.to_bytes(hexstr=contract(name, target).encode_abi(method, args=values))
 
 
 class NetSwapQuoteUnavailable(RpcError):
@@ -112,6 +109,7 @@ class FinalizedTransaction:
     succeeded: bool
     network_fee: int
     separate_l1_fee: int | None
+    logs: tuple
 
 
 @dataclass(frozen=True)
@@ -133,6 +131,13 @@ class NetSwap:
         self.rpc, self.deployment, self.settings = rpc, deployment, settings
         self.clock, self.wall_clock, self.logger = clock, wall_clock, logger
 
+        self.invalid = False
+        self.validated = False
+        self.liquid = None
+        self.cached = None
+        self.disconnected = False
+        self.pair = USDC_PAIR if stable_token == M_USDC else deployment.pair if deployment else PAIR
+
     def connect(self):
         self._chain()
         if self.logger:
@@ -144,7 +149,7 @@ class NetSwap:
 
     def _calls(self, block, calls):
         return tuple(self._decode(call[1], raw) for call, raw in zip(calls, rpc_reads(self.rpc, [
-            ("eth_call", {"to": target, "data": "0x" + calldata(method, *args).hex()}, block)
+            ("eth_call", {"to": target, "data": "0x" + calldata(method, *args, target=target).hex()}, block)
             for target, method, *args in calls
         ]), strict=True))
 
@@ -159,8 +164,8 @@ class NetSwap:
                 raise ValueError
             result = bytes.fromhex(raw[2:])
             outputs = ABI[method][1]
-            values = decode(outputs, result)
-            if encode(outputs, values) != result:
+            values = WEB3.codec.decode(outputs, result)
+            if WEB3.codec.encode(outputs, values) != result:
                 raise ValueError
         except (ValueError, TypeError, DecodingError, EncodingError):
             raise RpcError(f"invalid NetSwap {method} response") from None
@@ -179,75 +184,97 @@ class NetSwap:
             raise RpcError("invalid canonical block header")
         return header["hash"]
 
-    def balances(self, account, block=None):
+    def balances(self, account, block=None, *, token=None):
+        token = token or self.stable_token
         account = address(account)
         block, block_hash = self._head() if block is None else (block, self._hash(block))
         native, stable, allowance = rpc_reads(self.rpc, (
             ("eth_getBalance", account, block),
-            ("eth_call", {"to": self.stable_token, "data": "0x" + calldata("balanceOf", account).hex()}, block),
-            ("eth_call", {"to": self.stable_token, "data": "0x" + calldata("allowance", account, ROUTER).hex()}, block),
+            ("eth_call", {"to": token, "data": "0x" + calldata("balanceOf", account, target=token).hex()}, block),
+            ("eth_call", {"to": token, "data": "0x" + calldata("allowance", account, ROUTER, target=token).hex()}, block),
         ))
         balances = Balances(quantity(native), self._decode("balanceOf", stable), self._decode("allowance", allowance))
         if self._hash(block) != block_hash:
             raise RpcError("balance block reorganized")
         return balances
 
-    def quote(self):
-        if not self.settings.enabled:
-            raise RpcError("Worker disabled")
-        if self.deployment and self.stable_token == M_USDT:
-            return self._route_quote(self.deployment.pair, self.deployment.contracts())
-        pair = USDC_PAIR if self.stable_token == M_USDC else PAIR
-        return self._route_quote(pair, tuple((target, None) for target in (ROUTER, FACTORY, pair, METIS, self.stable_token)))
-
-    def observe_market(self):
-        return self.quote()
-
-    def pool_quote(self):
-        """Price the configured Simulation pool from its current reserves."""
-        if self.stable_token == M_USDC:
-            return self.observe_market()
-        reserve0, reserve1, _ = self._call(PAIR, "latest", "getReserves")
-        native, stable = (reserve0, reserve1) if int(METIS, 16) < int(M_USDT, 16) else (reserve1, reserve0)
-        amount = native_units(self.settings.amount)
-        buy = get_v2_amount_in_int(amount, stable, native, POOL_FEE_BPS)
-        sell = get_v2_amount_out_int(amount, native, stable, POOL_FEE_BPS)
-        if not isinstance(buy, int) or stable <= 0 or sell <= 0:
-            raise RpcError("NetSwap pool cannot quote the configured volume")
-        received = self.clock()
-        quote = Quote(amount, buy, sell, native, stable, POOL_FEE_BPS // 10, "latest", "",
-                      received, received + self.settings.quote_validity)
-        if self.logger:
-            self.logger.info("METIS volume %s; buy %s, sell %s m.USDT/METIS",
-                             self.settings.amount, quote.buy_price, quote.sell_price)
-        return quote
-
-    def anchor_fee_quote(self, quote):
-        block, block_hash = self._head()
-        return replace(quote, block=block, block_hash=block_hash)
-
-    def _route_quote(self, pair, contracts):
-        self._chain()
-        expires = self.clock() + self.settings.quote_validity
-        block, block_hash = self._head()
-        codes = rpc_reads(self.rpc, (("eth_getCode", target, block) for target, _ in contracts))
-        for (_, expected), code in zip(contracts, codes, strict=True):
+    def validate(self, *, connected=False):
+        self.validated = False
+        self.cached = self.liquid = None
+        self.disconnected = False
+        if not connected:
+            self.connect()
+        pair = self.pair
+        pins = dict(self.deployment.contracts()) if self.deployment else {}
+        if self.deployment and self.stable_token == M_USDC:
+            pins.update({pair: self.deployment.usdc_pair_hash, M_USDC: self.deployment.usdc_token_hash})
+        targets = {ROUTER: "router", FACTORY: "factory", pair: "pair",
+                   METIS: "erc20", self.stable_token: "erc20"}
+        block, anchor = self._head()
+        codes = rpc_reads(self.rpc, (("eth_getCode", target, block) for target in targets))
+        for target, code in zip(targets, codes, strict=True):
             observed = runtime_hash(code)
-            if expected is not None and observed != expected:
+            if pins.get(target) and observed != pins[target]:
                 raise RpcError("NetSwap deployed code mismatch")
-        factory, native_token, pair_address, pair_factory, token0, token1, scale0, scale1, reserves, fee = self._calls(
-            block, ((ROUTER, "factory"), (ROUTER, "Metis"), (FACTORY, "getPair", METIS, self.stable_token),
-                    (pair, "factory"), (pair, "token0"), (pair, "token1"), (METIS, "decimals"),
-                    (self.stable_token, "decimals"), (pair, "getReserves"), (FACTORY, "feeRate"))
-        )
-        if (factory, native_token, pair_address, pair_factory) != (FACTORY, METIS, pair, FACTORY):
+            contract(targets[target], target)
+        factory, native, pool, source, first, second, base_scale, scale = self._calls(block, (
+            (ROUTER, "factory"), (ROUTER, "Metis"), (FACTORY, "getPair", METIS, self.stable_token),
+            (pair, "factory"), (pair, "token0"), (pair, "token1"), (METIS, "decimals"),
+            (self.stable_token, "decimals")))
+        if (factory, native, pool, source) != (FACTORY, METIS, pair, FACTORY):
             raise RpcError("unexpected Router, native endpoint, Factory or pair")
-        if [token0, token1] != sorted((METIS, self.stable_token)):
+        if [first, second] != sorted((METIS, self.stable_token)):
             raise RpcError("unexpected pair tokens")
-        if (scale0, scale1) != (18, 6):
+        if (base_scale, scale) != (18, 6):
             raise RpcError("unexpected token decimals")
+        if self._hash(block) != anchor:
+            raise RpcError("validation block reorganized")
+        self.validated = True
+        self.disconnected = False
+
+    def liquidity(self, reserves=None):
+        if not self.validated:
+            return False
+        a, b, _ = reserves or self._call(self.pair, "latest", "getReserves")
+        self.liquid = bool(a and b)
+        if not self.liquid:
+            self.cached = None
+        return self.liquid
+
+    def quote(self, frame=None):
+        if self.invalid or not self.settings.enabled or self.liquid is False:
+            raise RpcError("Worker disabled or zero liquidity")
+        if not self.validated:
+            self.validate()
+        try:
+            result = self._route_quote(frame)
+        except RpcError as error:
+            self.disconnected = isinstance(error, TransportError)
+            if self.cached and self.clock() < self.cached.expires and self.cached.amount == native_units(self.settings.amount):
+                return self.cached
+            raise
+        self.disconnected = False
+        self.cached = result
+        return result
+
+    observe_market = quote
+
+    def _route_quote(self, frame):
+        # Only the canonical block and its Factory fee are shared within one cycle.
+        if frame and FACTORY in frame:
+            block, block_hash, fee = frame[FACTORY]
+            reserves = self._call(self.pair, block, "getReserves")
+        else:
+            block, block_hash = self._head()
+            reserves, fee = self._calls(block, ((self.pair, "getReserves"), (FACTORY, "feeRate")))
+            if frame is not None and 0 <= fee < 1000:
+                frame[FACTORY] = block, block_hash, fee
+        if not self.liquidity(reserves):
+            raise RpcError("zero liquidity")
+        received = self.clock()
+        expires = received + self.settings.quote_validity
         reserve0, reserve1, _ = reserves
-        native, stable = (reserve0, reserve1) if token0 == METIS else (reserve1, reserve0)
+        native, stable = (reserve0, reserve1) if METIS < self.stable_token else (reserve1, reserve0)
         amount = native_units(self.settings.amount)
         if not (0 < amount < native and native + amount < 2**112 and stable > 0 and 0 <= fee < 1000):
             raise RpcError("invalid reserves, volume or Factory fee")
@@ -256,14 +283,7 @@ class NetSwap:
         sell = amount * multiplier * stable // (native * 1000 + amount * multiplier)
         if not sell or buy + stable >= 2**112:
             raise RpcError("invalid NetSwap reserve quote")
-        router_buy, router_sell = self._calls(block, (
-            (ROUTER, "getAmountsIn", amount, [self.stable_token, METIS]),
-            (ROUTER, "getAmountsOut", amount, [METIS, self.stable_token]),
-        ))
-        if router_buy != (buy, amount) or router_sell != (amount, sell):
-            raise RpcError("Router quotes do not match exact-volume reserve math")
-        result = Quote(amount, buy, sell, native, stable, fee, block, block_hash, self.clock(), expires, self.stable_token)
-        self.require_current(result)
+        result = Quote(amount, buy, sell, native, stable, fee, block, block_hash, received, expires, self.stable_token)
         if self.logger:
             self.logger.debug("METIS volume %s; buy %s, sell %s stable/METIS token=%s",
                              self.settings.amount, result.buy_price, result.sell_price, self.stable_token)
@@ -287,7 +307,8 @@ class NetSwap:
         """Read a finalized, canonical receipt without inferring asset movements."""
         if not isinstance(tx_hash, str) or not re.fullmatch(r"0x[0-9a-f]{64}", tx_hash):
             raise ValueError("invalid Metis transaction hash")
-        self._chain()
+        if not self.validated:
+            self._chain()
         receipt = self.rpc("eth_getTransactionReceipt", tx_hash)
         if receipt is None:
             return None
@@ -323,7 +344,7 @@ class NetSwap:
             raise RpcError("invalid Metis legacy receipt fee or status")
         l1 = quantity(receipt.get("l1Fee")) if height >= SHANGHAI_BLOCK else None
         return FinalizedTransaction(tx_hash, block_hash, sender, target, nonce, status == 1,
-                                    gas * price + (l1 or 0), l1)
+                                    gas * price + (l1 or 0), l1, tuple(receipt.get("logs", ())))
 
     def observe_nonce(self, account, quote):
         account = address(account)
@@ -382,10 +403,10 @@ class NetSwap:
         bps = self.settings.slippage_bps if slippage_bps is None else slippage_bps
         if side == "BUY":
             limit = quote.buy * (10000 + bps) // 10000
-            data = calldata("swapTokensForExactMetis", quote.amount, limit, [self.stable_token, METIS], account, expiry)
+            data = calldata("swapTokensForExactMetis", quote.amount, limit, [self.stable_token, METIS], account, expiry, target=ROUTER)
             return Intent("BUY", ROUTER, data, 0, limit, expiry)
         if side == "SELL":
             limit = ceil_div(quote.sell * (10000 - bps), 10000)
-            data = calldata("swapExactMetisForTokens", limit, [METIS, self.stable_token], account, expiry)
+            data = calldata("swapExactMetisForTokens", limit, [METIS, self.stable_token], account, expiry, target=ROUTER)
             return Intent("SELL", ROUTER, data, quote.amount, limit, expiry)
         raise ValueError("invalid swap direction")

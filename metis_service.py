@@ -19,7 +19,7 @@ from network_read import read_budget
 from paper_trading import PaperLedger, read_balances
 
 from dex.netswap.service import BalanceTimer as BalanceTimer, ServiceSettings as ServiceSettings
-from dex.netswap.service import MissionWorker, config, diagnostic
+from dex.netswap.service import MissionWorker, config, diagnostic, initialize, monitor_liquidity
 
 
 def reconciled_history(manifest):
@@ -46,16 +46,23 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
     ledger = PaperLedger(state / "paper.sqlite3", read_balances(settings_path.with_name("balances.json")),
                          new_session=True)
     worker = MissionWorker(base.dex, base.wallet, market, ledger, trades, log)
+    if not initialize(worker.routes.values(), stop, log):
+        return
     # Diagnostic RPC has its own single-flight transport, independent of price reads.
     diagnostic_dex, diagnostic_market = _metis_worker(log).dex, _market(True)
 
     def observe():
-        with read_budget(5, stop):
+        with worker.cycle_lock, read_budget(5, stop):
             worker.diagnose(diagnostic_dex, diagnostic_market)
+            if worker.observed[1] is None:
+                raise Unavailable("KuCoin read-only balance credentials required")
 
     thread = Thread(target=worker.timer.run, args=(stop, observe, settings.balance_interval, retry,
-                    log, "Optional balance diagnostic; SQLite inventory remains active"),
+                    log, "Initial or periodic wallet and KuCoin balance refresh"),
                     kwargs={"timing": lambda: worker.dex.settings})
+    liquidity = Thread(target=monitor_liquidity, args=(lambda: worker.routes.values(), stop,
+                       lambda: worker.dex.settings.liquidity_interval, log, worker.cycle_lock))
+    liquidity.start()
     thread.start()
     try:
         while not stop.is_set():
@@ -69,7 +76,17 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
                 if updated != worker.dex.settings:
                     worker.configure(updated)
                     market.settings = replace(market.settings, balance_interval=updated.balance_interval)
+                    with worker.cycle_lock:
+                        if not initialize(worker.routes.values(), stop, log):
+                            break
                     worker.timer.request()
+                if any(route.disconnected for route in worker.routes.values()):
+                    with worker.cycle_lock:
+                        if not initialize(worker.routes.values(), stop, log, reconnect=True):
+                            break
+                if not worker.timer.ready():
+                    stop.wait(retry)
+                    continue
                 stage = "Paper balance frame: check SQLite inventory"
                 if worker.frame is None:
                     worker.refresh()
@@ -87,6 +104,7 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
         stop.set()
         worker.timer.request()
         thread.join()
+        liquidity.join()
 
 
 def main():

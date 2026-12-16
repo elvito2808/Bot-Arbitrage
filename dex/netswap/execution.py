@@ -15,12 +15,12 @@ from threading import Lock
 from typing import Protocol
 
 from eth_account import Account
-from eth_utils import to_checksum_address
 
 from execution_model import Status
 from arbitrage import MarketQuote
 from rpc import RpcError
 
+from .client import contract
 from .config import CHAIN_ID, M_USDT, ROUTER, STABLE_SCALE, address, atomic, native_units
 
 
@@ -69,13 +69,14 @@ class NonceEvidence:
     pending: int
 
 
-def verified_nonce(port, wallet, quote):
+def verified_nonce(port, wallet, quote, previous=None):
     observer = getattr(port, "nonce_evidence", None)
     evidence = observer(wallet, quote) if observer else None
     if (not isinstance(evidence, NonceEvidence) or evidence.wallet != wallet
             or evidence.chain != CHAIN_ID or evidence.block_hash != quote.block_hash
             or type(evidence.confirmed) is not int or type(evidence.pending) is not int
-            or not 0 <= evidence.confirmed < 2**64 - 2 or evidence.pending != evidence.confirmed):
+            or not 0 <= evidence.confirmed < 2**64 - 2 or (evidence.pending != evidence.confirmed and not (
+                previous == evidence.confirmed and evidence.pending == previous + 1))):
         raise RpcError("canonical nonce ownership is unavailable or ambiguous")
     return evidence
 
@@ -143,10 +144,15 @@ def sign_intent(intent, fee, wallet, nonce, load_key):
         account = Account.from_key(load_key())
         if address(account.address) != wallet:
             raise ValueError
-        signed = account.sign_transaction({
-            "chainId": CHAIN_ID, "nonce": nonce, "to": to_checksum_address(intent.target),
-            "value": intent.value, "data": intent.data, "gas": fee.gas, "gasPrice": fee.gas_price,
+        router = contract("router", ROUTER)
+        fn, arguments = router.decode_function_input(intent.data)
+        transaction = fn(**arguments).build_transaction({
+            "chainId": CHAIN_ID, "nonce": nonce,
+            "value": intent.value, "gas": fee.gas, "gasPrice": fee.gas_price,
         })
+        if bytes.fromhex(transaction["data"][2:]) != intent.data:
+            raise ValueError("signed calldata differs from plan")
+        signed = account.sign_transaction(transaction)
     except Exception:
         raise RpcError("local METIS key loading, matching or signing failed") from None
     return "0x" + signed.hash.hex(), bytes(signed.raw_transaction)
@@ -177,13 +183,14 @@ class Journal:
                 ON netswap(wallet) WHERE state = 'UNKNOWN'""")
 
     @staticmethod
-    def claim(db, table, tx_hash, wallet, nonce, payload):
+    def claim(db, table, tx_hash, wallet, nonce, payload, *, retry=False):
         """Shared nonce namespace for integrated and standalone writers on chain 1088."""
         wallet = address(wallet)
         if type(nonce) is not int or not 0 <= nonce < 2**64 - 2:
             raise RpcError("invalid METIS nonce")
         last = db.execute(f"SELECT nonce, state FROM {table} WHERE lower(wallet)=?", (wallet,)).fetchall()
-        if any(state not in ('SUCCESS', 'FAILED') for _, state in last):
+        if any(state not in ('SUCCESS', 'FAILED') and not (
+                retry and state == 'RETRY_PENDING' and int(number) + 1 == nonce) for number, state in last):
             raise RpcError("METIS transaction or nonce already used or unresolved")
         if last and nonce != max(int(number) for number, _ in last) + 1:
             raise RpcError("METIS nonce already used or next nonce is ambiguous")

@@ -1,5 +1,30 @@
 # Bot-Arbitrage
 
+## NetSwap V2 و BOT-SIMPLIFY-001
+
+مرجع تنظیمات [نمونهٔ سرویس](examples/metis-service.json) است. فایل موجود مالک را جایگزین نکنید. در Configuration گزینه‌های حجم، آستانه و فعال‌سازی مسیر دوم با پیشوند `usdc.` و تنظیمات مشترک بدون پیشوند ویرایش می‌شوند.
+
+| فیلد | پیش‌فرض | واحد |
+|---|---:|---|
+| amount | 50 | METIS |
+| profit_threshold | 0.15 | USDT |
+| interval | 5 | ثانیه |
+| quote_validity | 10 | ثانیه |
+| liquidity_interval | 300 | ثانیه |
+| balance_interval | 1800 | ثانیه |
+| slippage_bps | 1 | معادل ۰٫۰۱٪ |
+| deadline | 30 | ثانیه |
+| receipt_timeout | 30 | ثانیه برای هر تلاش |
+| fee_cap | 0.01 | METIS برای L2 هر تراکنش |
+| gas_multiplier | 2 | ضریب یکسان هر دو تلاش |
+| max_attempts | 2 | یک یا دو تلاش DEX |
+
+سرویس پس از اتصال، شبکه، کد قراردادها، جفت ثابت، ترتیب توکن‌ها و اعشار را بررسی می‌کند. سپس نقدینگی و موجودی واقعی خوانده می‌شوند. انتظار اتصال از یک ثانیه آغاز می‌شود، تا ۶۰ ثانیه دوبرابر می‌شود و با توقف سرویس پایان می‌یابد. مسیر بدون ذخیره را تسک نقدینگی دوباره بررسی می‌کند. خطای قرارداد به اعتبارسنجی مجدد نیاز دارد. به‌روزرسانی موجودی با اجرا قفل مشترک دارد. در Dry-Run موجودی SQLite و سود فرضی از مشاهدات واقعی جدا هستند.
+
+هر چرخه ذخایر هر استخر فعال و نرخ متغیر Factory را می‌خواند. استفاده از آخرین قیمت همان مسیر فقط هنگام خطا و پیش از انقضای آن مجاز است. تأیید ذخیرهٔ صفر، کش را پاک می‌کند. [منابع ABI و مشخصات آدرس‌ها](project/evidence/BOT-SIMPLIFY-001.md#contracts) در گزارش مأموریت آمده‌اند.
+
+**ریسک Normal** — سقف گس پس از اعمال ضریب کنترل می‌شود و هزینهٔ L1 را تضمین نمی‌کند. Timeout شکست قطعی نیست. اگر nonce جلو رفته باشد، هر دو تلاش ممکن است اجرا شوند. در این حالت فقط یک سفارش KuCoin ارسال می‌شود و مواجههٔ باز ممکن است باقی بماند. جبران خودکار انجام نمی‌شود. نتیجهٔ نامعلوم در سود جمع نمی‌شود. پس از راه‌اندازی مجدد فقط شناسه‌های قبلی پیگیری می‌شوند. سود واقعی معاملات کامل از مبالغ واقعی، Fillها و کارمزد واقعی با برابری ۱:۱ استیبل‌ها و ارزش گس به نرخ VWAP همان سفارش محاسبه می‌شود.
+
 ## کنترل NetSwap از CLI
 
 **انتخاب Normal برای همهٔ جفت‌های فعال NetSwap اجازهٔ معاملهٔ واقعی می‌دهد.** تأیید دوم یا فایل مجوز وجود ندارد. حالت ذخیره‌شده پس از راه‌اندازی دوباره و بوت هم معتبر است. نمونهٔ نصب روی Dry-Run است. پیش از ارتقا، حالت ذخیره‌شدهٔ نصب قبلی را بررسی کنید. در نسخهٔ قدیمی ممکن بود Normal ذخیره‌شده بدون مجوز جداگانه غیرفعال بماند.
@@ -20,7 +45,7 @@ cd /opt/metis-bot
 
 ## نصب اولیه و ارتقا
 
-۱. سرویس را هنگام نصب متوقف نگه دارید. از فایل‌های محلی و تمام دفترهای موجود نسخهٔ پشتیبان محافظت‌شده بگیرید. کاربر و گروه سرویس `metis-bot` و محیط مجازی نصب باید وجود داشته باشند. در محل نصب از کد و محیطی استفاده کنید که کاربر غیرمجاز نتواند تغییر دهد. برای نصب اولیه، فایل‌های [نمونهٔ سرویس](examples/metis-service.json) و [موجودی فرضی](examples/paper-balances.json) را به `/etc/metis-bot/service.json` و `balances.json` منتقل کنید. فایل موجود را جایگزین نکنید. در `readonly.env` نشانی عمومی `METIS_ACCOUNT_ADDRESS` را تنظیم کنید. اطلاعات اختیاری فقط‌خواندنی KuCoin را از اطلاعات معاملاتی جدا نگه دارید.
+۱. سرویس را هنگام نصب متوقف نگه دارید. از فایل‌های محلی و تمام دفترهای موجود نسخهٔ پشتیبان محافظت‌شده بگیرید. کاربر و گروه سرویس `metis-bot` و محیط مجازی نصب باید وجود داشته باشند. در محل نصب از کد و محیطی استفاده کنید که کاربر غیرمجاز نتواند تغییر دهد. برای نصب اولیه، فایل‌های [نمونهٔ سرویس](examples/metis-service.json) و [موجودی فرضی](examples/paper-balances.json) را به `/etc/metis-bot/service.json` و `balances.json` منتقل کنید. فایل موجود را جایگزین نکنید. در `readonly.env` نشانی عمومی `METIS_ACCOUNT_ADDRESS` را تنظیم کنید. برای دریافت موجودی اولیه در سرویس Dry-Run، کلید General فقط‌خواندنی KuCoin را مطابق فایل نمونه در readonly.env تنظیم کنید. اطلاعات معاملاتی را جدا نگه دارید.
 
 ۲. فایل‌های [واحد سرویس](deploy/metis-bot.service) و [tmpfiles](deploy/metis-bot.conf) را با دسترسی مدیر نصب کنید. از نسخهٔ systemd دارای پشتیبانی بارگذاری پوشهٔ Credentials استفاده کنید. فایل‌های تنظیمات باید برای سرویس خواندنی و فقط برای مدیر قابل‌نوشتن باشند.
 
@@ -83,7 +108,7 @@ PY
 ## رفتار دو مسیر
 
 - هر دو جهت NetSwap METIS/m.USDT و METIS/m.USDC در برابر KuCoin METIS/USDT؛ حجم پیش‌فرض 50، آستانه 0.15 USDT، چرخه و retry پنج ثانیه، اعتبار قیمت ده ثانیه، تازه‌سازی موجودی 1800 ثانیه.
-- مدل هزینه مصوب: KuCoin 0.1% در USDT، NetSwap/Metis مجموع 0.3% شامل هزینه استخر؛ استیبل‌کوین 1:1. سود Dry-Run فرضی است. هر سمت اجرای واقعی فقط یک تلاش دارد.
+- مدل هزینه مصوب: KuCoin 0.1% در USDT، NetSwap/Metis مجموع 0.3% شامل هزینه استخر؛ استیبل‌کوین 1:1. سود Dry-Run فرضی است. DEX حداکثر دو تلاش دارد. KuCoin پس از تأیید DEX فقط یک سفارش می‌فرستد.
 
 قالب INFO: شروع چرخه، قیمت واحد سه بازار، چهار مسیر با هزینه خرید و دریافتی خالص فروش، سود و نتیجه. Eligible opportunity به تنهایی اثبات ثبت معامله نیست؛ filled_dry_run ثبت فرضی و already_recorded جلوگیری از تکرار است. [شواهد قالب](project/evidence/METIS-LOG-FORMAT-001.md).
 
@@ -126,11 +151,11 @@ metis = "https://andromeda.metis.io/?owner=1088"
 
 ## METIS dual-pair Dry-Run service
 
-The production-development Dry-Run entry point is `python -m metis_service`, under the existing metis-bot systemd unit. Use `python -m metis_cli` for local controls. The legacy Simulation commands use a separate pricing and reporting path. Use the service for dual-pair verification.
+The production-development Dry-Run entry point is `python -m metis_service`, under the existing metis-bot systemd unit. Use `python -m metis_cli` for local controls. Legacy Simulation shares the NetSwap reserve calculation and has separate reporting. Use the service for dual-pair verification.
 
 Copy the pair controls from [examples/metis-service.json](examples/metis-service.json). Top-level `enabled`, `amount` and `profit_threshold` control METIS/m.USDT. The same fields under `usdc` control METIS/m.USDC. An existing service file without `usdc` keeps its single-pair behavior. Menu 5 → 5 accepts fields such as `usdc.amount` and `usdc.enabled`. Set each starting paper balance independently under NetSwap in [examples/paper-balances.json](examples/paper-balances.json). Both routes share wallet METIS and the KuCoin Classic inventory.
 
-The [owner fee and execution notes](project/evidence/METIS-OWNER-SIMPLIFY-001.md) supersede earlier METIS fee, verifier and retry instructions. Both pairs work without a deployment manifest. Dry-Run uses hypothetical balances and fixed cost assumptions of 0.1% KuCoin in USDT and 0.3% aggregate NetSwap/Metis including embedded pool fees. Menu 5 → 10 separates paper results from actual history. Selecting Normal in the NetSwap menu enables real trading for all active routes after the technical checks pass. Each leg has one submission attempt. One-sided execution leaves exposure and triggers a balance refresh.
+See [BOT-SIMPLIFY-001](project/evidence/BOT-SIMPLIFY-001.md) for the current execution policy. Both pairs work without a deployment manifest. Dry-Run uses hypothetical balances and fixed cost assumptions of 0.1% KuCoin in USDT and 0.3% aggregate NetSwap/Metis including embedded pool fees. Menu 5 → 10 separates paper results from actual history. Selecting Normal in the NetSwap menu enables real trading for all active routes after the technical checks pass. At most two DEX submissions precede a single KuCoin FOK order, which requires confirmed DEX success. One-sided execution leaves exposure and triggers a balance refresh.
 
 ## ابزارهای جداگانهٔ Simulation
 

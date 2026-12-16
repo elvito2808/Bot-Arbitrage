@@ -16,7 +16,7 @@ from dex.netswap.adapter import MetisRecord, NetSwapExecution
 from execution_model import FeeValue
 from kucoin.client import FeePolicy, KuCoin
 from kucoin.config import API_HOST, Settings
-from kucoin.execution_adapter import AccountFees, KuCoinExecution
+from kucoin.execution import AccountFees, KuCoinExecution
 from kucoin.execution_transport import ClassicOrderPort
 from kucoin.transport import Credentials, Unavailable
 from test_kucoin import METIS, OrderPort, Rest

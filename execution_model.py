@@ -23,7 +23,7 @@ class Policy:
         if (not all(isinstance(v, Decimal) and v.is_finite() and v >= 0
                     for v in (self.amount, self.threshold, self.max_loss))
                 or not self.amount or type(self.retries) is not int or not 0 <= self.retries <= 3
-                or type(self.timeout) is not int or not 0 < self.timeout <= 30):
+                or type(self.timeout) is not int or self.timeout <= 0):
             raise ValueError("invalid execution settings")
 
     def record(self):
