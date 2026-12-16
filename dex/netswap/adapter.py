@@ -79,6 +79,20 @@ class NetSwapExecution:
         if Decimal(quote.amount) / NATIVE_SCALE != net or (not self.direct and self.token_evidence(quote, self.wallet) is not True):
             raise RpcError("verified NetSwap token behavior or exact volume unavailable")
         balances = dex.balances(self.wallet, quote.block)
+        intent = dex._prepare_intent(side.upper(), quote, self.wallet)
+        required_native = Decimal(intent.value) / NATIVE_SCALE + dex.settings.reserve
+        available_native = Decimal(balances.native) / NATIVE_SCALE
+        if available_native < required_native:
+            if dex.logger:
+                dex.logger.warning("Arbitrage skipped: Insufficient balance: NetSwap METIS need %s, available %s",
+                                   required_native, available_native)
+            raise RpcError("insufficient METIS balance")
+        if side == "buy" and balances.stable < intent.limit:
+            if dex.logger:
+                dex.logger.warning("Arbitrage skipped: Insufficient balance: NetSwap %s need %s, available %s",
+                                   self.stable.asset, Decimal(intent.limit) / STABLE_SCALE,
+                                   Decimal(balances.stable) / STABLE_SCALE)
+            raise RpcError("insufficient stable balance")
         evidence = verified_nonce(self.port, self.wallet, quote, previous)
         nonce = evidence.pending
         steps, maximum = bounded_steps(dex, side.upper(), quote, self.wallet, balances, self.port.estimate, nonce, direct=self.direct)
