@@ -176,9 +176,18 @@ class TradeCoordinator:
             if report is not None:
                 report.normal(self.worker, side, first, second, False)
             return None
+        stable = "m.USDC" if self.worker == "METIS/m.USDC" else "m.USDT"
+        if report is not None:
+            report.normal(self.worker, side, first, second, False)
+            report.opportunity(stable, side, first.cash_floor + second.cash_floor, policy.threshold)
         if quote is not None:
-            first = self.dex.plan(side, policy.amount, quote=quote)
-            self._valid_plan(first, policy.amount)
+            try:
+                first = self.dex.plan(side, policy.amount, quote=quote)
+                self._valid_plan(first, policy.amount)
+            except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError) as error:
+                if report is not None:
+                    report.skipped(stable, side, "DEX preflight rejected (see diagnostic)")
+                raise
         requirements = first.requirements + second.requirements
         if not self.paired and side == "sell":
             # Prefund quote headroom for a worse completion buy within the
@@ -195,6 +204,13 @@ class TradeCoordinator:
         for item in requirements:
             floors[item.resource] = max(floors[item.resource], item.protected)
         values = {key: baseline.positions[key].available for key in costs}
+        shortages = [(key, amount + floors[key], values[key]) for key, amount in costs.items()
+                     if values[key] < amount + floors[key]]
+        if shortages:
+            if report is not None:
+                for key, need, available in shortages:
+                    report.skipped(stable, side, f"Insufficient balance: {key.venue} {key.asset} need {need}, available {available}")
+            return None
         identity = uuid4().hex
         expiry = min(first.expires, second.expires, baseline.expires)
         with session.admission:
@@ -203,6 +219,8 @@ class TradeCoordinator:
             if (costs.keys() & journal.uncertain_resources(identity)
                     or not session.balances.publish(ticket, values, expiry)
                     or not session.balances.reserve(identity, self.worker, requirements, expiry)):
+                if report is not None:
+                    report.skipped(stable, side, "Balance reservation unavailable (holds or expiry)")
                 if self.report_failure:
                     self.report_failure("balance reservation unavailable (funds, holds or expiry)", ValueError())
                 return None
