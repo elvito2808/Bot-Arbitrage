@@ -237,7 +237,7 @@ class TradeCoordinator:
             action = first.prepare()
             if not self._send_allowed(joint, expiry, initial=True):
                 return "PAUSED"
-            self.followup = (identity, second, action)
+            self.followup = (identity, second, action, False)
             return self._dispatch(identity, 0, self.dex, first, action, position.record(), expiry)
         except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError) as error:
             if self.report_failure:
@@ -295,14 +295,17 @@ class TradeCoordinator:
             return "BLOCKED"
         observed = [self._read_action(identity, a, timeout) for a in swaps]
         # Only the live process retains the original FOK limit. Recovery is read-only.
-        followup, self.followup = self.followup, None
+        followup = self.followup
         if (followup and followup[0] == identity and not orders and not self._admission_paused()
                 and session.authorized()):
-            _, market_plan, original = followup
+            _, market_plan, original, retry_used = followup
             policy = json.loads(trade["policy"])
             attempts = int(dict(policy["settings"]).get("max_attempts", 2))
             position = json.loads(swaps[0]["observation"])
-            if len(swaps) == 1 and attempts == 2 and (not observed[0] or observed[0].status == "failed"):
+            if (not retry_used and len(swaps) == 1 and attempts == 2
+                    and (not observed[0] or observed[0].status == "failed")):
+                # Consume the retry opportunity even if preflight fails or the hash is unchanged.
+                self.followup = (identity, market_plan, original, True)
                 try:
                     options = {"previous": original.proof["nonce"]} if observed[0] is None else {}
                     retry = self.dex.plan(trade["side"], Decimal(policy["amount"]), **options)
@@ -310,7 +313,12 @@ class TradeCoordinator:
                         action = retry.prepare()
                         if action.identity == original.identity:
                             if observed[0] is None:
-                                original.send()
+                                token = session.send_deadline.set(retry.expires)
+                                try:
+                                    if self._send_allowed(retry, retry.expires, initial=True):
+                                        original.send()
+                                finally:
+                                    session.send_deadline.reset(token)
                                 observed[0] = self._read_action(identity, swaps[0], timeout)
                         else:
                             self._dispatch(identity, 1, self.dex, retry, action, position, retry.expires)
@@ -322,10 +330,14 @@ class TradeCoordinator:
                     if self.report_failure:
                         self.report_failure("DEX retry", error)
             if any(a and a.status == "success" for a in observed):
+                # Preserve the admitted FOK limit even after quote expiry: this is
+                # completion of an executed DEX leg, not admission of a new trade.
                 self._dispatch(identity, len(swaps), self.market, market_plan, market_plan.prepare(),
                                position, float("inf"))
                 actions = journal.actions(identity)
                 orders = actions[len(swaps):]
+        if orders:
+            self.followup = None
         results = {}
         if orders:
             results[self.market.name] = self._read_action(identity, orders[0], timeout)
@@ -390,6 +402,7 @@ class TradeCoordinator:
             session.balances.settle(identity, self.worker, "success" if outcome == "COMPLETE" else "failure",
                                     reconciled=True)
             session.budgets.pop(identity, None)
+        self.followup = None
         self._log(identity, "trade", "-", str(statuses), outcome, None, (), realized, None)
         return outcome
 
