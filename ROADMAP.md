@@ -1,5 +1,35 @@
 # Bot-Arbitrage — Project Roadmap / نقشه راه
 
+## DEX-POLYGON-QUICKSWAP-V2-CORR-001 - 2026-12-18 UTC
+
+On `feature/polygon-quickswap-v2` from `f5ff8266b3d174402e1da181f1f3af855b228277`,
+corrected QuickSwap client payloads, fork-specific gas limits, canonical
+receipt attribution and Bor fee handling. Updated config, both QuickSwap
+test modules, [mission evidence](project/evidence/quickswap/DEX-POLYGON-QUICKSWAP-V2-001.md)
+and [standard evaluation](project/evidence/quickswap/STANDARD.md).
+Clean socket-denied `python -B tools/run_offline_tests.py` passed 301 before
+and 311 after. [Correction report](project/evidence/quickswap/DEX-POLYGON-QUICKSWAP-V2-CORR-001.md)
+records the remaining deployed source, ABI and token behavior blockers.
+Draft PR 20 awaits Agent 0. Operational work and merge remain deferred.
+
+## DEX-POLYGON-QUICKSWAP-V2-001 - 2026-12-18 UTC
+
+Branch `feature/polygon-quickswap-v2` started at `ee3c751d2bc27ccd3efb953c649233394765bb0b`.
+Owner scope is Polygon 137, QuickSwap V2, 10,000 ORBS against bridged USDC.e
+in the specified pool only. Published V2 sources support 997/1000 reserve
+pricing. CREATE2 matches the selected address. Independent choices include
+same-block Router comparisons, unsigned type-2 diagnostics and strict finality.
+Deployment source matching, token behavior and owner VPS verification remain
+open. No profitability or production integration.
+
+Added dex/quickswap/{__init__,config,client,receipt}.py for isolation, settings,
+quotes, unsigned swaps and reconciliation. Added tests/test_quickswap.py and
+tests/test_quickswap_receipt.py. Clean `python -B tools/run_offline_tests.py`
+passed 290 baseline and 301 final tests. See the [mission evidence](project/evidence/quickswap/DEX-POLYGON-QUICKSWAP-V2-001.md)
+for dated sources, decisions, cache caveat and owner procedure. The [separate
+v0.1 evaluation](project/evidence/quickswap/STANDARD.md) recommends optional
+CREATE2 validation alongside runtime checks and explicit proxy evidence.
+
 ## BALANCE-REPORTING-001
 
 Owner requires identical opportunity/funding reporting in Normal and Dry-Run, with persistent hypothetical inventory in Dry-Run and actual account funds in Normal. Record above-threshold opportunities independently of funding, report insufficient balances with amounts when available, and suppress misleading No Arbitrage summaries. Existing settlement, refresh scheduling, safety gates and pricing are retained. Changes on fix/arbitrage-balance-reporting; offline tests not executed by Agent 0. No merge authorized.
@@ -677,3 +707,11 @@ METIS-PRODUCTION-CORR-001 corrected the NetSwap fee diagnostic after Agent 0 fou
 ### METIS-DUAL-PAIR-CORR-001
 
 One service worker now evaluates METIS/m.USDT and METIS/m.USDC using exact configured volumes and shared KuCoin depth. Offline verification passed 202 tests. Owner VPS verification, independent acceptance, merge and Normal activation remain on hold. [Disposition matrix, contract sources, test results and migration procedure](project/evidence/METIS-DUAL-PAIR-CORR-001.md)
+
+### 2026-12-18 — DEX-POLYGON-QUICKSWAP-V2-CORR-002
+
+- **تصمیم مالک** طبق [بازبینی PR #20](https://github.com/elvito2808/Bot-Arbitrage/pull/20#pullrequestreview-6419523897) فقط دریافت قیمت خرید و فروش ۱۰٬۰۰۰ ORBS از استخر تعیین‌شده در Polygon QuickSwap V2 مجاز است. شاخهٔ `feature/polygon-quickswap-v2` از `1f43d479471d5d00052c5309f0418582ee56df3c` شروع شد.
+- **تغییرات** در `dex/quickswap/client.py` و چهار فایل مستقل `dex/quickswap/abi/{erc20,factory,pair,router}.json` از الگوی Web3 در NetSwap استفاده شد. ابزار `tools/check_quickswap.py` اتصال، روابط قراردادها، ذخایر، هزینهٔ خرید و دریافتی فروش را به USDC.e نمایش می‌دهد. محاسبات مستقیم باید با هر دو پاسخ Router در همان بلوک برابر باشند. کارمزد استخر لحاظ شده و گس POL جداست.
+- **منابع** رابط‌های رسمی QuickSwap Core و Periphery در ۲۰۲۶-۱۲-۱۸ با solc 0.6.12 استخراج شدند. پیوند نسخه‌های دقیق، آدرس‌ها و روش اجرا در [گزارش مأموریت](project/evidence/quickswap/DEX-POLYGON-QUICKSWAP-V2-001.md) ثبت شده‌اند.
+- **تست آفلاین** با `python -B tools/run_offline_tests.py` و مسدود بودن سوکت‌ها، ۳۱۱ تست پایه و ۳۱۳ تست نهایی گذشت. در `tests/test_quickswap.py` پاسخ‌های شبیه‌سازی‌شده و توقف نمایش قیمت هنگام خطا بررسی شدند.
+- **وضعیت و گام بعد** مالک از ریشهٔ مخزن `python3 -m tools.check_quickswap` را روی VPS اجرا کند. تست زنده انجام نشده است. تطبیق کد و ABI مستقر، پراکسی و رفتار انتقال توکن‌ها (R02) و احراز رویداد Swap در رسید (R01) همچنان باز هستند. [PR #20](https://github.com/elvito2808/Bot-Arbitrage/pull/20) در حالت Draft باقی می‌ماند.
