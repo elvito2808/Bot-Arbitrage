@@ -1,5 +1,7 @@
 # Bot-Arbitrage
 
+For the integrated Ubuntu installer and unified CLI, use the [FINAL-SETUP-001 owner guide](deploy/FINAL-SETUP.md). It supersedes manual installation, first-start and reboot instructions below for managed installations.
+
 ## NetSwap V2 و BOT-SIMPLIFY-001
 
 مرجع تنظیمات [نمونهٔ سرویس](examples/metis-service.json) است. فایل موجود مالک را جایگزین نکنید. در Configuration گزینه‌های حجم، آستانه و فعال‌سازی مسیر دوم با پیشوند `usdc.` و تنظیمات مشترک بدون پیشوند ویرایش می‌شوند.
