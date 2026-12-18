@@ -281,3 +281,128 @@ class TelegramTest(unittest.TestCase):
         with patch.object(events, "_mode", "Normal"), patch.object(events, "_pending", pending), \
                 self.assertLogs(level="WARNING"):
             events.emit("ok", key="Depth")
+
+    def status_message(self, active="active", invocation="current", now=110):
+        properties = f"ActiveState={active}\nInvocationID={invocation}"
+        with patch.object(tg, "systemctl", return_value=properties) as run, patch("time.time", return_value=now):
+            number = self.store.get("offset", 1)
+            tg.command(self.store, message("/status", number, date=now), 7, 8, now)
+            run.assert_called_once_with("show", "-p", "ActiveState", "-p", "InvocationID")
+        self.assertIsNone(self.store.get("confirm"))
+        return self.bodies()[-1]
+
+    def observe_health(self, mode="Dry-Run"):
+        prior = self.bodies()
+        pending = queue.Queue()
+        with patch.object(events, "_mode", mode), patch.object(events, "_pending", pending), \
+                patch.dict("os.environ", INVOCATION_ID="current"), patch("time.time", return_value=100):
+            for venue in ("Metis", "KuCoin"):
+                self.assertEqual(events.observed(venue, lambda: 1), 1)
+        with self.store.db:
+            while not pending.empty():
+                self.store.ingest(pending.get())
+        self.assertEqual(self.bodies(), prior)
+
+    def test_running_status_persisted_and_read_only(self):
+        self.observe_health()
+        self.open_store()
+        text = self.status_message()
+        for field in ("Last observed mode: Dry-Run", "Trading service: active", "Metis: Read succeeded",
+                      "KuCoin: Read succeeded", "00:01:40+00:00", "Trading readiness: Unknown"):
+            self.assertIn(field, text)
+        self.assertFalse(self.store.get("errors"))
+
+    def test_status_stopped_or_restarted(self):
+        self.observe_health("Normal")
+        stopped = self.status_message("inactive")
+        self.assertIn("Last observed mode: Normal", stopped)
+        self.assertIn("Trading service: inactive", stopped)
+        self.assertNotIn("Read succeeded", stopped)
+        self.assertEqual(self.status_message(invocation="new").count("unverified service invocation"), 2)
+
+    def test_status_missing_stale_and_mode_isolation(self):
+        self.assertEqual(self.status_message().count("missing evidence"), 2)
+        self.observe_health()
+        self.assertEqual(self.status_message(now=160).count("stale evidence"), 2)
+        self.assertNotIn("Read succeeded", self.status_message(now=99))
+        self.store.ingest(dict(mode="Normal", kind="config", text="amount=50", at=110))
+        self.assertEqual(self.status_message().count("missing evidence"), 2)
+
+    def test_status_disconnected_and_failed_read(self):
+        self.observe_health("Normal")
+        pending = queue.Queue()
+        with patch.object(events, "_mode", "Normal"), patch.object(events, "_pending", pending), \
+                patch.dict("os.environ", INVOCATION_ID="current"), patch("time.time", return_value=105):
+            events.health("Metis", "Disconnected")
+            with self.assertRaises(OSError):
+                events.observed("KuCoin", Mock(side_effect=OSError("private-endpoint")))
+        while not pending.empty():
+            self.store.ingest(pending.get())
+        text = self.status_message()
+        self.assertIn("Metis: Disconnected", text)
+        self.assertIn("KuCoin: Read failed", text)
+        self.assertNotIn("private-endpoint", text)
+        self.assertFalse(self.store.get("errors"))
+
+    def exact_pair(self, side="buy", missing=False):
+        import test_normal_pnl as pnl
+        from dataclasses import replace
+        case = pnl.NormalProfitTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        # Match the harness's synthetic admission resource to the real adapter's stable.
+        venue = pnl.harness.Venue
+
+        def route(name, *args):
+            adapter = venue(name, *args)
+            if name == "NetSwap":
+                adapter.quote_resource = replace(adapter.quote_resource, asset="m.USDT")
+            return adapter
+
+        pending = queue.Queue()
+        with patch.object(events, "_mode", "Normal"), patch.object(events, "_pending", pending), \
+                patch.object(pnl.harness, "Venue", side_effect=route), \
+                patch.object(events, "outcome", wraps=events.outcome) as outcome:
+            case.pair(pnl.M_USDT, side, 900000 if side == "buy" else 980000,
+                      ".190" if side == "buy" else "-.130", priced=True, missing=missing)
+        trade, status, actions, actuals, valuation = outcome.call_args.args
+        self.assertEqual(status, "COMPLETE")
+        self.assertIsNone(valuation)
+        event, = [e for e in pending.queue if e["kind"] == "trade"]
+        return event, trade, actions, actuals
+
+    def test_exact_realized_without_valuation_resolves_owner_profit(self):
+        event, *_ = self.exact_pair()
+        self.assertEqual(Decimal(event["price"]), Decimal("1.10"))
+        frame = dict.fromkeys(ASSETS, "100000")
+        at = event["at"]
+        self.store.ingest(dict(kind="balance", mode="Normal", values=frame, at=at-2))
+        self.store.ingest(dict(kind="anchor", mode="Normal", identity=event["identity"], pair="METIS", at=at-1))
+        self.store.ingest(event)
+        self.assertIn("profit=Pending", self.bodies()[-1])
+        values = dict(zip(ASSETS, ["99999", "100001.096", "100000.997", "99999.1", "100000"]))
+        self.store.ingest(dict(kind="balance", mode="Normal", values=values, at=at+1))
+        text = self.store.get("Normallast_trade")
+        self.assertIn("metis_price=1.1", text)
+        self.assertIn("profit=0.1927", text)
+        self.assertEqual(len(self.bodies()), 2)
+
+    def test_exact_kucoin_buy_reverses_fee_once(self):
+        event, *_ = self.exact_pair("sell")
+        self.assertEqual(Decimal(event["price"]), Decimal("1.10"))
+
+    def test_exact_missing_fee_stays_pending(self):
+        event, *_ = self.exact_pair(missing=True)
+        self.assertIsNone(event["price"])
+        self.assertEqual(report(event, self.after)[1], "Pending")
+
+    def test_contradictory_fill_evidence(self):
+        from dataclasses import replace
+        _, trade, actions, legs = self.exact_pair()
+        swap, fill = legs
+        for bad in (replace(fill, cash=Decimal("3")), replace(fill, net=Decimal("0")),
+                    replace(fill, status="partial"), replace(fill, fees=(("METIS", Decimal(".004")),)),
+                    replace(fill, credits=())):
+            self.assertIsNone(events.fill_price(trade, actions, [swap, bad], None))
+        self.assertIsNone(events.fill_price(trade, actions[:-1], legs, None))
+        self.assertIsNone(events.fill_price(trade, actions, legs, dict(vwap_usdt="2", order=fill.venue_id)))

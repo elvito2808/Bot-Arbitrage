@@ -272,11 +272,11 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
 
         def read_balances(*, final=False):
             with lock, read_budget(10 if final else 30, None if final else cancel):
-                balances = market.balances(refresh=True)
+                balances = notify.observed("KuCoin", market.balances, refresh=True)
                 values = {}
                 for coordinator, controls in worker.routes.values():
                     if (controls.enabled and not coordinator.dex.dex.invalid) or coordinator.pending:
-                        snapshot = coordinator.dex.available()
+                        snapshot = notify.observed("Metis", coordinator.dex.available)
                         if notify.enabled():
                             values.update(snapshot)
                 if notify.enabled():

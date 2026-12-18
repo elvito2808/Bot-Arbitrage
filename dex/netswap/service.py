@@ -148,6 +148,7 @@ def initialize(routes, stop, log, *, reconnect=False):
             notify.emit("ok", key="Metis connection")
             return any(dex.validated for dex in active)
         except (RpcError, OSError) as error:
+            notify.health("Metis", "Disconnected")
             notify.emit("error", key="Metis connection")
             log.warning("%s; retry in %ss", diagnostic("Metis connection", error), delay)
             stop.wait(delay)
@@ -253,15 +254,16 @@ class MissionWorker(IntegratedMetisWorker):
     def diagnose(self, dex, market):
         prior, self.observed = self.observed, None
         with read_budget(5):
-            block, anchor = dex._head()
+            block, anchor = notify.observed("Metis", dex._head)
             real = {}
             for stable, route in self.routes.items():
                 if route.invalid:
                     continue
-                real[stable] = dex.balances(self.wallet, block, token=route.stable_token)
-            if dex._hash(block) != anchor:
+                real[stable] = notify.observed("Metis", dex.balances, self.wallet, block, token=route.stable_token)
+            if notify.observed("Metis", dex._hash, block) != anchor:
+                notify.health("Metis", "Read failed")
                 raise RpcError("balance block reorganized")
-            exchange = market.balances(refresh=True) if market.rest.credentials else None
+            exchange = notify.observed("KuCoin", market.balances, refresh=True) if market.rest.credentials else None
         if prior is not None and prior != (real, exchange):
             self.logger.warning("Real balances or allowances changed (diagnostic only)")
         self.observed = real, exchange
@@ -272,7 +274,7 @@ class MissionWorker(IntegratedMetisWorker):
         observed, frame = {}, {}
         for stable, dex in self.routes.items():
             try:
-                quote = dex.quote(frame)
+                quote = notify.observed("Metis", dex.quote, frame)
                 if self.clock() < quote.expires:
                     observed[stable] = quote
                     notify.emit("ok", key="Quote " + stable)
@@ -283,7 +285,7 @@ class MissionWorker(IntegratedMetisWorker):
             self.snapshots = {}
             return {}
         metadata = self.market.symbol(self.symbol)
-        book = self.market.snapshot(self.symbol)
+        book = notify.observed("KuCoin", self.market.snapshot, self.symbol)
         snapshots = {}
         for stable, quote in observed.items():
             expires = min(quote.expires, book.expires)

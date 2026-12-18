@@ -107,7 +107,12 @@ class Store:
         if mode != self.get("mode"):
             self.put("mode", mode)
         prefix = timestamp(at) + " " + mode + " "
-        if kind == "balance":
+        if kind == "health":
+            if e["venue"] in ("Metis", "KuCoin") and e["result"] in ("Read succeeded", "Read failed", "Disconnected"):
+                key = mode + " health " + e["venue"]
+                if self.get(key, {}).get("at", 0) <= at:
+                    self.put(key, dict(at=at, result=e["result"], invocation=e["invocation"]))
+        elif kind == "balance":
             values = e["values"]
             self.put(mode+"balance", timestamp(at) + "\n" + "\n".join(
                 f"{name}={values.get(asset, 'Unknown')}" for name, asset in zip(FIELDS, ASSETS)))

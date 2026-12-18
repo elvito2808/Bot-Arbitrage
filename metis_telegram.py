@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 
-from telegram_store import Store
+from telegram_store import Store, timestamp
 
 DATABASE = "/var/lib/metis-telegram/state.sqlite"
 REQUEST = Path("/run/metis-telegram/request")
@@ -108,14 +108,41 @@ def control(action):
     return "Blocked or unverified – check /status"
 
 
+def status(store, mode):
+    try:
+        properties = systemctl("show", "-p", "ActiveState", "-p", "InvocationID")
+        unit = dict(line.split("=", 1) for line in properties.splitlines() if "=" in line)
+    except (OSError, subprocess.SubprocessError):
+        unit = {}
+    now = time.time()
+    active = unit.get("ActiveState") or "Unknown"
+    invocation = unit.get("InvocationID")
+    lines = [f"Last observed mode: {mode}", f"Trading service: {active} at {timestamp(now)}"]
+    for venue in ("Metis", "KuCoin"):
+        observation = store.get(mode + " health " + venue)
+        if not observation:
+            result = "Unknown (missing evidence)"
+        else:
+            at = observation["at"]
+            if active != "active":
+                result = "Unknown (service not confirmed active)"
+            elif not invocation or observation["invocation"] != invocation:
+                result = "Unknown (unverified service invocation)"
+            elif not 0 <= now - at < 60:
+                result = "Unknown (stale evidence or clock skew)"
+            else:
+                result = observation["result"]
+            result += " at " + timestamp(at)
+        lines.append(f"{venue}: {result}")
+    lines.append("Trading readiness: Unknown. Service state and reads alone cannot establish readiness.")
+    return "\n".join(lines)
+
+
 def reply(store, mode, cmd, args):
     if cmd in ("help", "start"):
         return MENU
     if cmd == "status":
-        try:
-            return "Trading service " + state()
-        except (OSError, subprocess.SubprocessError):
-            return "Trading service state unavailable"
+        return status(store, mode)
     if cmd in ("config", "balance", "profit", "last_trade"):
         return store.get(mode+cmd, "Unavailable")
     if cmd == "errors":
@@ -161,7 +188,7 @@ def command(store, update, user, chat, now):
     else:
         answer = reply(store, mode, cmd, args)
     for start in range(0, len(answer), 3600):
-        store.enqueue(2, mode+" "+answer[start:start+3600])
+        store.enqueue(2, ("" if cmd == "status" else mode+" ")+answer[start:start+3600])
 
 
 def poll(token, user, chat):

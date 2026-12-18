@@ -1,4 +1,5 @@
 """One-way, nonblocking projection of public service data. No Telegram credentials."""
+from decimal import Decimal, localcontext
 import json
 import logging
 import os
@@ -38,6 +39,23 @@ def emit(kind, **fields):
             _pending.put_nowait(dict(kind=kind, mode=_mode, at=time.time(), **fields))
         except queue.Full:
             logging.warning("Notification dropped (local buffer full)")
+
+
+def health(venue, result):
+    if enabled():
+        emit("health", venue=venue, result=result, invocation=os.getenv("INVOCATION_ID"))
+
+
+def observed(venue, read, *args, **kwargs):
+    """Project the outcome of an existing read without changing its failure semantics."""
+    try:
+        value = read(*args, **kwargs)
+    except Exception:
+        health(venue, "Read failed")
+        raise
+    if value is not None:
+        health(venue, "Read succeeded")
+    return value
 
 
 def configure(settings):
@@ -106,6 +124,55 @@ def real(values):
             if key.asset in ("METIS", "USDT", "M.USDC", "M.USDT")}
 
 
+def fill_price(trade, actions, actuals, valuation):
+    """Recover gross VWAP from the reconciled KuCoin Actual, never from a limit or P&L."""
+    if len(actions) != len(actuals) or any(a["trade"] != trade["id"] for a in actions):
+        return None
+    orders = [(a, leg) for a, leg in zip(actions, actuals) if a["venue"] == "KuCoin"]
+    swaps = [leg for a, leg in zip(actions, actuals)
+             if a["venue"] == "NetSwap" and leg.status == "success"]
+    if len(orders) != 1 or len(swaps) != 1 or trade["side"] not in ("buy", "sell"):
+        return None
+    action, fill = orders[0]
+    proof = json.loads(action["intent"])
+    payload = proof.get("payload", proof)
+    sell = trade["side"] == "buy"
+    if (action["operation"] != "fok" or fill.status != "success" or fill.net <= 0
+            or fill.net != swaps[0].net or fill.net != Decimal(json.loads(trade["policy"])["amount"])
+            or fill.net != Decimal(proof["net"]) or payload["side"] != ("sell" if sell else "buy")
+            or fill.cash * swaps[0].cash >= 0 or (fill.cash > 0) != sell
+            or len(fill.fees) != 1 or fill.fees[0][0] != "USDT" or fill.extra_cost
+            or fill.valuation or fill.cash_valuation):
+        return None
+    if "payload" in proof and (payload["symbol"] != "METIS-USDT"
+                               or payload["clientOid"] != action["identity"]
+                               or Decimal(payload["size"]) != fill.net or proof["fee_currency"] != "USDT"):
+        return None
+    if action["actual"] is not None and fill.read(json.loads(action["actual"])) != fill:
+        return None
+    deltas = fill.deltas
+    if (len(deltas) != 2 or len({k.account for k, _ in deltas}) != 1
+            or any(k.venue != "KUCOIN" or k.account != proof.get("account", k.account) for k, _ in deltas)
+            or {k.asset: value for k, value in deltas} !=
+            {"METIS": -fill.net if sell else fill.net, "USDT": fill.cash}):
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 100
+        # Signed cash already includes the fee. Reverse it only for the price.
+        gross = fill.cash + fill.fees[0][1]
+        if gross * fill.cash <= 0:
+            return None
+        price = abs(gross) / fill.net
+        if "payload" in proof:
+            limit = Decimal(payload["price"])
+            if limit <= 0 or (price < limit if sell else price > limit):
+                return None
+        if valuation is not None and (Decimal(valuation["vwap_usdt"]) != price
+                                      or valuation["order"] != fill.venue_id):
+            return None
+        return str(price)
+
+
 def outcome(trade, status, actions=(), actuals=(), valuation=None):
     if not _mode or not trade:
         return
@@ -117,7 +184,7 @@ def outcome(trade, status, actions=(), actuals=(), valuation=None):
                                 for key, value, _, _ in positions},
                         changes=[(k.venue + "/" + k.asset, str(v))
                                  for actual in actuals for k, v in actual.deltas],
-                        price=(valuation or {}).get("vwap_usdt"))
+                        price=fill_price(trade, actions, actuals, valuation) if status == "COMPLETE" else None)
     except Exception:
         data = {}
     emit("trade", identity=trade["id"], pair=trade["worker"], status=status, **data)

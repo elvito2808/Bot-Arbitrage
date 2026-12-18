@@ -93,7 +93,7 @@ class TradeCoordinator:
                     quote = None
                     if self.paired and hasattr(self.dex, "observe"):
                         try:
-                            quote = self.dex.observe(frame)
+                            quote = notify.observed("Metis", self.dex.observe, frame)
                             notify.emit("ok", key="Quote " + self.worker)
                         except RuntimeError as error:
                             notify.emit("error", key="Quote " + self.worker)
