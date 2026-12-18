@@ -1,0 +1,35 @@
+[Unit]
+Description=METIS private Telegram companion
+Requires=metis-telegram.socket
+After=metis-telegram.socket network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=metis-telegram
+Group=metis-telegram
+WorkingDirectory=/opt/metis-bot
+ExecStart=/usr/bin/python3 -EsB -m metis_telegram
+EnvironmentFile=/etc/metis-telegram/owner.env
+LoadCredential=token:/etc/metis-telegram/token
+StateDirectory=metis-telegram
+StateDirectoryMode=0700
+RuntimeDirectory=metis-telegram
+RuntimeDirectoryMode=0755
+UMask=0077
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+InaccessiblePaths=-/etc/metis-bot -/var/lib/metis-bot -/run/bot-arbitrage -/opt/metis-bot/.env -/opt/metis-bot/rpc.local.toml -/opt/metis-bot/logs
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

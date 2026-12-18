@@ -5,6 +5,7 @@ from decimal import Decimal
 import re
 from uuid import uuid4
 
+import notify_events as notify
 from arbitrage import _fresh, _money
 from balance_manager import Requirement, Resource
 from execution_model import Actual, FeeValue, Plan, PreparedAction, ZERO
@@ -75,7 +76,8 @@ class KuCoinExecution:
                 or valuation.maximum_rate != policy.kcs_price or valuation.exact_rate != policy.kcs_price
                 or not _fresh(valuation.observed, valuation.expires, client.clock())):
             raise Unavailable("independently evidenced KCS fee valuation unavailable")
-        book, meta = client.snapshot(self.symbol), client.symbol(self.symbol)
+        book = notify.observed("KuCoin", client.snapshot, self.symbol)
+        meta = client.symbol(self.symbol)
         quote, limit, gross, fee_bound, kcs = bounded_side(book, meta, side, net, policy, replace(client.settings, fee=rate), client.clock)
         buy = side == "buy"
         if fixed:

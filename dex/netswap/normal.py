@@ -1,4 +1,5 @@
 """Normal service composition. Single NetSwap mode, live ownership and durable recovery."""
+import notify_events as notify
 from dataclasses import replace
 import os
 import re
@@ -45,6 +46,16 @@ def account_files(directory, wallet, prefix=""):
         if not value:
             raise ReadinessError(f"Empty {name}")
         return value
+
+    if (directory / (prefix + "profile")).is_file():
+        from service_setup import account
+        try:
+            derived, uid, credentials, key = account(json.loads(read("profile")))
+        except (ValueError, TypeError):
+            raise ReadinessError("Invalid trading credential profile") from None
+        if derived.lower() != wallet.lower():
+            raise ReadinessError("Metis signing key does not match wallet")
+        return uid, credentials, key
 
     uid = read("kucoin-uid")
     if not re.fullmatch(r"[1-9][0-9]*", uid):
@@ -212,6 +223,16 @@ class NormalWorker:
                             tuple((k, str(v)) for k, v in vars(controls).items() if k != "usdc"))
             result = worker.cycle(policy, draining=draining or self.stop.is_set() or not controls.enabled,
                                   continue_trade=continue_trade, report=report, frame=frame)
+            if notify.enabled():
+                if result in ("UNKNOWN", "BLOCKED", "INCOMPLETE"):
+                    try:
+                        notify.outcome(self.session.journal.trade(name), "UNKNOWN")
+                        notify.emit("ok", key="Journal observation")
+                    except Exception:
+                        notify.emit("error", key="Journal observation", critical=True)
+                if result in ("UNKNOWN", "BLOCKED", "INCOMPLETE", "FAILED", "COMPLETE"):
+                    notify.emit("error" if result in ("UNKNOWN", "BLOCKED", "INCOMPLETE", "FAILED")
+                                else "ok", key="Execution " + name, critical=True)
             waiting = isinstance(worker.followup, tuple)
             if refresh and not waiting and result in {"COMPLETE", "INCOMPLETE", "FAILED", "UNKNOWN"}:
                 refresh()
@@ -235,9 +256,17 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
     try:
         uid, credentials, key = account_files(directory, base.wallet, "account_")
         journal = execution_history(config_path.with_name("journals.json"), read_only=False)
+        if os.getenv("METIS_MANAGED"):
+            from service_setup import check_recovery, verify_exchange, SetupError
+            try:
+                check_recovery(journal, base.wallet, uid)
+                verify_exchange(uid, credentials)
+            except SetupError as error:
+                raise ReadinessError(str(error)) from None
     except ReadinessError as error:
         log.error("Normal startup failed: %s", error)
         raise
+    notify.emit("ok", key="Service startup")
     market = build_market(False)
     market.rest.credentials = credentials
 
@@ -260,10 +289,18 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
 
         def read_balances(*, final=False):
             with lock, read_budget(10 if final else 30, None if final else cancel):
-                market.balances(refresh=True)
+                balances = notify.observed("KuCoin", market.balances, refresh=True)
+                values = {}
                 for coordinator, controls in worker.routes.values():
                     if (controls.enabled and not coordinator.dex.dex.invalid) or coordinator.pending:
-                        coordinator.dex.available()
+                        snapshot = notify.observed("Metis", coordinator.dex.available)
+                        if notify.enabled():
+                            values.update(snapshot)
+                if notify.enabled():
+                    public = notify.real(values)
+                    public.update({"KUCOIN/" + k: str(v.available) for k, v in balances.items()
+                                   if k in ("METIS", "USDT") and not v.held})
+                    notify.emit("balance", values=public)
                 log.info("Balances updated (Normal real accounts)")
 
         thread = Thread(target=timer.run, args=(cancel, read_balances, settings.balance_interval,
@@ -276,7 +313,9 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
             while not stop.is_set():
                 try:
                     updated, _ = config(config_path)
+                    notify.emit("ok", key="Configuration reload")
                 except (OSError, ValueError, TypeError) as error:
+                    notify.emit("error", key="Configuration reload")
                     log.error("%s", diagnostic("Configuration reload", error))
                     updated = None
                 if updated is not None and updated.mode != "Normal":
@@ -284,15 +323,22 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
                     break
                 if updated and updated != settings and not journal.open():
                     settings = updated
+                    notify.configure(updated)
+                    break
+                draining = notify.drain(stop, blocked=True)
+                if draining and not journal.open():
+                    notify.drain(stop)
+                if stop.is_set():
                     break
                 admit = timer.ready() and updated == settings
                 with lock:
                     if any(dex.disconnected for dex in routes) and not journal.open():
                         if not initialize(routes, stop, log, reconnect=True):
                             break
-                    result = worker.tick(draining=not admit, continue_trade=admit, refresh=timer.request)
+                    result = worker.tick(draining=draining or not admit, continue_trade=admit, refresh=timer.request)
                     if any(c.followup for c, _ in worker.routes.values()):
                         result = worker.tick(draining=stop.is_set(), refresh=timer.request)
+                notify.emit("ok", key="Service failure")
                 if result:
                     emit = log.error if result in {"UNKNOWN", "BLOCKED", "INCOMPLETE", "FAILED"} else log.info
                     emit("Normal coordinator outcome %s", result)

@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+cd /opt/metis-bot
+umask 077
+ulimit -c 0
+exec /opt/metis-bot/.venv/bin/python -EsB -m metis_cli

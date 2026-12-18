@@ -1,11 +1,14 @@
 """Operator entry point. Load each DEX only when its controls are used."""
 from importlib import import_module
+from pathlib import Path
 
 DEXES = {"NetSwap": "dex.netswap.cli"}
 ACTIONS = {"1": "start", "2": "stop", "3": "restart", "4": "status"}
 
 
 def menu():
+    if Path('/etc/metis-bot/installed').is_file():
+        return import_module('owner_cli').menu()
     while True:
         entries = {str(i): item for i, item in enumerate(DEXES.items(), 5)}
         names = "\n".join(f"{key}. {name}" for key, (name, _) in entries.items())
