@@ -3,7 +3,48 @@
 Agent 0 review • 2026-12-18 UTC • feature/polygon-quickswap-v2 from
 `ee3c751d2bc27ccd3efb953c649233394765bb0b` (both remote heads at start).
 
-## Correction notice
+## CORR-002 • Owner price check • 2026-12-18 UTC
+
+[Owner priority](https://github.com/elvito2808/Bot-Arbitrage/pull/20#pullrequestreview-6419523897)
+supersedes the previous VPS procedure for this phase. With the feature branch
+checked out, project requirements installed and the VPS clock synchronized,
+run from the project root in the project Python environment.
+
+```bash
+python3 -m tools.check_quickswap
+```
+
+This one-shot command uses the configured HTTPS Polygon endpoint without a
+wallet. It reads chain ID, blocks, code and contract views only. Exit 0 prints
+block number and hash, code and relationship checks, reserves, both 10,000 ORBS
+totals and average prices in bridged USDC.e, Unix quote time and expiry.
+It includes the pool fee and excludes POL gas. Exit 1 means no usable quote.
+Check the error, RPC availability and clock before repeating. Preserve output
+for review. Do not proceed to transaction checks under this mission.
+
+Following [the mandatory standard](DEX%20DEVELOPMENT%20STANDARD.md) §§5–9,
+11 and 14–17, the client uses the shared read-only provider and NetSwap's
+Web3 contract encoding and canonical codec checks with independent JSON.
+The four files contain selected entries compiled offline with solc 0.6.12
+from QuickSwap [Core](https://github.com/QuickSwap/QuickSwap-core/tree/27a8426ac90e4f34862483d6338b5febc79d99e0/contracts/interfaces)
+(IUniswapV2Pair and IUniswapV2Factory) and
+[Periphery](https://github.com/QuickSwap/QuickSwap-periphery/tree/522a94168b0814d0776d834119df377f03898807/contracts/interfaces)
+(IERC20 and IUniswapV2Router02 inheriting Router01). These are reference
+interfaces. No deployed ABI or bytecode match is claimed.
+
+Direct integer prices must agree with both Router paths at the same pinned
+block. Tests used a mock HTTP adapter with reordered JSON-RPC batches,
+independent selectors and the synthetic vector below. Wrong chain, missing
+code, wrong pair, inadequate reserves, stale or reorganized block, RPC error
+or either Router mismatch suppresses both totals. Clean socket-denied
+regression passed 311/311 before and 313/313 after. No live RPC was used.
+
+Open findings from Agent 0 remain outside this price-only change.
+QSV2-R01 requires selected Pair Swap event evidence before settlement
+acceptance. QSV2-R02 requires deployment, proxy and transfer verification.
+A successful price read proves neither execution nor settlement.
+
+## Earlier correction notice
 
 [CORR-001](DEX-POLYGON-QUICKSWAP-V2-CORR-001.md) supersedes the initial
 transaction boundary, gas and receipt checks. The unsigned payload now
@@ -52,7 +93,7 @@ Independent diagnostic choices, pending owner calibration
 * Require token balance and Router allowance for maximum spend, equal pending and snapshot nonce, matching eth_call and positive gas estimate. No nonce reservation. Type 2 only. The shared read allowlist lacks eth_maxPriorityFeePerGas. Estimate tip as eth_gasPrice minus snapshot base fee, reject nonpositive values and set cap to twice base plus tip. Require POL covering gas estimate times cap. No execution margin or inclusion guarantee. Block-specific estimates and tip adequacy need owner checks.
 * receipt.finalized(rpc, tx_hash, expected, sender=wallet) needs the original unsigned dictionary and a separately known hash. Check canonical inclusion at or below finalized height, transaction identity, status, resource usage and exact wallet/pair Transfer events. Actual POL fee in wei is gasUsed times effectiveGasPrice. Pending returns None. Errors or ambiguous evidence, including unexpected revert logs, remain unresolved. No automatic retry.
 
-## Owner-only VPS procedure
+## Historical VPS procedure (superseded for CORR-002)
 
 1. Use a clean isolated checkout and project dependencies. Run `python3 -B tools/run_offline_tests.py`. Check UTC clock synchronization. Keep production services and account files separate.
 2. Before acceptance, obtain verified source and ABI at each listed PolygonScan address, including proxy implementations. Compare deployed code and routing, transfer restrictions and fee logic with the evidence above. Record verification block, source links, implementation addresses and code hashes. Stop on mismatch.

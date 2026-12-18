@@ -1,17 +1,20 @@
 """Synthetic Polygon responses only. Oracle values from compiled QuickSwap Router02."""
 from dataclasses import replace
 from decimal import Decimal
+from io import BytesIO, StringIO
+import json
 import unittest
 from unittest.mock import Mock, patch
 
+import requests
 from eth_account.typed_transactions import TypedTransaction
-
 from eth_abi import decode, encode
 from web3 import Web3
 
 from dex.quickswap import client as c
 from dex.quickswap.config import FACTORY, PAIR, ROUTER, NATIVE, NATIVE_DECIMALS
 from rpc import RpcError, ReadOnlyRpc
+from tools import check_quickswap
 
 WALLET = "0x" + "12" * 20
 BUY, SELL = 1250782651, 1218705822
@@ -196,3 +199,59 @@ class Qualification(unittest.TestCase):
             self.dex.quote()
         self.assertIs(worker.tick().quote, second)
         dex.connect.assert_called_once()
+
+    def test_owner_command_through_web3(self):
+        rpc = ReadOnlyRpc("https://example.invalid")
+        adapter = rpc._session.get_adapter("https://example.invalid")
+
+        def reply(row):
+            return {"jsonrpc": "2.0", "id": row["id"],
+                    "result": self.rpc(row["method"], *row["params"])}
+
+        def exchange(request, **kwargs):
+            body = json.loads(request.body)
+            payload = [reply(row) for row in reversed(body)] if isinstance(body, list) else reply(body)
+            response = requests.Response()
+            response.status_code = 200
+            response.raw = BytesIO(json.dumps(payload).encode())
+            return response
+
+        self.rpc.head["timestamp"] = hex(int(c.time()))
+        with patch.object(adapter, "send", side_effect=exchange), patch.object(
+                c, "ReadOnlyRpc", return_value=rpc), patch("sys.stdout", new_callable=StringIO) as out:
+            self.assertEqual(check_quickswap.main(), 0)
+        for field in ("chain 137", PAIR.pool, "Contract checks passed", "remain unverified",
+                      "Liquidity OK", "1000000 ORBS", "123456.000000 USDC.e",
+                      "BUY  10000 ORBS costs 1250.782651 USDC.e",
+                      "SELL 10000 ORBS yields 1218.705822 USDC.e", "expires"):
+            self.assertIn(field, out.getvalue())
+        self.assertEqual({call[0] for call in self.rpc.seen},
+                         {"eth_chainId", "eth_getBlockByNumber", "eth_getCode", "eth_call"})
+        self.assertEqual({call[1] for call in self.rpc.seen if call[0] == "eth_getCode"},
+                         {FACTORY, ROUTER, PAIR.base, PAIR.quote, PAIR.pool})
+        calls = [row[1] for row in self.rpc.seen if row[0] == "eth_call"]
+        self.assertEqual(len(calls), 10)
+        router_calls = {tx["data"] for tx in calls if tx["to"] == ROUTER}
+        self.assertEqual(router_calls, {
+            "0xc45a0155",
+            "0x1f00ca74" + encode(["uint256", "address[]"], [AMOUNT, [PAIR.quote, PAIR.base]]).hex(),
+            "0xd06ca61f" + encode(["uint256", "address[]"], [AMOUNT, [PAIR.base, PAIR.quote]]).hex(),
+        })
+
+    def test_command_suppresses_unusable_quotes(self):
+        for mapping, key, value in (
+            (self.rpc.reads, "eth_chainId", "0x1"), (self.rpc.reads, "eth_getCode", "0x00"),
+            (self.rpc.calls, "getPair", WALLET), (self.rpc.calls, "getReserves", (1, 0, 0)),
+            (self.rpc.calls, "getReserves", (10**12, AMOUNT, 0)),
+            (self.rpc.calls, "getAmountsIn", (BUY+1, AMOUNT)),
+            (self.rpc.calls, "getAmountsOut", (AMOUNT, SELL-1)),
+            (self.rpc.calls, "getAmountsOut", RpcError("timeout")),
+            (self.rpc.head, "timestamp", hex(90)), (self.rpc.head, "timestamp", hex(101)),
+            (self.rpc.reads, "canonical", dict(self.rpc.head, hash="0x"+"cd"*32)),
+        ):
+            with self.subTest(key=key), patch.dict(mapping, {key: value}), patch.object(
+                    check_quickswap, "QuickSwap", return_value=self.dex), patch(
+                    "sys.stdout", new_callable=StringIO) as out, patch("sys.stderr", new_callable=StringIO) as err:
+                self.assertEqual(check_quickswap.main(), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("No quote available", err.getvalue())

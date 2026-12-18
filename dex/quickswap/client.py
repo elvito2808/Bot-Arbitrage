@@ -1,11 +1,13 @@
 """Direct V2 quotes and unsigned diagnostics. No signing or broadcast port."""
 from dataclasses import dataclass
 from decimal import Decimal
+import json
+from pathlib import Path
 import re
 from time import time
 
-from eth_abi import decode, encode
-from eth_abi.exceptions import DecodingError
+from eth_abi.exceptions import DecodingError, EncodingError
+from eth_utils import get_abi_input_types, get_abi_output_types
 from web3 import Web3
 
 from config import address
@@ -15,41 +17,38 @@ from .config import (
     SLIPPAGE_BPS, VALIDITY, WORKER_ID,
 )
 
-# Minimal wire types from IERC20, IUniswapV2Pair, IUniswapV2Factory and Router01.
-SWAP = ("uint256", "uint256", "address[]", "address", "uint256")
-ABI = {
-    "factory": ((), ("address",)),
-    "token0": ((), ("address",)),
-    "token1": ((), ("address",)),
-    "getPair": (("address", "address"), ("address",)),
-    "decimals": ((), ("uint8",)),
-    "getReserves": ((), ("uint112", "uint112", "uint32")),
-    "balanceOf": (("address",), ("uint256",)),
-    "allowance": (("address", "address"), ("uint256",)),
-    "getAmountsIn": (("uint256", "address[]"), ("uint256[]",)),
-    "getAmountsOut": (("uint256", "address[]"), ("uint256[]",)),
-    "swapTokensForExactTokens": (SWAP, ("uint256[]",)),
-    "swapExactTokensForTokens": (SWAP, ("uint256[]",)),
-}
+WEB3 = Web3()
+ABIS = {name: json.loads((Path(__file__).parent / "abi" / f"{name}.json").read_text())
+        for name in ("erc20", "factory", "pair", "router")}
+CONTRACTS = {name: WEB3.eth.contract(abi=abi) for name, abi in ABIS.items()}
+FUNCTIONS = {item["name"]: (name, item) for name, entries in ABIS.items()
+             for item in entries if item["type"] == "function"}
+ABI = {method: (get_abi_input_types(item), get_abi_output_types(item))
+       for method, (_, item) in FUNCTIONS.items()}
+SWAP = ABI["swapTokensForExactTokens"][0]
 
 
-def calldata(method, *args):
-    inputs, _ = ABI[method]
-    selector = Web3.keccak(text=f"{method}({','.join(inputs)})")[:4]
-    return "0x" + (selector + encode(inputs, args)).hex()
+def calldata(method, *args, target=None):
+    name, _ = FUNCTIONS[method]
+    if method == "factory":
+        name = "pair" if target == PAIR.pool else "router"
+    values = [Web3.to_checksum_address(v) if t == "address" else
+              list(map(Web3.to_checksum_address, v)) if t == "address[]" else v
+              for t, v in zip(ABI[method][0], args, strict=True)]
+    return CONTRACTS[name].encode_abi(method, args=values)
 
 
 def result(method, raw):
     types = ABI[method][1]
-    if not isinstance(raw, str) or not re.fullmatch(r"0x(?:[\da-fA-F]{64})+", raw):
-        raise RpcError("invalid " + method)
-    data = bytes.fromhex(raw[2:])
     try:
-        values = decode(types, data)
-    except DecodingError as error:
-        raise RpcError("invalid " + method) from error
-    if encode(types, values) != data:
-        raise RpcError("noncanonical " + method)
+        if not isinstance(raw, str) or not re.fullmatch(r"0x(?:[0-9a-fA-F]{64})+", raw):
+            raise ValueError
+        data = bytes.fromhex(raw[2:])
+        values = WEB3.codec.decode(types, data)
+        if WEB3.codec.encode(types, values) != data:
+            raise ValueError
+    except (ValueError, TypeError, DecodingError, EncodingError):
+        raise RpcError(f"invalid QuickSwap {method} response") from None
     return values[0] if len(values) == 1 else values
 
 
@@ -84,6 +83,8 @@ class Quote:
     sell: int
     buy_price: Decimal
     sell_price: Decimal
+    reserve_base: int
+    reserve_quote: int
 
 
 def minimum_gas(data, block):
@@ -102,7 +103,7 @@ class QuickSwap:
         self.clock = clock
 
     def _calls(self, block, calls):
-        requests = (("eth_call", {"to": target, "data": calldata(name, *args)}, block)
+        requests = (("eth_call", {"to": target, "data": calldata(name, *args, target=target)}, block)
                     for target, name, *args in calls)
         return tuple(result(call[1], raw) for call, raw in
                      zip(calls, rpc_reads(self.rpc, requests), strict=True))
@@ -121,24 +122,21 @@ class QuickSwap:
         if not q.timestamp <= self.clock() < q.expires:
             raise RpcError("reorganized or expired quote")
 
-    def quote(self):
-        p = PAIR
-        if pair_for(p.base, p.quote) != p.pool:
-            raise RpcError("CREATE2 pool mismatch")
+    def connect(self):
         if quantity(self.rpc("eth_chainId")) != CHAIN_ID:
             raise RpcError("wrong chain")
-        head = self._block("latest")
-        block = head["number"]
-        number = quantity(block)
-        stamp = int(self.clock())
-        if not 0 <= stamp - quantity(head.get("timestamp")) < VALIDITY:
-            raise RpcError("invalid or stale head")
+        return self._block("latest")
+
+    def validate(self, block):
+        """Check the selected deployment relationships and read its ordered reserves."""
+        p = PAIR
+        first, second = sorted((p.base, p.quote))
         targets = (ROUTER, FACTORY, p.pool, p.base, p.quote)
         codes = rpc_reads(self.rpc, (("eth_getCode", t, block) for t in targets))
         for target, code in zip(targets, codes, strict=True):
-            if not isinstance(code, str) or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", code):
+            if (not isinstance(code, str) or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", code)
+                    or not code[2:].strip("0")):
                 raise RpcError(f"missing code at {target}")
-        first, second = sorted((p.base, p.quote))
         *identity, reserves = self._calls(block, (
             (ROUTER, "factory"), (FACTORY, "getPair", p.base, p.quote),
             (p.pool, "factory"), (p.pool, "token0"), (p.pool, "token1"),
@@ -147,7 +145,19 @@ class QuickSwap:
         if identity != [FACTORY, p.pool, FACTORY, first, second, p.base_decimals, p.quote_decimals]:
             raise RpcError("unexpected deployment or token metadata")
         a, b, _ = reserves
-        base, quote = (a, b) if first == p.base else (b, a)
+        return (a, b) if first == p.base else (b, a)
+
+    def quote(self):
+        p = PAIR
+        if pair_for(p.base, p.quote) != p.pool:
+            raise RpcError("CREATE2 pool mismatch")
+        head = self.connect()
+        block = head["number"]
+        number = quantity(block)
+        stamp = int(self.clock())
+        if not 0 <= stamp - quantity(head.get("timestamp")) < VALIDITY:
+            raise RpcError("invalid or stale head")
+        base, quote = self.validate(block)
         buy, sell = prices(base, quote, p.amount)
         paths = self._calls(block, (
             (ROUTER, "getAmountsIn", p.amount, [p.quote, p.base]),
@@ -157,7 +167,7 @@ class QuickSwap:
             raise RpcError("Router price mismatch")
         unit = Decimal(10**p.base_decimals) / (p.amount * 10**p.quote_decimals)
         q = Quote(number, head["hash"], stamp, stamp + VALIDITY, p.amount,
-                  buy, sell, buy * unit, sell * unit)
+                  buy, sell, buy * unit, sell * unit, base, quote)
         self._check(q)
         return q
 
