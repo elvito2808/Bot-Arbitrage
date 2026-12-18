@@ -1,5 +1,23 @@
 # Bot-Arbitrage — Project Roadmap / نقشه راه
 
+## DEX-POLYGON-QUICKSWAP-V2-001 - 2026-12-18 UTC
+
+Branch `feature/polygon-quickswap-v2` started at `ee3c751d2bc27ccd3efb953c649233394765bb0b`.
+Owner scope is Polygon 137, QuickSwap V2, 10,000 ORBS against bridged USDC.e
+in the specified pool only. Published V2 sources support 997/1000 reserve
+pricing. CREATE2 matches the selected address. Independent choices include
+same-block Router comparisons, unsigned type-2 diagnostics and strict finality.
+Deployment source matching, token behavior and owner VPS verification remain
+open. No profitability or production integration.
+
+Added dex/quickswap/{__init__,config,client,receipt}.py for isolation, settings,
+quotes, unsigned swaps and reconciliation. Added tests/test_quickswap.py and
+tests/test_quickswap_receipt.py. Clean `python -B tools/run_offline_tests.py`
+passed 290 baseline and 301 final tests. See the [mission evidence](project/evidence/quickswap/DEX-POLYGON-QUICKSWAP-V2-001.md)
+for dated sources, decisions, cache caveat and owner procedure. The [separate
+v0.1 evaluation](project/evidence/quickswap/STANDARD.md) recommends optional
+CREATE2 validation alongside runtime checks and explicit proxy evidence.
+
 ## BALANCE-REPORTING-001
 
 Owner requires identical opportunity/funding reporting in Normal and Dry-Run, with persistent hypothetical inventory in Dry-Run and actual account funds in Normal. Record above-threshold opportunities independently of funding, report insufficient balances with amounts when available, and suppress misleading No Arbitrage summaries. Existing settlement, refresh scheduling, safety gates and pricing are retained. Changes on fix/arbitrage-balance-reporting; offline tests not executed by Agent 0. No merge authorized.

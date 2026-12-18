@@ -1,0 +1,199 @@
+"""Direct V2 quotes and unsigned diagnostics. No signing or broadcast port."""
+from dataclasses import dataclass
+from decimal import Decimal
+import re
+from time import time
+
+from eth_abi import decode, encode
+from eth_abi.exceptions import DecodingError
+from web3 import Web3
+
+from config import address
+from rpc import ReadOnlyRpc, RpcError, quantity, rpc_reads
+from .config import (
+    CHAIN_ID, DEADLINE, FACTORY, INIT_HASH, PAIR, ROUTER, RPC_URL,
+    SLIPPAGE_BPS, VALIDITY, WORKER_ID,
+)
+
+# Minimal wire types from IERC20, IUniswapV2Pair, IUniswapV2Factory and Router01.
+SWAP = ("uint256", "uint256", "address[]", "address", "uint256")
+ABI = {
+    "factory": ((), ("address",)),
+    "token0": ((), ("address",)),
+    "token1": ((), ("address",)),
+    "getPair": (("address", "address"), ("address",)),
+    "decimals": ((), ("uint8",)),
+    "getReserves": ((), ("uint112", "uint112", "uint32")),
+    "balanceOf": (("address",), ("uint256",)),
+    "allowance": (("address", "address"), ("uint256",)),
+    "getAmountsIn": (("uint256", "address[]"), ("uint256[]",)),
+    "getAmountsOut": (("uint256", "address[]"), ("uint256[]",)),
+    "swapTokensForExactTokens": (SWAP, ("uint256[]",)),
+    "swapExactTokensForTokens": (SWAP, ("uint256[]",)),
+}
+
+
+def calldata(method, *args):
+    inputs, _ = ABI[method]
+    selector = Web3.keccak(text=f"{method}({','.join(inputs)})")[:4]
+    return "0x" + (selector + encode(inputs, args)).hex()
+
+
+def result(method, raw):
+    types = ABI[method][1]
+    if not isinstance(raw, str) or not re.fullmatch(r"0x(?:[\da-fA-F]{64})+", raw):
+        raise RpcError("invalid " + method)
+    data = bytes.fromhex(raw[2:])
+    try:
+        values = decode(types, data)
+    except DecodingError as error:
+        raise RpcError("invalid " + method) from error
+    if encode(types, values) != data:
+        raise RpcError("noncanonical " + method)
+    return values[0] if len(values) == 1 else values
+
+
+def pair_for(base, quote):
+    first, second = sorted((address(base), address(quote)))
+    salt = Web3.keccak(hexstr=first + second[2:])
+    digest = Web3.keccak(bytes.fromhex("ff" + FACTORY[2:]) + salt + bytes.fromhex(INIT_HASH))
+    return "0x" + digest[-20:].hex()
+
+
+def prices(base, quote, amount):
+    """Atomic BUY cost and SELL proceeds including the pair's 3/1000 fee."""
+    if any(type(n) is not int or not 0 < n < 2**112 for n in (base, quote, amount)):
+        raise ValueError("invalid reserves or amount")
+    if amount >= base or base + amount >= 2**112:
+        raise ValueError("insufficient base capacity")
+    buy = quote * amount * 1000 // ((base - amount) * 997) + 1
+    sell = amount * 997 * quote // (base * 1000 + amount * 997)
+    if not sell or quote + buy >= 2**112:
+        raise ValueError("insufficient quote capacity")
+    return buy, sell
+
+
+@dataclass(frozen=True)
+class Quote:
+    block: int
+    anchor: str
+    timestamp: int
+    expires: int
+    amount: int
+    buy: int
+    sell: int
+    buy_price: Decimal
+    sell_price: Decimal
+
+
+class QuickSwap:
+    worker_id = WORKER_ID
+
+    def __init__(self, rpc=None, *, clock=time):
+        self.rpc = ReadOnlyRpc(RPC_URL) if rpc is None else rpc
+        self.clock = clock
+
+    def _calls(self, block, calls):
+        requests = (("eth_call", {"to": target, "data": calldata(name, *args)}, block)
+                    for target, name, *args in calls)
+        return tuple(result(call[1], raw) for call, raw in
+                     zip(calls, rpc_reads(self.rpc, requests), strict=True))
+
+    def _check(self, q):
+        block = self.rpc("eth_getBlockByNumber", hex(q.block), False)
+        if (block["hash"] != q.anchor or quantity(block["number"]) != q.block
+                or not q.timestamp <= self.clock() < q.expires):
+            raise RpcError("reorganized or expired quote")
+
+    def quote(self):
+        p = PAIR
+        if pair_for(p.base, p.quote) != p.pool:
+            raise RpcError("CREATE2 pool mismatch")
+        if quantity(self.rpc("eth_chainId")) != CHAIN_ID:
+            raise RpcError("wrong chain")
+        head = self.rpc("eth_getBlockByNumber", "latest", False)
+        block = head["number"]
+        number = quantity(block)
+        stamp = int(self.clock())
+        if not re.fullmatch("0x[0-9a-fA-F]{64}", head["hash"]) or not (
+                0 <= stamp - quantity(head["timestamp"]) < VALIDITY):
+            raise RpcError("invalid or stale head")
+        targets = (ROUTER, FACTORY, p.pool, p.base, p.quote)
+        codes = rpc_reads(self.rpc, (("eth_getCode", t, block) for t in targets))
+        for target, code in zip(targets, codes, strict=True):
+            if not isinstance(code, str) or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", code):
+                raise RpcError(f"missing code at {target}")
+        first, second = sorted((p.base, p.quote))
+        *identity, reserves = self._calls(block, (
+            (ROUTER, "factory"), (FACTORY, "getPair", p.base, p.quote),
+            (p.pool, "factory"), (p.pool, "token0"), (p.pool, "token1"),
+            (p.base, "decimals"), (p.quote, "decimals"), (p.pool, "getReserves"),
+        ))
+        if identity != [FACTORY, p.pool, FACTORY, first, second, p.base_decimals, p.quote_decimals]:
+            raise RpcError("unexpected deployment or token metadata")
+        a, b, _ = reserves
+        base, quote = (a, b) if first == p.base else (b, a)
+        buy, sell = prices(base, quote, p.amount)
+        paths = self._calls(block, (
+            (ROUTER, "getAmountsIn", p.amount, [p.quote, p.base]),
+            (ROUTER, "getAmountsOut", p.amount, [p.base, p.quote]),
+        ))
+        if paths != ((buy, p.amount), (p.amount, sell)):
+            raise RpcError("Router price mismatch")
+        unit = Decimal(10**p.base_decimals) / (p.amount * 10**p.quote_decimals)
+        q = Quote(number, head["hash"], stamp, stamp + VALIDITY, p.amount,
+                  buy, sell, buy * unit, sell * unit)
+        self._check(q)
+        return q
+
+    def prepare(self, side, wallet, *, bps=SLIPPAGE_BPS, ttl=DEADLINE):
+        """Requote and simulate one unsigned type-2 swap for the caller's address."""
+        wallet = address(wallet)
+        if side not in ("BUY", "SELL") or int(wallet, 16) == 0:
+            raise ValueError("invalid side or sender")
+        if type(bps) is not int or not 0 <= bps < 10000 or type(ttl) is not int or ttl <= 0:
+            raise ValueError("invalid slippage or deadline")
+        q = self.quote()
+        block = hex(q.block)
+        deadline = q.timestamp + ttl
+        if side == "BUY":
+            method = "swapTokensForExactTokens"
+            path = [PAIR.quote, PAIR.base]
+            limit = required = q.buy * (10000 + bps) // 10000
+            expected = (q.buy, q.amount)
+        else:
+            method = "swapExactTokensForTokens"
+            path = [PAIR.base, PAIR.quote]
+            limit = (q.sell * (10000 - bps) + 9999) // 10000
+            required = q.amount
+            expected = (q.amount, q.sell)
+        balance, allowance = self._calls(block, (
+            (path[0], "balanceOf", wallet), (path[0], "allowance", wallet, ROUTER),
+        ))
+        if balance < required or allowance < required:
+            raise RpcError("insufficient token balance or allowance")
+        nonce = quantity(self.rpc("eth_getTransactionCount", wallet, "pending"))
+        if nonce != quantity(self.rpc("eth_getTransactionCount", wallet, block)):
+            raise RpcError("unresolved nonce")
+        head = self.rpc("eth_getBlockByNumber", block, False)
+        base = quantity(head.get("baseFeePerGas"))
+        tip = quantity(self.rpc("eth_gasPrice")) - base
+        if tip <= 0 or base <= 0:
+            raise RpcError("no usable type-2 fee estimate")
+        cap = 2 * base + tip
+        if cap >= 2**256 or nonce >= 2**64 - 1 or deadline >= 2**256:
+            raise RpcError("transaction parameter out of range")
+        data = calldata(method, q.amount, limit, path, wallet, deadline)
+        call = {"from": wallet, "to": ROUTER, "data": data, "value": "0x0",
+                "maxFeePerGas": hex(cap), "maxPriorityFeePerGas": hex(tip)}
+        if result(method, self.rpc("eth_call", call, block)) != expected:
+            raise RpcError("unexpected swap simulation")
+        gas = quantity(self.rpc("eth_estimateGas", call, block))
+        if not 21000 <= gas < 2**64 or quantity(self.rpc("eth_getBalance", wallet, block)) < gas * cap:
+            raise RpcError("invalid gas estimate or insufficient POL")
+        self._check(q)
+        if self.clock() >= deadline:
+            raise RpcError("expired deadline")
+        return {"from": wallet, "to": ROUTER, "value": 0, "data": data,
+                "chainId": CHAIN_ID, "nonce": nonce, "type": 2, "gas": gas,
+                "maxFeePerGas": cap, "maxPriorityFeePerGas": tip}
