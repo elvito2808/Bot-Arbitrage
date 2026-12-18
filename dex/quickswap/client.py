@@ -11,7 +11,7 @@ from web3 import Web3
 from config import address
 from rpc import ReadOnlyRpc, RpcError, quantity, rpc_reads
 from .config import (
-    CHAIN_ID, DEADLINE, FACTORY, INIT_HASH, PAIR, ROUTER, RPC_URL,
+    CHAIN_ID, DEADLINE, FACTORY, INIT_HASH, PAIR, PRAGUE_BLOCK, ROUTER, RPC_URL,
     SLIPPAGE_BPS, VALIDITY, WORKER_ID,
 )
 
@@ -86,6 +86,14 @@ class Quote:
     sell_price: Decimal
 
 
+def minimum_gas(data, block):
+    """Type 2 contract call with empty access list, EIP-2028 and EIP-7623."""
+    payload = bytes.fromhex(data[2:])
+    zeros = payload.count(0)
+    tokens = zeros + 4 * (len(payload) - zeros)
+    return 21_000 + tokens * (10 if block >= PRAGUE_BLOCK else 4)
+
+
 class QuickSwap:
     worker_id = WORKER_ID
 
@@ -99,10 +107,18 @@ class QuickSwap:
         return tuple(result(call[1], raw) for call, raw in
                      zip(calls, rpc_reads(self.rpc, requests), strict=True))
 
+    def _block(self, tag, anchor=None):
+        block = self.rpc("eth_getBlockByNumber", tag, False)
+        if (not isinstance(block, dict) or not isinstance(block.get("hash"), str)
+                or not re.fullmatch("0x[0-9a-fA-F]{64}", block["hash"])
+                or (anchor is not None and (block.get("number") != tag or block["hash"] != anchor))):
+            raise RpcError("invalid or reorganized block")
+        quantity(block.get("number"))
+        return block
+
     def _check(self, q):
-        block = self.rpc("eth_getBlockByNumber", hex(q.block), False)
-        if (block["hash"] != q.anchor or quantity(block["number"]) != q.block
-                or not q.timestamp <= self.clock() < q.expires):
+        self._block(hex(q.block), q.anchor)
+        if not q.timestamp <= self.clock() < q.expires:
             raise RpcError("reorganized or expired quote")
 
     def quote(self):
@@ -111,12 +127,11 @@ class QuickSwap:
             raise RpcError("CREATE2 pool mismatch")
         if quantity(self.rpc("eth_chainId")) != CHAIN_ID:
             raise RpcError("wrong chain")
-        head = self.rpc("eth_getBlockByNumber", "latest", False)
+        head = self._block("latest")
         block = head["number"]
         number = quantity(block)
         stamp = int(self.clock())
-        if not re.fullmatch("0x[0-9a-fA-F]{64}", head["hash"]) or not (
-                0 <= stamp - quantity(head["timestamp"]) < VALIDITY):
+        if not 0 <= stamp - quantity(head.get("timestamp")) < VALIDITY:
             raise RpcError("invalid or stale head")
         targets = (ROUTER, FACTORY, p.pool, p.base, p.quote)
         codes = rpc_reads(self.rpc, (("eth_getCode", t, block) for t in targets))
@@ -175,7 +190,7 @@ class QuickSwap:
         nonce = quantity(self.rpc("eth_getTransactionCount", wallet, "pending"))
         if nonce != quantity(self.rpc("eth_getTransactionCount", wallet, block)):
             raise RpcError("unresolved nonce")
-        head = self.rpc("eth_getBlockByNumber", block, False)
+        head = self._block(block, q.anchor)
         base = quantity(head.get("baseFeePerGas"))
         tip = quantity(self.rpc("eth_gasPrice")) - base
         if tip <= 0 or base <= 0:
@@ -189,11 +204,13 @@ class QuickSwap:
         if result(method, self.rpc("eth_call", call, block)) != expected:
             raise RpcError("unexpected swap simulation")
         gas = quantity(self.rpc("eth_estimateGas", call, block))
-        if not 21000 <= gas < 2**64 or quantity(self.rpc("eth_getBalance", wallet, block)) < gas * cap:
-            raise RpcError("invalid gas estimate or insufficient POL")
+        if not minimum_gas(data, q.block) <= gas <= quantity(head.get("gasLimit")) < 2**64:
+            raise RpcError("impossible gas estimate or block limit")
+        if quantity(self.rpc("eth_getBalance", wallet, block)) < gas * cap:
+            raise RpcError("insufficient POL")
         self._check(q)
         if self.clock() >= deadline:
             raise RpcError("expired deadline")
-        return {"from": wallet, "to": ROUTER, "value": 0, "data": data,
+        return {"to": Web3.to_checksum_address(ROUTER), "value": 0, "data": data,
                 "chainId": CHAIN_ID, "nonce": nonce, "type": 2, "gas": gas,
                 "maxFeePerGas": cap, "maxPriorityFeePerGas": tip}

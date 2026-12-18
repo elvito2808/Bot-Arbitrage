@@ -2,7 +2,9 @@
 from dataclasses import replace
 from decimal import Decimal
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from eth_account.typed_transactions import TypedTransaction
 
 from eth_abi import decode, encode
 from web3 import Web3
@@ -15,16 +17,22 @@ WALLET = "0x" + "12" * 20
 BUY, SELL = 1250782651, 1218705822
 AMOUNT = 10**22
 BLOCK = "0x20"
-SELECTORS = {
-    Web3.keccak(text=f"{method}({','.join(args)})")[:4].hex(): method
-    for method, (args, _) in c.ABI.items()
+# Independently fixed wire selectors and response types, not derived from client.ABI.
+WIRE = {
+    "c45a0155": ("factory", "address"), "e6a43905": ("getPair", "address"),
+    "0dfe1681": ("token0", "address"), "d21220a7": ("token1", "address"),
+    "313ce567": ("decimals", "uint8"), "0902f1ac": ("getReserves", "uint112,uint112,uint32"),
+    "70a08231": ("balanceOf", "uint256"), "dd62ed3e": ("allowance", "uint256"),
+    "1f00ca74": ("getAmountsIn", "uint256[]"), "d06ca61f": ("getAmountsOut", "uint256[]"),
+    "8803dbee": ("swapTokensForExactTokens", "uint256[]"),
+    "38ed1739": ("swapExactTokensForTokens", "uint256[]"),
 }
 
 
 class Polygon:
     def __init__(self):
         self.head = dict(number=BLOCK, timestamp=hex(100), hash="0x" + "ab"*32,
-                         baseFeePerGas="0x64")
+                         gasLimit=hex(30_000_000), baseFeePerGas="0x64")
         self.reads = {
             "eth_chainId": "0x89", "eth_getCode": "0x6001", "eth_getBalance": hex(10**18),
             "eth_getTransactionCount": "0x1", "eth_gasPrice": "0x78", "eth_estimateGas": hex(90000),
@@ -48,12 +56,12 @@ class Polygon:
         if method != "eth_call":
             return self.reads[method]
         tx, block = args
-        assert block == BLOCK
-        name = SELECTORS[tx["data"][2:10]]
+        assert block == self.head["number"]
+        name, output = WIRE[tx["data"][2:10]]
         value = self.calls.get((tx["to"], name), self.calls.get(name))
         if isinstance(value, Exception):
             raise value
-        types = c.ABI[name][1]
+        types = output.split(",")
         return "0x" + encode(types, (value,) if len(types) == 1 else value).hex()
 
 
@@ -109,9 +117,9 @@ class Qualification(unittest.TestCase):
         ):
             tx = self.dex.prepare(side, WALLET)
             self.assertEqual(tx["data"][:10], selector)
-            self.assertEqual(decode(c.SWAP, bytes.fromhex(tx["data"][10:])),
+            self.assertEqual(decode(("uint256", "uint256", "address[]", "address", "uint256"), bytes.fromhex(tx["data"][10:])),
                              (AMOUNT, limit, path, WALLET, 130))
-            self.assertEqual((tx["to"], tx["chainId"], tx["nonce"], tx["value"]), (ROUTER, 137, 1, 0))
+            self.assertEqual((tx["to"], tx["chainId"], tx["nonce"], tx["value"]), (Web3.to_checksum_address(ROUTER), 137, 1, 0))
             self.assertEqual((tx["type"], tx["gas"], tx["maxFeePerGas"], tx["maxPriorityFeePerGas"]),
                              (2, 90000, 220, 20))
             self.assertIn(("eth_call", {"to": path[0], "data": c.calldata("allowance", WALLET, ROUTER)},
@@ -147,3 +155,44 @@ class Qualification(unittest.TestCase):
         with self.assertRaises(RpcError):
             self.dex.quote()
         self.assertIsNone(worker.tick().quote)
+
+    def test_type2_unsigned_hashes(self):
+        for side, digest in (
+            ("BUY", "43431630b2ba125f4f73cc5cb04c8faa188e0fc56c5514ebcc80b3e5bbfa4358"),
+            ("SELL", "f28665d59e5005077e9501b68110804a1eda73c96c94ae7d32d6b978e4d46e45"),
+        ):
+            tx = self.dex.prepare(side, WALLET)
+            self.assertTrue(Web3.is_checksum_address(tx["to"]))
+            self.assertNotIn("from", tx)
+            self.assertEqual(TypedTransaction.from_dict(tx).hash().hex(), digest)
+
+    def test_gas_limits(self):
+        self.assertEqual(c.minimum_gas("0x0001", 73440255), 21020)
+        self.assertEqual(c.minimum_gas("0x0001", 73440256), 21050)
+        self.rpc.head["number"] = hex(80_000_000)
+        for gas in (21000, 24000, 30_000_001):
+            with patch.dict(self.rpc.reads, eth_estimateGas=hex(gas)), self.assertRaises(RpcError):
+                self.dex.prepare("BUY", WALLET)
+
+    def test_malformed_reads(self):
+        for key, bad in (("hash", None), ("number", "0x01"), ("timestamp", -1),
+                         ("gasLimit", None), ("baseFeePerGas", "wrong")):
+            with patch.dict(self.rpc.head, {key: bad}), self.assertRaises(RpcError):
+                self.dex.prepare("SELL", WALLET)
+        for raw in (None, "0x" + "ff"*32, "0x" + "00"*128):
+            with self.assertRaises(RpcError):
+                c.result("getReserves", raw)
+
+    def test_active_netswap_continues(self):
+        from dex.netswap import Settings
+        from dex.netswap.worker import MetisWorker
+        dex = Mock(settings=Settings(enabled=True))
+        first, second = object(), object()
+        dex.quote.side_effect = [first, second]
+        worker = MetisWorker(dex, WALLET)
+        self.assertIs(worker.tick().quote, first)
+        self.rpc.calls["getPair"] = RpcError("synthetic transport failure")
+        with self.assertRaises(RpcError):
+            self.dex.quote()
+        self.assertIs(worker.tick().quote, second)
+        dex.connect.assert_called_once()

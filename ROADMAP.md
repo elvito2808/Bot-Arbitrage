@@ -1,5 +1,17 @@
 # Bot-Arbitrage — Project Roadmap / نقشه راه
 
+## DEX-POLYGON-QUICKSWAP-V2-CORR-001 - 2026-12-18 UTC
+
+On `feature/polygon-quickswap-v2` from `f5ff8266b3d174402e1da181f1f3af855b228277`,
+corrected QuickSwap client payloads, fork-specific gas limits, canonical
+receipt attribution and Bor fee handling. Updated config, both QuickSwap
+test modules, [mission evidence](project/evidence/quickswap/DEX-POLYGON-QUICKSWAP-V2-001.md)
+and [standard evaluation](project/evidence/quickswap/STANDARD.md).
+Clean socket-denied `python -B tools/run_offline_tests.py` passed 301 before
+and 311 after. [Correction report](project/evidence/quickswap/DEX-POLYGON-QUICKSWAP-V2-CORR-001.md)
+records the remaining deployed source, ABI and token behavior blockers.
+Draft PR 20 awaits Agent 0. Operational work and merge remain deferred.
+
 ## DEX-POLYGON-QUICKSWAP-V2-001 - 2026-12-18 UTC
 
 Branch `feature/polygon-quickswap-v2` started at `ee3c751d2bc27ccd3efb953c649233394765bb0b`.

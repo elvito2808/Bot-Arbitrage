@@ -49,3 +49,21 @@ or available liquidity.
 The socket-denied baseline ran 290 tests in 13.195 seconds. This measures test
 runtime only. No reliable per-section engineering times were recorded. Effort
 observations above describe added or avoided work.
+
+## Agent 0 correction review, 2026-12-18 UTC
+
+[CORR-001 evidence](DEX-POLYGON-QUICKSWAP-V2-CORR-001.md) supports these
+proposals for a future draft. No standard or project policy was changed.
+
+* §§6, 16–17. Track published source, deployed implementation, runtime
+  identity and operational acceptance separately. A generic bridge proxy
+  can use a custom slot. This requires extra research per token.
+* §§11–12. Require unsigned serialization through the installed account
+  library. Calldata assertions missed lowercase destinations and RPC-only
+  sender metadata. Two hash vectors provide an inexpensive regression check.
+* §13. Record fork heights for calldata floors and system events. Reverts
+  can retain a Bor tip log. Require block membership and log attribution
+  before settlement. Extra negative fixtures cost maintenance across forks.
+* §§3, 16. Require independent wire fixtures and enabled sibling Worker
+  cycles around failures. Reusing implementation selectors and testing
+  only a disabled sibling left gaps despite 301 passing tests.

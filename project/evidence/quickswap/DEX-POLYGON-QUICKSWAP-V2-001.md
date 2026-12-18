@@ -3,6 +3,13 @@
 Agent 0 review • 2026-12-18 UTC • feature/polygon-quickswap-v2 from
 `ee3c751d2bc27ccd3efb953c649233394765bb0b` (both remote heads at start).
 
+## Correction notice
+
+[CORR-001](DEX-POLYGON-QUICKSWAP-V2-CORR-001.md) supersedes the initial
+transaction boundary, gas and receipt checks. The unsigned payload now
+omits from. Retain the original sender separately. Owner VPS steps below
+remain deferred pending Agent 0 review and owner clearance.
+
 ## Status and scope
 
 Read-only technical implementation for polygon_quickswap_v2. Deployment
@@ -43,7 +50,7 @@ Independent diagnostic choices, pending owner calibration
 
 * Use the draft's 10 s validity, 30 s deadline and 1 bp slippage defaults. Reject stale or future block times. BUY uses swapTokensForExactTokens (0x8803dbee), maximum rounded down. SELL uses swapExactTokensForTokens (0x38ed1739), minimum rounded up. Both use a two-address path, wallet recipient and zero POL value.
 * Require token balance and Router allowance for maximum spend, equal pending and snapshot nonce, matching eth_call and positive gas estimate. No nonce reservation. Type 2 only. The shared read allowlist lacks eth_maxPriorityFeePerGas. Estimate tip as eth_gasPrice minus snapshot base fee, reject nonpositive values and set cap to twice base plus tip. Require POL covering gas estimate times cap. No execution margin or inclusion guarantee. Block-specific estimates and tip adequacy need owner checks.
-* receipt.finalized(rpc, tx_hash, expected) needs the original unsigned dictionary and a separately known hash. Check canonical inclusion at or below finalized height, transaction identity, status, resource usage and exact wallet/pair Transfer events. Actual POL fee in wei is gasUsed times effectiveGasPrice. Pending returns None. Errors or ambiguous evidence, including unexpected revert logs, remain unresolved. No automatic retry.
+* receipt.finalized(rpc, tx_hash, expected, sender=wallet) needs the original unsigned dictionary and a separately known hash. Check canonical inclusion at or below finalized height, transaction identity, status, resource usage and exact wallet/pair Transfer events. Actual POL fee in wei is gasUsed times effectiveGasPrice. Pending returns None. Errors or ambiguous evidence, including unexpected revert logs, remain unresolved. No automatic retry.
 
 ## Owner-only VPS procedure
 
