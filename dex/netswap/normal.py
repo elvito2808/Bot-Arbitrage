@@ -47,6 +47,16 @@ def account_files(directory, wallet, prefix=""):
             raise ReadinessError(f"Empty {name}")
         return value
 
+    if (directory / (prefix + "profile")).is_file():
+        from service_setup import account
+        try:
+            derived, uid, credentials, key = account(json.loads(read("profile")))
+        except (ValueError, TypeError):
+            raise ReadinessError("Invalid trading credential profile") from None
+        if derived.lower() != wallet.lower():
+            raise ReadinessError("Metis signing key does not match wallet")
+        return uid, credentials, key
+
     uid = read("kucoin-uid")
     if not re.fullmatch(r"[1-9][0-9]*", uid):
         raise ReadinessError("Invalid KuCoin account UID")
@@ -246,6 +256,13 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
     try:
         uid, credentials, key = account_files(directory, base.wallet, "account_")
         journal = execution_history(config_path.with_name("journals.json"), read_only=False)
+        if os.getenv("METIS_MANAGED"):
+            from service_setup import check_recovery, verify_exchange, SetupError
+            try:
+                check_recovery(journal, base.wallet, uid)
+                verify_exchange(uid, credentials)
+            except SetupError as error:
+                raise ReadinessError(str(error)) from None
     except ReadinessError as error:
         log.error("Normal startup failed: %s", error)
         raise

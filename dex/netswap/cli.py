@@ -114,6 +114,9 @@ def check_transition(previous):
 
 
 def select_mode():
+    if CONFIG.with_name("installed").is_file():
+        import owner_cli
+        return owner_cli.select_mode()
     value = {"1": "Dry-Run", "2": "Normal"}.get(input(
         "EXECUTION MODE\n\n1. Dry-Run\n2. Normal\n0. Back\n> ").strip())
     if not value:
@@ -204,6 +207,9 @@ def history():
 
 
 def action(command):
+    if CONFIG.with_name("installed").is_file():
+        import owner_cli
+        return owner_cli.action(command)
     try:
         if command == "status":
             print("NetSwap Status:", status_label())
@@ -214,6 +220,19 @@ def action(command):
             control(command)
     except (ValueError, TypeError, OSError, sqlite3.Error, subprocess.CalledProcessError) as error:
         show_error(error)
+
+
+def logs(choice):
+    if choice not in ("7", "8", "9"):
+        return
+    name = {"7": "arbitrage_bot.log", "8": "trades.log", "9": "errors.log"}[choice]
+    path = STATE / "logs/METIS" / name
+    if choice == "8" and (not path.exists() or not path.stat().st_size):
+        print("No trades recorded yet.")
+        return
+    prefix = ["runuser", "-u", "metis-bot", "--"] if CONFIG.with_name("installed").is_file() else []
+    subprocess.run([*prefix, "tail", "-n", "50", *(["-F"] if choice == "7" else []),
+                    str(path)], check=True)
 
 
 def menu():
@@ -261,13 +280,7 @@ def menu():
             elif choice == "6":
                 select_mode()
             elif choice in {"7", "8", "9"}:
-                name = {"7": "arbitrage_bot.log", "8": "trades.log", "9": "errors.log"}[choice]
-                path = STATE / "logs/METIS" / name
-                if choice == "8" and (not path.exists() or not path.stat().st_size):
-                    print("No trades recorded yet.")
-                    continue
-                subprocess.run(["tail", "-n", "50", *(["-F"] if choice == "7" else []),
-                                str(path)], check=True)
+                logs(choice)
             elif choice == "10":
                 history()
         except KeyboardInterrupt:

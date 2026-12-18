@@ -66,6 +66,7 @@ class ClassicRest:
             "symbol": ("GET", f"/api/v2/symbols/{symbol}", {}),
             "depth": ("GET", "/api/v1/market/orderbook/level2_100", {"symbol": symbol}),
             "token": ("POST", "/api/v1/bullet-public", {}),
+            "identity": ("GET", "/api/v1/user/api-key", {}),
             "balances": ("GET", "/api/v1/accounts", {"type": "trade"}),
             "fees": ("GET", "/api/v1/trade-fees", {"symbols": symbol}),
         }
@@ -73,7 +74,7 @@ class ClassicRest:
             raise Unavailable("unsupported Classic Spot read")
         method, path, query = endpoints[route]
         target = path + ("?" + urlencode(query) if query else "")
-        private = route in {"balances", "fees"}
+        private = route in {"identity", "balances", "fees"}
         pool = "private" if private else "public"
         headers = {"Accept": "application/json"}
         if private:

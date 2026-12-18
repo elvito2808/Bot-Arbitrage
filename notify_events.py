@@ -86,12 +86,19 @@ def shutdown():
 
 
 def drain(stop, blocked=False):
+    for request in (Path("/run/bot-arbitrage/request"), RUNTIME / "request"):
+        if _request(request, stop, blocked):
+            return True
+    return False
+
+
+def _request(request, stop, blocked):
     """Only evaluated between cycles. No signal to an executing coordinator."""
     global _restart
     if not _mode:
         return False
     try:
-        fd = os.open(RUNTIME / "request", os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY)
+        fd = os.open(request, os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY)
         with os.fdopen(fd, "rb") as stream:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return False
@@ -100,6 +107,9 @@ def drain(stop, blocked=False):
                 or not 0 < float(expiry) - time.time() <= 60):
             return False
         if not blocked:
+            if action == "stop_bot" and os.getenv("METIS_MANAGED"):
+                from service_setup import running, STATE
+                running(STATE, False)
             _restart = action == "restart_bot"
             stop.set()
         return True

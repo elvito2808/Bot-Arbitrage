@@ -74,7 +74,8 @@ def state():
     return systemctl("show", "-p", "ActiveState", "--value")
 
 
-def control(action):
+def control(action, *, request=None):
+    request = REQUEST if request is None else request
     if action not in ACTIONS:
         return "Blocked"
     old = systemctl("show", "-p", "InvocationID", "--value")
@@ -84,10 +85,10 @@ def control(action):
             return "Blocked – service already running or transitioning"
         systemctl("start")
     elif current == "active" and re.fullmatch("[a-f0-9]{32}", old):
-        temp = REQUEST.with_suffix(".tmp")
+        temp = request.with_suffix(".tmp")
         temp.write_text(f"{old} {action} {time.time()+50}")
         temp.chmod(0o644)
-        temp.replace(REQUEST)
+        temp.replace(request)
     else:
         return "Blocked – no active service"
     try:
@@ -104,7 +105,7 @@ def control(action):
                     if state() == "active" and new == systemctl("show", "-p", "InvocationID", "--value"):
                         return "Started" if action == "start_bot" else "Restarted"
     finally:
-        REQUEST.unlink(missing_ok=True)
+        request.unlink(missing_ok=True)
     return "Blocked or unverified – check /status"
 
 
@@ -260,17 +261,40 @@ def receive(channel, bot_uid, store):
         store.ingest(json.loads(raw))
 
 
+def bind_owner(store, token, user, chat):
+    # Telegram update and message sequences belong to the bot and chat.
+    # Preserve each replay watermark across rotations. Never store a token.
+    scope = f"{token.split(':', 1)[0]}/{user}/{chat}"
+    with store.db:
+        previous = store.get("owner_scope")
+        if previous != scope:
+            if previous:
+                store.put("watermark/"+previous, [store.get("offset", 0), store.get("message", 0)])
+                offset, message = store.get("watermark/"+scope, [0, 0])
+                store.put("offset", offset)
+                store.put("message", message)
+            store.put("confirm", None)
+            store.put("owner_scope", scope)
+
+
 def main():
     if not os.geteuid():
         raise SystemExit("Unprivileged service required")
     directory = Path(os.environ["CREDENTIALS_DIRECTORY"])
-    token = (directory/"token").read_text().strip()
+    profile = directory / "telegram_profile"
+    if profile.is_file():
+        values = json.loads(profile.read_text())
+        token, user, chat = values["token"], int(values["user"]), int(values["chat"])
+    else:
+        source = directory / "telegram_token"
+        token = (source if source.is_file() else directory / "token").read_text().strip()
+        user, chat = int(os.environ["OWNER_USER_ID"]), int(os.environ["OWNER_CHAT_ID"])
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
         raise SystemExit("Invalid Telegram credential")
-    user, chat = int(os.environ["OWNER_USER_ID"]), int(os.environ["OWNER_CHAT_ID"])
     if user <= 0 or chat <= 0:
         raise SystemExit("Private owner IDs required")
     store = Store(DATABASE)
+    bind_owner(store, token, user, chat)
     channel = socket.socket(fileno=3)
     channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
     bot_uid = pwd.getpwnam("metis-bot").pw_uid

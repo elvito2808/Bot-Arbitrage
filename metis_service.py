@@ -1,6 +1,7 @@
 """METIS service. Select the launch path from validated NetSwap settings."""
 import notify_events as notify
 import argparse
+import os
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -32,6 +33,20 @@ def reconciled_history(manifest):
 
 def serve(settings_path, state, stop, *, ownership=lambda: False):
     settings, retry = config(settings_path)
+    managed = bool(os.getenv("METIS_MANAGED"))
+    if managed:
+        from service_setup import account, running
+        if settings_path.with_name("approved-mode").read_text().strip() != settings.mode:
+            raise ReadinessError("Explicit CLI Start required for this mode")
+        if settings.mode == "Normal":
+            profile = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "account_profile"
+            if not profile.is_file():
+                raise ReadinessError("Missing managed trading profile. Use the local CLI.")
+            os.environ["METIS_ACCOUNT_ADDRESS"] = account(json.loads(profile.read_text()))[0]
+        else:
+            # Syntactic recipient for simulated calldata only. No account reads or signer.
+            os.environ["METIS_ACCOUNT_ADDRESS"] = "0x" + "0" * 40
+        running(state, True)
     notify.configure(settings)
     if settings.mode == "Normal":
         if ownership() is not True:
@@ -52,10 +67,14 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
         return
     notify.emit("ok", key="Service startup")
     # Diagnostic RPC has its own single-flight transport, independent of price reads.
-    diagnostic_dex, diagnostic_market = _metis_worker(log).dex, _market(True)
+    if not managed:
+        diagnostic_dex, diagnostic_market = _metis_worker(log).dex, _market(True)
 
     def observe():
         with worker.cycle_lock, read_budget(5, stop):
+            if managed:
+                worker.refresh()
+                return
             worker.diagnose(diagnostic_dex, diagnostic_market)
             if worker.observed[1] is None:
                 raise Unavailable("KuCoin read-only balance credentials required")
