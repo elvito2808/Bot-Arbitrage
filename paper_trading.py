@@ -1,5 +1,6 @@
 """Persistent Dry-Run inventory for observed, fee-priced, two-leg opportunities."""
 
+import notify_events as notify
 from contextlib import closing
 import csv
 from datetime import datetime, timezone
@@ -132,6 +133,10 @@ class PaperLedger:
                        (observation, stamp.date().isoformat(), worker, str(pnl), json.dumps(detail, default=str)))
             db.execute("UPDATE paper_inventory SET balances = ? WHERE id = 1",
                        (json.dumps(inventory, default=str),))
+        if notify.enabled():
+            notify.emit("trade", identity=stamp.isoformat(), pair=worker, status="COMPLETE",
+                        before=notify.paper(json.loads(initial if reset else raw)),
+                        after=notify.paper(inventory), price=str(cex.gross / cex.target))
         return "filled_dry_run"
 
 

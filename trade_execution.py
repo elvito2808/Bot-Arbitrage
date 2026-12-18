@@ -1,5 +1,6 @@
 """DEX-first execution over independently supplied, evidenced venue adapters."""
 
+import notify_events as notify
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -82,7 +83,10 @@ class TradeCoordinator:
             try:
                 trade = self.session.journal.trade(self.worker)
                 if trade and self.paired:
-                    return self._paired_result(trade, policy.timeout)
+                    result = self._paired_result(trade, policy.timeout)
+                    if result != "BLOCKED":
+                        notify.emit("ok", key="Journal " + self.worker)
+                    return result
                 if trade:
                     return self._advance(trade, continue_trade, policy)
                 if not draining and not self._admission_paused() and self.session.can_admit():
@@ -90,20 +94,30 @@ class TradeCoordinator:
                     if self.paired and hasattr(self.dex, "observe"):
                         try:
                             quote = self.dex.observe(frame)
+                            notify.emit("ok", key="Quote " + self.worker)
                         except RuntimeError as error:
+                            notify.emit("error", key="Quote " + self.worker)
                             if self.report_failure:
                                 self.report_failure("route quote", error)
                             return None
                     for side in ("buy", "sell"):
                         try:
-                            result = self._start(side, policy, report, quote)
+                            self.notice = None
+                            try:
+                                result = self._start(side, policy, report, quote)
+                                notify.emit("ok", key=f"Preflight {self.worker} {side}")
+                            finally:
+                                if self.notice:
+                                    notify.opportunity(*self.notice, "preflight or admission blocked")
                         except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError) as error:
+                            notify.emit("error", key=f"Preflight {self.worker} {side}")
                             if self.report_failure:
                                 self.report_failure(side, error)
                             continue
                         if result is not None:
                             return result
             except (OSError, sqlite3.Error, RuntimeError, ValueError, ArithmeticError, TypeError, KeyError) as error:
+                notify.emit("error", key="Journal " + self.worker, critical=True)
                 if self.report_failure:
                     self.report_failure("journal or reconciliation", error)
                 return "BLOCKED"
@@ -172,14 +186,17 @@ class TradeCoordinator:
             self._valid_plan(second, policy.amount)
         else:
             first, second = self._plans(side, policy)
-        if first.cash_floor + second.cash_floor <= policy.threshold:
+        estimate = first.cash_floor + second.cash_floor
+        stable = "m.USDC" if self.worker == "METIS/m.USDC" else "m.USDT"
+        if estimate <= policy.threshold:
+            notify.opportunity(stable, side, policy.amount, estimate, "below threshold")
             if report is not None:
                 report.normal(self.worker, side, first, second, False)
             return None
-        stable = "m.USDC" if self.worker == "METIS/m.USDC" else "m.USDT"
         if report is not None:
             report.normal(self.worker, side, first, second, False)
             report.opportunity(stable, side, first.cash_floor + second.cash_floor, policy.threshold)
+        self.notice = (stable, side, policy.amount, estimate)
         if quote is not None:
             try:
                 first = self.dex.plan(side, policy.amount, quote=quote)
@@ -207,6 +224,8 @@ class TradeCoordinator:
         shortages = [(key, amount + floors[key], values[key]) for key, amount in costs.items()
                      if values[key] < amount + floors[key]]
         if shortages:
+            notify.opportunity(*self.notice, "insufficient funds")
+            self.notice = None
             if report is not None:
                 for key, need, available in shortages:
                     report.skipped(stable, side, f"Insufficient balance: {key.venue} {key.asset} need {need}, available {available}")
@@ -221,13 +240,16 @@ class TradeCoordinator:
                     or not session.balances.reserve(identity, self.worker, requirements, expiry)):
                 if report is not None:
                     report.skipped(stable, side, "Balance reservation unavailable (holds or expiry)")
+                notify.emit("error", key="Reservation " + self.worker)
                 if self.report_failure:
                     self.report_failure("balance reservation unavailable (funds, holds or expiry)", ValueError())
                 return None
             try:
+                notify.emit("ok", key="Reservation " + self.worker)
                 journal.start(identity, self.worker, side, policy.record(), resources, baseline.record(), floors)
                 if not session.balances.dispatch(identity, self.worker):
                     journal.finish(identity, "ABORTED")
+                    notify.outcome({"id": identity, "worker": self.worker}, "ABORTED")
                     return None
             finally:
                 session.balances.cancel(identity, self.worker)
@@ -235,6 +257,8 @@ class TradeCoordinator:
         if self.paired:
             if report is not None:
                 report.normal(self.worker, side, first, second, True)
+            notify.opportunity(*self.notice, "eligible")
+            self.notice = None
             return self._send_pair(identity, first, second, baseline, expiry)
         return self._send(journal.trade(self.worker), (), self.dex, self._joint(first, second), expiry)
 
@@ -253,11 +277,13 @@ class TradeCoordinator:
                    for key, value in _costs(joint.requirements).items()):
                 return "BLOCKED"
             action = first.prepare()
+            notify.emit("ok", key="Preparation " + self.worker)
             if not self._send_allowed(joint, expiry, initial=True):
                 return "PAUSED"
             self.followup = (identity, second, action, False)
             return self._dispatch(identity, 0, self.dex, first, action, position.record(), expiry)
         except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError) as error:
+            notify.emit("error", key="Preparation " + self.worker)
             if self.report_failure:
                 self.report_failure("preparation", error)
             return "BLOCKED"
@@ -267,14 +293,19 @@ class TradeCoordinator:
         if self._admission_paused() or not session.authorized() or session.clock() >= expiry:
             return "PAUSED"
         session.journal.intent(trade, seq, adapter.name, action.identity, plan.operation, action.proof, position)
+        if seq == 0 and self.paired:
+            # Internal correlation only. No notification on admission or submission.
+            notify.emit("anchor", identity=trade, pair=self.worker)
         self._log(trade, "intent", action.identity, plan.operation, "pending", plan.net, (), None, seq)
         token = session.send_deadline.set(expiry)
         try:
             if not session.authorized() or self._admission_paused():
                 return "UNKNOWN"
             action.send()
+            notify.emit("ok", key="Submit " + adapter.name)
             return "PENDING"
         except Exception as error:
+            notify.emit("error", key="Submit " + adapter.name, critical=True)
             if self.report_failure:
                 self.report_failure(adapter.name, error)
             return "UNKNOWN"
@@ -288,11 +319,14 @@ class TradeCoordinator:
         try:
             actual = adapter.reconcile(action["identity"], json.loads(action["intent"]), timeout)
         except (OSError, RuntimeError, ValueError, TypeError, ArithmeticError, KeyError) as error:
+            notify.emit("error", key="Reconcile " + adapter.name, critical=True)
             if self.report_failure:
                 self.report_failure(adapter.name, error)
             return None
         if not isinstance(actual, Actual):
+            notify.emit("error", key="Reconcile " + adapter.name, critical=True)
             return None
+        notify.emit("ok", key="Reconcile " + adapter.name)
         self.session.journal.actual(trade, action["seq"], actual.record())
         self._log(trade, "result", action["identity"], action["operation"], actual.status,
                   actual.net, actual.fees, None, action["seq"])
@@ -344,7 +378,9 @@ class TradeCoordinator:
                             if len(actions) == 2:
                                 swaps.append(actions[-1])
                                 observed.append(self._read_action(identity, swaps[-1], timeout))
+                    notify.emit("ok", key="DEX retry")
                 except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError) as error:
+                    notify.emit("error", key="DEX retry")
                     if self.report_failure:
                         self.report_failure("DEX retry", error)
             if any(a and a.status == "success" for a in observed):
@@ -421,6 +457,7 @@ class TradeCoordinator:
                                     reconciled=True)
             session.budgets.pop(identity, None)
         self.followup = None
+        notify.outcome(trade, outcome, actions, observed + ([results[self.market.name]] if orders else []), valuation)
         self._log(identity, "trade", "-", str(statuses), outcome, None, (), realized, None)
         return outcome
 
@@ -589,6 +626,7 @@ class TradeCoordinator:
             session.balances.settle(identity, self.worker, "success" if state == "COMPLETE" else "failure",
                                     reconciled=True)
             session.budgets.pop(identity, None)
+        notify.outcome(trade, state)
         self._log(identity, "trade", "-", "-", state, None, (), realized, None)
         return state
 

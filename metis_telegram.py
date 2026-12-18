@@ -1,0 +1,265 @@
+"""Owner-only Telegram companion. No trading imports or account access."""
+import http.client
+import json
+import logging
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import socket
+import struct
+import subprocess
+import threading
+import time
+
+from telegram_store import Store
+
+DATABASE = "/var/lib/metis-telegram/state.sqlite"
+REQUEST = Path("/run/metis-telegram/request")
+UNIT = "metis-bot.service"
+ACTIONS = ("start_bot", "stop_bot", "restart_bot")
+LOGS = ("logs", "trade_logs", "error_logs")
+COMMANDS = ("start", "status", *ACTIONS, "balance", "profit", "last_trade", *LOGS, "errors", "config", "help")
+MENU = " ".join("/"+name for name in COMMANDS) + "\nLogs accept 1–100 lines (default 20). Confirm actions within 60 seconds."
+
+
+class Retry(Exception):
+    pass
+
+
+def api(token, method, **payload):
+    connection = http.client.HTTPSConnection("api.telegram.org", timeout=35)
+    try:
+        connection.request("POST", "/bot"+token+"/"+method, json.dumps(payload),
+                           {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        data = json.loads(response.read(4000000))
+        if response.status != 200 or data.get("ok") is not True:
+            raise Retry(int(data.get("parameters", {}).get("retry_after", 0)))
+        return data["result"]
+    finally:
+        connection.close()
+
+
+def deliver(store, send):
+    now = time.time()
+    if now < store.get("rate", 0):
+        return
+    row = store.db.execute("SELECT id,body,tries FROM queue WHERE due<=? ORDER BY rank,rowid LIMIT 1",
+                           (now,)).fetchone()
+    if not row:
+        return
+    identity, body, tries = row
+    try:
+        send(body)
+    except Exception as error:
+        retry = error.args[0] if isinstance(error, Retry) else 0
+        delay = max(retry, min(300, 2**min(tries+1, 9)))
+        with store.db:
+            store.put("rate", time.time()+max(1, retry))
+            store.db.execute("UPDATE queue SET due=?, tries=tries+1 WHERE id=?", (time.time()+delay, identity))
+    else:
+        with store.db:
+            store.put("rate", time.time()+1)
+            store.db.execute("DELETE FROM queue WHERE id=?", (identity,))
+
+
+def systemctl(*args):
+    return subprocess.run(["/usr/bin/systemctl", "--no-ask-password", *args, UNIT],
+                          check=True, timeout=8, capture_output=True, text=True).stdout.strip()
+
+
+def state():
+    return systemctl("show", "-p", "ActiveState", "--value")
+
+
+def control(action):
+    if action not in ACTIONS:
+        return "Blocked"
+    old = systemctl("show", "-p", "InvocationID", "--value")
+    current = state()
+    if action == "start_bot" or (action == "restart_bot" and current == "inactive"):
+        if current not in ("inactive", "failed"):
+            return "Blocked – service already running or transitioning"
+        systemctl("start")
+    elif current == "active" and re.fullmatch("[a-f0-9]{32}", old):
+        temp = REQUEST.with_suffix(".tmp")
+        temp.write_text(f"{old} {action} {time.time()+50}")
+        temp.chmod(0o644)
+        temp.replace(REQUEST)
+    else:
+        return "Blocked – no active service"
+    try:
+        for _ in range(60):
+            time.sleep(1)
+            current = state()
+            if action == "stop_bot":
+                if current == "inactive" and systemctl("show", "-p", "Result", "--value") == "success":
+                    return "Stopped"
+            elif current == "active":
+                new = systemctl("show", "-p", "InvocationID", "--value")
+                if new and new != old:
+                    time.sleep(2)
+                    if state() == "active" and new == systemctl("show", "-p", "InvocationID", "--value"):
+                        return "Started" if action == "start_bot" else "Restarted"
+    finally:
+        REQUEST.unlink(missing_ok=True)
+    return "Blocked or unverified – check /status"
+
+
+def reply(store, mode, cmd, args):
+    if cmd in ("help", "start"):
+        return MENU
+    if cmd == "status":
+        try:
+            return "Trading service " + state()
+        except (OSError, subprocess.SubprocessError):
+            return "Trading service state unavailable"
+    if cmd in ("config", "balance", "profit", "last_trade"):
+        return store.get(mode+cmd, "Unavailable")
+    if cmd == "errors":
+        return "\n".join(f"{key} {count}" for key, count in store.get("errors", {}).items()) or "No active errors"
+    if cmd in LOGS:
+        if args and (len(args) != 1 or not re.fullmatch("[0-9]{1,3}", args[0])):
+            return "Use 1–100 lines"
+        count = min(100, max(1, int(args[0]))) if args else 20
+        rows = store.db.execute("SELECT line FROM history WHERE category=? ORDER BY rowid DESC LIMIT ?",
+                                (cmd, count)).fetchall()
+        return "\n".join(line for line, in reversed(rows)) or "No entries"
+    return MENU
+
+
+def command(store, update, user, chat, now):
+    uid = update["update_id"]
+    if uid < store.get("offset", 0):
+        return
+    store.put("offset", uid+1)
+    msg = update.get("message", {})
+    sender, room = msg.get("from", {}), msg.get("chat", {})
+    if (type(room.get("id")) is not int or type(sender.get("id")) is not int
+            or room.get("type") != "private" or room.get("id") != chat or sender.get("id") != user
+            or sender.get("is_bot") or "forward_origin" in msg or "via_bot" in msg
+            or not 0 <= now-msg.get("date", 0) < 60 or msg.get("message_id", 0) <= store.get("message", 0)):
+        return
+    store.put("message", msg["message_id"])
+    parts = msg.get("text", "").split()
+    if not parts or not parts[0].startswith("/"):
+        return
+    mode = store.get("mode", "Mode unknown")
+    cmd, args = parts[0][1:], parts[1:]
+    if cmd in ACTIONS and not args:
+        code = secrets.token_hex(8)
+        store.put("confirm", [code, cmd, now+60])
+        answer = f"Confirm /{cmd} within 60 seconds with /confirm {code}"
+    elif cmd == "confirm":
+        pending = store.get("confirm")
+        if pending and args == pending[:1] and now < pending[2]:
+            store.put("confirm", None)
+            return pending[1]
+        answer = "Invalid or expired confirmation"
+    else:
+        answer = reply(store, mode, cmd, args)
+    for start in range(0, len(answer), 3600):
+        store.enqueue(2, mode+" "+answer[start:start+3600])
+
+
+def poll(token, user, chat):
+    store = Store(DATABASE)
+    menu = [{"command": name, "description": name.replace("_", " ").capitalize()} for name in COMMANDS]
+    configured = False
+    while True:
+        try:
+            if not configured:
+                try:
+                    api(token, "setMyCommands", commands=menu, scope={"type": "chat", "chat_id": chat})
+                    configured = True
+                except Exception:
+                    # An owner who has never started the bot may have no chat yet.
+                    pass
+            updates = api(token, "getUpdates", offset=store.get("offset", 0), timeout=25,
+                          allowed_updates=["message"])
+            for update in updates:
+                with store.db:
+                    action = command(store, update, user, chat, time.time())
+                # Commit replay protection before any side effect. Never retry ambiguous control.
+                if action:
+                    try:
+                        result = control(action)
+                    except Exception:
+                        result = "Blocked or unverified – check /status"
+                    with store.db:
+                        store.enqueue(2, store.get("mode", "Mode unknown")+" "+action+" "+result)
+        except Exception as error:
+            time.sleep(max(5, error.args[0] if isinstance(error, Retry) else 0))
+
+
+def monitor():
+    """Track externally initiated stops and crashes too. Only transitions are sent."""
+    store = Store(DATABASE)
+    while True:
+        try:
+            current = state()
+            if current in ("inactive", "failed", "active"):
+                invocation = systemctl("show", "-p", "InvocationID", "--value") if current == "active" else ""
+                previous = store.get("service_state")
+                if previous != [current, invocation]:
+                    with store.db:
+                        store.put("service_state", [current, invocation])
+                        if previous and current != "active":
+                            mode = store.get("mode", "Mode unknown")
+                            store.enqueue(2, mode + " Trading service " + current)
+                        if previous and current == previous[0] == "active":
+                            store.enqueue(2, store.get("mode", "Mode unknown") + " Trading service restarted")
+        except (OSError, subprocess.SubprocessError):
+            pass
+        time.sleep(5)
+
+
+def sender(token, chat):
+    store = Store(DATABASE)
+    while True:
+        deliver(store, lambda body: api(token, "sendMessage", chat_id=chat, text=body,
+                                       link_preview_options={"is_disabled": True}))
+        time.sleep(.25)
+
+
+def receive(channel, bot_uid, store):
+    raw, ancillary, flags, _ = channel.recvmsg(16384, socket.CMSG_SPACE(12))
+    if flags or not any(level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS and
+                        struct.unpack("3i", data)[1] == bot_uid for level, kind, data in ancillary):
+        return
+    with store.db:
+        store.ingest(json.loads(raw))
+
+
+def main():
+    if not os.geteuid():
+        raise SystemExit("Unprivileged service required")
+    directory = Path(os.environ["CREDENTIALS_DIRECTORY"])
+    token = (directory/"token").read_text().strip()
+    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+        raise SystemExit("Invalid Telegram credential")
+    user, chat = int(os.environ["OWNER_USER_ID"]), int(os.environ["OWNER_CHAT_ID"])
+    if user <= 0 or chat <= 0:
+        raise SystemExit("Private owner IDs required")
+    store = Store(DATABASE)
+    channel = socket.socket(fileno=3)
+    channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    bot_uid = pwd.getpwnam("metis-bot").pw_uid
+    threading.excepthook = lambda _: os._exit(1)
+    threading.Thread(target=monitor, daemon=True).start()
+    threading.Thread(target=poll, args=(token, user, chat), daemon=True).start()
+    threading.Thread(target=sender, args=(token, chat), daemon=True).start()
+    while True:
+        try:
+            receive(channel, bot_uid, store)
+        except (ValueError, KeyError, TypeError):
+            logging.warning("Invalid notification dropped")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        raise SystemExit("Telegram companion unavailable") from None

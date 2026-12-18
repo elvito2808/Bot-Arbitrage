@@ -1,4 +1,5 @@
 """METIS service. Select the launch path from validated NetSwap settings."""
+import notify_events as notify
 import argparse
 from dataclasses import replace
 import json
@@ -31,6 +32,7 @@ def reconciled_history(manifest):
 
 def serve(settings_path, state, stop, *, ownership=lambda: False):
     settings, retry = config(settings_path)
+    notify.configure(settings)
     if settings.mode == "Normal":
         if ownership() is not True:
             raise ValueError("execution lock not held")
@@ -48,6 +50,7 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
     worker = MissionWorker(base.dex, base.wallet, market, ledger, trades, log)
     if not initialize(worker.routes.values(), stop, log):
         return
+    notify.emit("ok", key="Service startup")
     # Diagnostic RPC has its own single-flight transport, independent of price reads.
     diagnostic_dex, diagnostic_market = _metis_worker(log).dex, _market(True)
 
@@ -66,15 +69,21 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
     thread.start()
     try:
         while not stop.is_set():
+            if notify.drain(stop):
+                break
             delay = retry
             stage = "Configuration reload: check service.json"
             try:
                 updated, retry = config(settings_path)
+                notify.emit("ok", key="Configuration reload")
                 if updated.mode != "Dry-Run":
+                    notify.emit("error", key="Unexpected mode", critical=True)
                     log.error("Mode changed outside CLI. Stopping read-only worker.")
                     break
+                notify.emit("ok", key="Unexpected mode")
                 if updated != worker.dex.settings:
                     worker.configure(updated)
+                    notify.configure(updated)
                     market.settings = replace(market.settings, balance_interval=updated.balance_interval)
                     with worker.cycle_lock:
                         if not initialize(worker.routes.values(), stop, log):
@@ -90,11 +99,15 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
                 stage = "Paper balance frame: check SQLite inventory"
                 if worker.frame is None:
                     worker.refresh()
+                notify.emit("ok", key="Paper balance frame")
                 stage = "Quote cycle"
                 with read_budget(30, stop):
                     worker.assess(stop)
+                notify.emit("ok", key="Quote cycle")
+                notify.emit("ok", key="Service failure")
                 delay = updated.interval
             except (ValueError, OSError, RpcError, Unavailable, sqlite3.Error, KeyError, TypeError) as error:
+                notify.emit("error", key=stage.split(":")[0])
                 worker.snapshots.clear()
                 if isinstance(error, sqlite3.Error):
                     stage = "Paper balance frame: check SQLite permissions"
@@ -121,10 +134,14 @@ def main():
             stage = "Service startup: check mode, account, configuration and journal permissions"
             serve(options.config, options.state, stop, ownership=ownership)
     except ReadinessError as error:
+        notify.emit("error", key="Service startup", critical=True)
         # Only fixed messages from account and journal validation reach the console.
         raise SystemExit(str(error)) from None
     except (ValueError, RuntimeError, OSError, ArithmeticError, KeyError, TypeError, sqlite3.Error) as error:
+        notify.emit("error", key="Service failure", critical=True)
         raise SystemExit(diagnostic(stage, error)) from None
+    finally:
+        notify.shutdown()
 
 
 if __name__ == "__main__":

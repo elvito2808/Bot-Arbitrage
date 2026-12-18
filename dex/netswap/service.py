@@ -1,4 +1,5 @@
 """METIS service. One execution mode covers all enabled routes."""
+import notify_events as notify
 from dataclasses import dataclass, replace
 from decimal import Decimal
 import json
@@ -121,26 +122,33 @@ def initialize(routes, stop, log, *, reconnect=False):
             if reconnect and all(dex.validated or dex.invalid for dex in active):
                 for dex in active:
                     dex.disconnected = False
+                notify.emit("ok", key="Metis connection")
                 return True
             for dex in active:
                 try:
                     dex.validate(connected=True)
                     dex.invalid = False
+                    notify.emit("ok", key="Validation " + dex.stable_token)
                 except TransportError:
                     raise
                 except (RpcError, ValueError) as error:
                     dex.invalid = True
+                    notify.emit("error", key="Validation " + dex.stable_token, critical=True)
                     log.error("%s disabled: %s", dex.stable_token, diagnostic("validation", error))
             for dex in active:
                 if dex.validated:
                     try:
                         dex.liquidity()
+                        notify.emit("ok", key="Liquidity " + dex.stable_token)
                     except TransportError:
                         raise
                     except RpcError:
+                        notify.emit("error", key="Liquidity " + dex.stable_token)
                         log.warning("Initial liquidity unavailable for %s", dex.stable_token)
+            notify.emit("ok", key="Metis connection")
             return any(dex.validated for dex in active)
         except (RpcError, OSError) as error:
+            notify.emit("error", key="Metis connection")
             log.warning("%s; retry in %ss", diagnostic("Metis connection", error), delay)
             stop.wait(delay)
             delay = min(delay * 2, 60)
@@ -154,8 +162,10 @@ def monitor_liquidity(routes, stop, interval, log, lock):
                 if dex.validated and dex.liquid is False:
                     try:
                         if dex.liquidity():
+                            notify.emit("ok", key="Liquidity " + dex.stable_token)
                             log.info("Liquidity restored for %s", dex.stable_token)
                     except RpcError as error:
+                        notify.emit("error", key="Liquidity " + dex.stable_token)
                         log.warning("%s", diagnostic("liquidity", error))
 
 
@@ -186,12 +196,14 @@ class BalanceTimer:
                 read()
                 if self.clock() >= due:
                     raise TimeoutError("balance frame expired during read")
+                notify.emit("ok", key="Balance refresh")
                 self.until = due
                 delay = max(0, due - self.clock())
             except (ValueError, RuntimeError, OSError, ArithmeticError, KeyError, TypeError, sqlite3.Error) as error:
                 if not stop.is_set():
                     detail = (f"{stage}: expired balance frame during refresh" if self.clock() >= due
                               else diagnostic(stage, error))
+                    notify.emit("error", key="Balance refresh")
                     log.error("%s; retry in %ss", detail, retry)
                 delay = retry
             if not stop.is_set():
@@ -228,6 +240,7 @@ class MissionWorker(IntegratedMetisWorker):
         # The same mutex covers SQLite commits, reads and frame publication.
         self.frame = None
         inventory = self.ledger.inventory()
+        notify.emit("balance", values=notify.paper(inventory))
         now = self.clock()
         expires = now + self.dex.settings.balance_interval
         frames = {venue: BalanceSnapshot(amounts, now, expires) for venue, amounts in inventory.items()}
@@ -262,7 +275,9 @@ class MissionWorker(IntegratedMetisWorker):
                 quote = dex.quote(frame)
                 if self.clock() < quote.expires:
                     observed[stable] = quote
+                    notify.emit("ok", key="Quote " + stable)
             except RpcError as error:
+                notify.emit("error", key="Quote " + stable)
                 self.logger.warning("%s buy/sell unavailable: %s", stable, diagnostic("route quote", error))
         if not observed:
             self.snapshots = {}
@@ -320,6 +335,7 @@ class MissionWorker(IntegratedMetisWorker):
                         gross_book = price_side(snap.book, snap.metadata, other, dex.settings.amount,
                                                 FeePolicy("quote"), ZERO, self.clock())
                     except Unavailable as error:
+                        notify.emit("error", key=f"Depth {stable} {side}")
                         self.logger.warning("METIS/%s %s exact-size depth unavailable: %s", stable, side, diagnostic("depth or route", error))
                         continue
                     if report is not None:
@@ -336,7 +352,9 @@ class MissionWorker(IntegratedMetisWorker):
                             market_legs[key] = None
                     market = market_legs[key]
                     if market is None:
+                        notify.emit("error", key=f"Depth {stable} {side}")
                         continue
+                    notify.emit("ok", key=f"Depth {stable} {side}")
                     self.logger.debug("Exact-volume KuCoin %s amount=%s gross=%s fee=%s", other, market.target,
                                      market.gross, market.observed_cost)
                     leg = self.dex_leg(stable, snap.dex, side)
@@ -344,6 +362,7 @@ class MissionWorker(IntegratedMetisWorker):
                     if self.clock() >= min(buy.expires, sell.expires):
                         continue
                     result = evaluate(buy, sell, frame[1], dex.settings.profit_threshold, clock=self.clock)
+                    notify.emit("ok", key=f"Pricing {stable} {side}")
                     gross = sell.gross - buy.gross
                     pre_gas = gross - market.observed_cost
                     q = snap.dex
@@ -362,6 +381,11 @@ class MissionWorker(IntegratedMetisWorker):
                                                        sell.gross - sell.observed_cost, result.estimated_profit)
                         if result.funding == "unknown":
                             report.incomplete = True
+                    if report is not None:
+                        notify.opportunity(stable, side, dex.settings.amount, result.estimated_profit,
+                                           "below threshold" if not result.estimated_above_threshold else
+                                           "eligible" if result.funding == "sufficient" else
+                                           f"funding {result.funding}")
                     if result.estimated_above_threshold:
                         if report is not None:
                             report.opportunity(stable, side, result.estimated_profit, dex.settings.profit_threshold)
@@ -377,6 +401,7 @@ class MissionWorker(IntegratedMetisWorker):
                     # An unavailable shared RPC or exchange invalidates the batch.
                     raise
                 except (ValueError, KeyError, TypeError, ArithmeticError, RpcError) as error:
+                    notify.emit("error", key=f"Pricing {stable} {side}")
                     self.logger.warning("METIS/%s %s blocked (%s)", stable, side, diagnostic("depth or route", error))
         return sorted(candidates, key=lambda row: row[0], reverse=True)
 
@@ -410,14 +435,18 @@ class MissionWorker(IntegratedMetisWorker):
                 return
             try:
                 candidates = self.candidates(snapshots, frame, filled, market_legs, None if filled else report)
+                notify.emit("ok", key="Shared market")
             except Unavailable as error:
+                notify.emit("error", key="Shared market")
                 self.logger.warning("Shared market observation unavailable: %s", diagnostic("market", error))
                 return
             for _, stable, side, buy, sell, result in candidates:
                 dex, snap = self.routes[stable], snapshots[stable]
                 try:
                     dex.require_current(snap.dex)
+                    notify.emit("ok", key="Freshness " + stable)
                 except RpcError as error:
+                    notify.emit("error", key="Freshness " + stable)
                     self.logger.warning("Quote discarded: %s", diagnostic("final freshness check", error))
                     continue
                 deadline = min(snap.expires, frame[2], buy.expires, sell.expires)
@@ -426,6 +455,8 @@ class MissionWorker(IntegratedMetisWorker):
                     return (not stop.is_set() and self.clock() < deadline and
                             self.market.current_book(self.symbol, snap.book))
 
+                if notify.drain(stop):
+                    return
                 with self.frame_lock:
                     if self.frame is not frame or not admitted():
                         continue
@@ -438,7 +469,7 @@ class MissionWorker(IntegratedMetisWorker):
                 if status == "filled_dry_run":
                     filled.add(stable)
                     self.refresh()
-                    self.logger.info("Balances updated (Dry-Run inventory)")
+                    self.logger.debug("Balances updated (Dry-Run inventory)")
                     self.timer.request()
                     with self.frame_lock:
                         frame = self.frame

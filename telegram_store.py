@@ -1,0 +1,160 @@
+"""Private notification state. Caller commits each input as a single transaction."""
+from datetime import datetime, timezone
+from decimal import Decimal, localcontext
+import json
+import logging
+import sqlite3
+import time
+import uuid
+
+ASSETS = ("KUCOIN/METIS", "KUCOIN/USDT", "NETSWAP/METIS", "NETSWAP/M.USDT", "NETSWAP/M.USDC")
+FIELDS = ("metis_kucoin", "usdt_kucoin", "metis_netswap", "m.USDT_netswap", "m.USDC_netswap")
+
+
+def timestamp(at):
+    return datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="seconds")
+
+
+def amounts(data):
+    values = tuple(Decimal(data[k]) for k in ASSETS)
+    if any(not x.is_finite() or x < 0 for x in values):
+        raise ValueError
+    return values
+
+
+def report(event, after):
+    fields = dict(mode=event["mode"], status=event["status"],
+                  arbitrage="METIS/m.USDT" if event["pair"] == "METIS" else event["pair"])
+    fields.update(dict.fromkeys((*FIELDS, "metis_price", "total_usdt", "total_metis",
+                                "diff_metis", "diff_usdt", "profit"), "Pending"))
+    with localcontext() as ctx:
+        ctx.prec = 100
+        try:
+            end = amounts(after)
+            fields.update(zip(FIELDS, end))
+            fields.update(total_usdt=end[1]+end[3]+end[4], total_metis=end[0]+end[2])
+            start = amounts(event["before"])
+            price = Decimal(event["price"])
+            if not price.is_finite() or price <= 0 or event["status"] == "UNKNOWN":
+                raise ValueError
+            if event["mode"] == "Normal":
+                expected = list(start)
+                if not event["changes"]:
+                    raise ValueError
+                for asset, delta in event["changes"]:
+                    expected[ASSETS.index(asset)] += Decimal(delta)
+                if tuple(expected) != end:
+                    raise ValueError
+            dm = fields["total_metis"] - (start[0]+start[2])
+            du = fields["total_usdt"] - (start[1]+start[3]+start[4])
+            fields.update(metis_price=price, diff_metis=dm, diff_usdt=du, profit=du+dm*price)
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            pass
+    return "\n".join(f"{k}={v}" for k, v in fields.items()), str(fields["profit"])
+
+
+class Store:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE IF NOT EXISTS queue(id TEXT PRIMARY KEY, rank INTEGER, body TEXT,
+                                             due REAL DEFAULT 0, tries INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS history(category TEXT, line TEXT);
+        """)
+
+    def get(self, key, default=None):
+        row = self.db.execute("SELECT v FROM state WHERE k=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def put(self, key, value):
+        self.db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (key, json.dumps(value)))
+
+    def enqueue(self, rank, body, at=None, identity=None):
+        identity = identity or uuid.uuid4().hex
+        body = f"{timestamp(time.time() if at is None else at)} #{identity}\n{body}"
+        self.db.execute("INSERT OR IGNORE INTO queue(id,rank,body) VALUES(?,?,?)",
+                        (identity, rank, body[:4000]))
+        if self.db.execute("SELECT count(*) FROM queue").fetchone()[0] > 1000:
+            dropped, = self.db.execute("SELECT id FROM queue ORDER BY rank DESC,rowid LIMIT 1").fetchone()
+            self.db.execute("DELETE FROM queue WHERE id=?", (dropped,))
+            logging.warning("Notification dropped id=%s", dropped)
+
+    def log(self, category, line):
+        self.db.execute("INSERT INTO history VALUES(?,?)", (category, line))
+        self.db.execute("""DELETE FROM history WHERE category=? AND rowid NOT IN
+                        (SELECT rowid FROM history WHERE category=? ORDER BY rowid DESC LIMIT 100)""",
+                        (category, category))
+
+    def trade(self, e, after=None):
+        mode = e["mode"]
+        body, profit = report(e, after or e.get("after", {}))
+        key = e["identity"] + "-" + e["status"]
+        if profit != "Pending":
+            key += "-resolved"
+        if self.get(mode+"last_id") == key:
+            return
+        self.put(mode+"last_id", key)
+        self.put(mode+"last_trade", body)
+        self.put(mode+"profit", "Last trade USDT " + profit)
+        self.log("trade_logs", f'{timestamp(e["at"])} {mode} {e["pair"]} {e["status"]} profit={profit}')
+        self.enqueue(0, body, e["at"], key)
+        if mode == "Normal":
+            self.put("pending", e if profit == "Pending" and e.get("changes") else None)
+
+    def ingest(self, e):
+        kind, mode, at = e["kind"], e["mode"], e["at"]
+        if mode != self.get("mode"):
+            self.put("mode", mode)
+        prefix = timestamp(at) + " " + mode + " "
+        if kind == "balance":
+            values = e["values"]
+            self.put(mode+"balance", timestamp(at) + "\n" + "\n".join(
+                f"{name}={values.get(asset, 'Unknown')}" for name, asset in zip(FIELDS, ASSETS)))
+            if mode == "Normal":
+                pending = self.get("pending")
+                if pending and at >= pending["at"]:
+                    self.trade(pending, values)
+                    # A complete conflicting observation cannot be repaired by an
+                    # unrelated later deposit. Incomplete frames may be retried.
+                    if all(k in values for k in ASSETS):
+                        self.put("pending", None)
+                self.put("frame", [at, values])
+        elif kind == "anchor":
+            # Never take an inactive asset from a later (possibly post-trade) frame.
+            self.put("pending", None)
+            stamp, frame = self.get("frame", [0, {}])
+            other = "NETSWAP/M.USDC" if e["pair"] == "METIS" else "NETSWAP/M.USDT"
+            anchor = {}
+            if 0 <= at-stamp <= 60 and all(k in frame for k in ASSETS):
+                anchor = {other: frame[other]}
+            self.put("anchor", [e["identity"], anchor])
+        elif kind == "trade":
+            if mode == "Normal" and e.get("before"):
+                identity, anchor = self.get("anchor", [None, {}])
+                if identity == e["identity"]:
+                    e["before"] = anchor | e["before"]
+            self.trade(e)
+        elif kind in ("error", "ok"):
+            key = mode + " " + e["key"]
+            counts = self.get("errors", {})
+            if kind == "ok" and key not in counts:
+                return
+            count = counts.get(key, 0)
+            if kind == "ok":
+                if count >= 21:
+                    self.enqueue(3, key+" Recovery", at)
+                counts.pop(key, None)
+            else:
+                counts[key] = count = count+1
+                self.log("error_logs", prefix+e["key"]+f" failure {count}")
+                if count % 21 == 0:
+                    self.enqueue(1 if e.get("critical") else 3, f"{key} failures={count}", at)
+            self.put("errors", counts)
+        elif kind == "config":
+            self.put(mode+"config", e["text"])
+        elif kind in ("service", "opportunity"):
+            if kind == "service" and mode == "Normal":
+                self.put("frame", [0, {}])
+            self.log("logs", prefix+e["text"])
+            self.enqueue(2 if kind == "service" else 4, mode+" "+e["text"], at)

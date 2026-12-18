@@ -1,0 +1,13 @@
+[Unit]
+Description=Local METIS public event receiver
+
+[Socket]
+ListenDatagram=/run/metis-events.sock
+SocketUser=root
+SocketGroup=metis-bot
+SocketMode=0620
+PassCredentials=yes
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

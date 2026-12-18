@@ -64,7 +64,7 @@ class MetisCycleLog:
 
     def opportunity(self, stable, side, profit, threshold):
         self.opportunities.add((stable, side))
-        self.logger.info("Arbitrage opportunity detected: Metis_%s, %s Netswap, Profit=%s, Threshold=%s",
+        self.logger.debug("Arbitrage opportunity detected: Metis_%s, %s Netswap, Profit=%s, Threshold=%s",
                          stable, side.capitalize(), profit, threshold)
 
     def skipped(self, stable, side, reason):
