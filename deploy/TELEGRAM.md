@@ -68,7 +68,12 @@ Record results without credentials or personal IDs for separate owner acceptance
 ## Menu and interpretation
 
 - /start and /help list commands. /status reports systemd state with last observed mode.
-  Before the first bot event mode is unknown. A running process does not prove trading readiness.
+  Before the first bot event mode is unknown. Metis and KuCoin each show the UTC
+  time and outcome of the latest observed read. The companion uses existing quote,
+  book and balance reads, including valid cached data. It makes no connectivity probe.
+  Missing evidence, observations at least 60 seconds old, future timestamps, an
+  inactive service or an unverified service invocation give Unknown. A successful
+  read does not prove trading readiness. Readiness is explicitly Unknown.
 - /config shows last reported sizes, enabled routes, intervals and thresholds.
   /balance shows last observations with UTC time. /profit shows the last trade's
   attributed USDT result. /last_trade includes the detailed report. Paper and
@@ -84,7 +89,9 @@ Record results without credentials or personal IDs for separate owner acceptance
   results inspect /status, the existing CLI and the local journal before retrying.
   Never force termination. Existing Dry-Run session initialization still applies.
 - Pending means insufficient evidence. The Normal reference is matched KuCoin gross
-  fill VWAP. Dry-Run uses the simulated KuCoin leg. Missing stablecoin coverage,
+  fill VWAP. If the optional valuation is absent, a validated matched order can
+  supply the price from absolute gross funds divided by filled METIS. Missing or
+  contradictory evidence leaves profit Pending. Dry-Run uses the simulated KuCoin leg. Missing stablecoin coverage,
   missing price, a transfer or a conflicting observation can leave profit Pending.
   For both stablecoins use an existing installation with both routes observed.
   Do not enable a trading route just to get a report.

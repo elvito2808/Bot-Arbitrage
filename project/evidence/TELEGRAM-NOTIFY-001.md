@@ -8,15 +8,38 @@ Implementation e56f02660d5516e16346f63c6d26e94f7c5666c1 verified with git ls-rem
 on feature/telegram-notifications. The PR and chat handoff identify the evidence commit.
 [Owner installation, update, rollback and usage procedure](../../deploy/TELEGRAM.md).
 
+## PR 19 review corrections
+
+[Agent 0 comment 7844870298](https://github.com/elvito2808/Bot-Arbitrage/pull/19#issuecomment-7844870298)
+reviewed ae874fda46c2346305e2031820acb69d9cccfa5e. Correction commit
+fc457739aa98179a7209a56ec92225dd6ac7d36b addresses both findings.
+
+1. The authenticated /status response identifies last observed mode, timestamped
+   systemd state and separate Metis and KuCoin read outcomes. It uses existing
+   observations, which can include a cached book. The chosen freshness limit is
+   60 seconds. Missing, stale, future, inactive or different-invocation evidence
+   yields Unknown. Successful reads do not attest trading readiness. The projection
+   emits no alert and changes no error count, trading setting or service state.
+2. The exact-realized branch can commit a valid trade without paired valuation.
+   The notification now checks the reconciled KuCoin Actual against the trade,
+   action, side, size, opposite swap, USDT fee and signed asset movements. It
+   checks supplied order and valuation evidence for consistency. The reference
+   price is abs(signed cash + USDT fee) / filled METIS. The fee is reversed only
+   to recover gross funds. No price comes from limits, estimates or journal profit.
+   For two fills of 0.25 at 0.80 and 0.75 at 1.20, gross VWAP is 1.10.
+   The independently valued journal result remains 0.190 USDT. The owner report
+   resolves only after balance reconciliation to 0.196 − 0.003 × 1.10 = 0.1927 USDT.
+   Missing or inconsistent evidence remains Pending.
+
 ## Scope and changed files relative to release
 
 | Work | Files and purpose |
 |---|---|
 | W01 | Existing approved mission and release branch retained |
 | W02–04, W08–11 | metis_telegram.py, telegram_store.py and notify_events.py provide HTTPS polling, owner checks, durable delivery, counters, queries, event projection and control |
-| W05–08 | dex/netswap/service.py, dex/netswap/normal.py, trade_execution.py, paper_trading.py, metis_service.py and logging_utils.py integrate existing observations, outcomes and lifecycle |
+| W05–08 | dex/netswap/service.py, dex/netswap/normal.py, trade_execution.py, kucoin/execution.py, paper_trading.py, metis_service.py and logging_utils.py integrate existing observations, outcomes and lifecycle |
 | W12 | deploy/metis-telegram.service, deploy/metis-telegram.socket, deploy/telegram.conf and deploy/49-metis-telegram.rules isolate processes and grant only fixed start |
-| W13 | tests/test_telegram.py adds 21 offline tests |
+| W13 | tests/test_telegram.py adds 29 offline tests including eight review regressions |
 | W14–15 | deploy/TELEGRAM.md and project/evidence/TELEGRAM-NOTIFY-001.md provide operator and review handoff |
 
 ## Verification
@@ -26,7 +49,7 @@ The initial 237-test working tree run then had four failures. An ignored obsolet
 directory affected the removal assertion. Three exact-cycle assertions exposed extra INFO
 lines. Opportunity detection and Dry-Run inventory update detail now use DEBUG.
 No original test was edited. Clean tracked snapshots exclude local caches without
-deleting them. The 237 existing tests passed and the combined run passed 258/258
+deleting them. The 237 existing tests passed and the combined run passed 266/266
 with no failures or skips. Socket and socketpair creation were denied by libseccomp.
 Reproduce on Linux with dependencies installed using the following commands.
 
@@ -56,8 +79,8 @@ Test names refer to tests/test_telegram.py unless otherwise stated.
 | 03 | Pass. Internal dispatch anchor queues no message. silent_dispatch_anchor_and_transfer |
 | 04 | Pass. Terminal outcomes bypass counters. failed_incomplete_and_success_bypass_threshold and existing paired execution cases |
 | 05 | Pass. UNKNOWN, terminal Pending and valid resolution, with restart. normal_mocked_reconciliation and unknown_completion_restart |
-| 06 | Pass. owner_formula checks both sums and signed differences with nonzero METIS residual |
-| 07 | Pass. no_fabricated_profit and silent_dispatch_anchor_and_transfer reject missing, nonfinite and conflicting evidence |
+| 06 | Pass. owner_formula, exact_realized_without_valuation_resolves_owner_profit and exact_kucoin_buy_reverses_fee_once verify both directions |
+| 07 | Pass. exact_missing_fee_stays_pending, contradictory_fill_evidence, no_fabricated_profit and silent_dispatch_anchor_and_transfer reject missing, nonfinite and conflicting evidence |
 | 08 | Pass. Separate mode keys, labeled paper and Normal projections. owner_configuration_and_health_are_read_only |
 | 09 | Pass. independent_consecutive_and_recovery interleaves identities across SQLite reopen |
 | 10 | Pass. Same test checks critical failures 21, 42 and 63 |
@@ -69,11 +92,11 @@ Test names refer to tests/test_telegram.py unless otherwise stated.
 | 16 | Pass with mocked systemd. fixed_start_stop_restart, drain_gate and service_control_fail_closed |
 | 17 | Pass by unit review. Companion requires only its own socket. No trading service dependency |
 | 18 | Pass. Existing execution recovery suite and normal_mocked_reconciliation check submission counts. No journal mutation by Telegram |
-| 19 | Pass. menu_logs_and_no_echo, owner_configuration_and_health_are_read_only and persisted trade reports |
+| 19 | Pass. running_status_persisted_and_read_only, status_stopped_or_restarted, status_missing_stale_and_mode_isolation and status_disconnected_and_failed_read cover status alongside existing menu, log and report tests |
 | 20 | Pass. Fixed commands and projection only. No configuration writer or shell |
 | 21 | Pass offline. safe_log_projection, menu_logs_and_no_echo and transport_no_redirect_or_token_log. Validate host permissions during install |
 | 22 | Pass. confirmation_expiry_replay_restart commits consumption before action. drain_gate checks invocation and expiration |
-| 23 | Pass. 237 existing plus 21 new tests |
+| 23 | Pass. 237 baseline, 21 original notification and 8 review regression tests |
 | 24 | Complete. deploy/TELEGRAM.md includes installation, verification, operation and rollback |
 
 ## Boundaries for owner review
