@@ -1,5 +1,9 @@
 # Bot-Arbitrage — Project Roadmap / نقشه راه
 
+## MM Finance روی Cronos — ادامهٔ M5 پس از دریافت کد مالک — ۲۰۲۶-۱۲-۱۹
+
+روی شاخهٔ `feature/cronos-mmfinance` پس از `55a86aa`، تطبیق CREATE2، نرخ پویای استخر، قیمت ۵۰۰ WCRO در دو جهت، مقایسه با Router، ساخت و شبیه‌سازی بدون امضا و بررسی رسید به `dex/mmfinance/{config.py,abi.json,worker.py,receipt.py}` اضافه شد. نسخهٔ تمیز ۳۲۷ آزمون آفلاین موفق داشت، شامل ۱۴ مورد در `tests/test_mmfinance.py`. مانع بررسی فرمول برطرف شد. آزمون عملیاتی مالک و تطبیق کد مستقر باز است. [شواهد و دستور اجرای فقط‌خواندنی](project/evidence/mmfinance/M5.md)
+
 ## MM Finance روی Cronos — آزمایش M5 — ۲۰۲۶-۱۲-۱۹
 
 شاخهٔ `feature/cronos-mmfinance` از `a900b91` برای ۵۰۰ WCRO در برابر USDC ایجاد شد. تنظیمات و بررسی فقط‌خواندنی مستقل در `dex/mmfinance/{__init__,config,worker}.py` و آزمون‌های مصنوعی در `tests/test_mmfinance.py` قرار دارند. روی نسخهٔ تمیز ۳۱۳ آزمون مبنا و ۳۱۹ آزمون نهایی با منع سوکت موفق شدند. مرحلهٔ ۲ تا دریافت کد تأییدشده و ABI و بررسی مالک باز است. قیمت‌گذاری، معامله و اتصال عملیاتی انجام نشده‌اند. [شواهد، محدودیت‌ها و دستور آزمایش مالک](project/evidence/mmfinance/M5.md)

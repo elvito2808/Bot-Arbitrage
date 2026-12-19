@@ -1,0 +1,19 @@
+{
+  "INIT_CODE_HASH": [[], ["bytes32"]],
+  "WETH": [[], ["address"]],
+  "allowance": [["address", "address"], ["uint256"]],
+  "balanceOf": [["address"], ["uint256"]],
+  "decimals": [[], ["uint8"]],
+  "factory": [[], ["address"]],
+  "getAmountsIn": [["uint256", "address[]"], ["uint256[]"]],
+  "getAmountsOut": [["uint256", "address[]"], ["uint256[]"]],
+  "getPair": [["address", "address"], ["address"]],
+  "getReserves": [[], ["uint112", "uint112", "uint32"]],
+  "stopped": [[], ["bool"]],
+  "swapExactTokensForTokens": [["uint256", "uint256", "address[]", "address", "uint256"], ["uint256[]"]],
+  "swapFee": [[], ["uint32"]],
+  "swapFeeReward": [[], ["address"]],
+  "swapTokensForExactTokens": [["uint256", "uint256", "address[]", "address", "uint256"], ["uint256[]"]],
+  "token0": [[], ["address"]],
+  "token1": [[], ["address"]]
+}

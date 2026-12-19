@@ -1,9 +1,16 @@
-"""Historical candidates for read-only inspection, see project/evidence/mmfinance/M5.md."""
+"""Cronos qualification settings, see project/evidence/mmfinance/M5.md."""
 from dataclasses import dataclass
 
 from config import address
 
+WORKER_ID = "cronos_mmfinance_v2"
 CHAIN_ID = 25
+WCRO = "0x5c7f8a570d578ed84e63fdfa7b1ee72deae1ae23"
+USDC = "0xc21223249ca28397b4b6541dffaecc539bff0c59"
+INIT_HASH = bytes.fromhex("7ae6954210575e79ea2402d23bc6a59c4146a6e6296118aa8b99c747afec8acf")
+VALIDITY = 10
+DEADLINE = 30
+SLIPPAGE_BPS = 1
 RPC_URL = "https://evm.cronos.com"
 ROUTER = "0x145677fc4d9b8f19b5d56d1820c48e0443049a30"
 FACTORY = "0xd590cc180601aecd6eeadd9b7f2b7611519544f4"
@@ -37,8 +44,8 @@ class Pair:
 
 
 PAIR = Pair(
-    "0x5C7F8A570d578ED84E63fdFA7b1eE72dEae1AE23",
-    "0xc21223249CA28397B4B6541dfFaEcC539BfF0c59",
+    WCRO,
+    USDC,
     "0xa68466208F1A3Eb21650320D2520ee8eBA5ba623",
     "WCRO", "USDC", 18, 6, 500 * 10**18,
 )
