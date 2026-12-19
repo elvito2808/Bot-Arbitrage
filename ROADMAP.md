@@ -1,5 +1,9 @@
 # Bot-Arbitrage — Project Roadmap / نقشه راه
 
+## MM Finance روی Cronos — آزمایش M5 — ۲۰۲۶-۱۲-۱۹
+
+شاخهٔ `feature/cronos-mmfinance` از `a900b91` برای ۵۰۰ WCRO در برابر USDC ایجاد شد. تنظیمات و بررسی فقط‌خواندنی مستقل در `dex/mmfinance/{__init__,config,worker}.py` و آزمون‌های مصنوعی در `tests/test_mmfinance.py` قرار دارند. روی نسخهٔ تمیز ۳۱۳ آزمون مبنا و ۳۱۹ آزمون نهایی با منع سوکت موفق شدند. مرحلهٔ ۲ تا دریافت کد تأییدشده و ABI و بررسی مالک باز است. قیمت‌گذاری، معامله و اتصال عملیاتی انجام نشده‌اند. [شواهد، محدودیت‌ها و دستور آزمایش مالک](project/evidence/mmfinance/M5.md)
+
 ## DEX-POLYGON-QUICKSWAP-V2-CORR-001 - 2026-12-18 UTC
 
 On `feature/polygon-quickswap-v2` from `f5ff8266b3d174402e1da181f1f3af855b228277`,
