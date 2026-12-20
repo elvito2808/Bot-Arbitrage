@@ -1,5 +1,9 @@
 # Bot-Arbitrage — Project Roadmap / نقشه راه
 
+## Ubeswap روی Celo — worker آفلاین V2
+
+روی شاخهٔ `feature/celo-ubeswap-v2` از commit مبنای `d785d96ba5eb9b1124d97ef8f7bd165867afece6`، worker مستقل Ubeswap V2 برای CELO و قرارداد قدیمی Moola cUSD اضافه شد. منبع رسمی، Factory و Router را تأیید می‌کند؛ محاسبهٔ آفلاین CREATE2 با استخر اعلام‌شده برابر است. قیمت‌گذاری reserve و مقایسه با Router، ساخت و شبیه‌سازی تراکنش type-2 بدون امضا و بررسی receipt نهایی پیاده‌سازی شده‌اند. آزمون‌های آفلاین نهایی ۳۴۲ مورد موفق‌اند. تطبیق bytecode مستقر، decimals و quote زنده و بررسی مالک هنوز انجام نشده است؛ Normal، signing، ارسال تراکنش و ثبت Production وجود ندارد. [گزارش شواهد و دستور آزمون فقط‌خواندنی مالک](project/evidence/ubeswap/UBESWAP-CELO-V2-001.md)
+
 ## MM Finance روی Cronos — ادامهٔ M5 پس از دریافت کد مالک — ۲۰۲۶-۱۲-۱۹
 
 روی شاخهٔ `feature/cronos-mmfinance` پس از `55a86aa`، تطبیق CREATE2، نرخ پویای استخر، قیمت ۵۰۰ WCRO در دو جهت، مقایسه با Router، ساخت و شبیه‌سازی بدون امضا و بررسی رسید به `dex/mmfinance/{config.py,abi.json,worker.py,receipt.py}` اضافه شد. نسخهٔ تمیز ۳۲۷ آزمون آفلاین موفق داشت، شامل ۱۴ مورد در `tests/test_mmfinance.py`. مانع بررسی فرمول برطرف شد. آزمون عملیاتی مالک و تطبیق کد مستقر باز است. [شواهد و دستور اجرای فقط‌خواندنی](project/evidence/mmfinance/M5.md)
