@@ -307,6 +307,8 @@ class Broker:
     def dispatch(self, message):
         if not isinstance(message,dict):
             raise ValueError("Invalid request")
+        from finance_reader import OPS as FINANCE_OPS, FinanceReader
+        if message.get("action") in FINANCE_OPS:return FinanceReader(self).dispatch(message)
         from telemetry_reader import OPS, Reader
         if message.get("action") in OPS:return Reader(self).dispatch(message)
         from configuration_schema import CONFIG_OPS

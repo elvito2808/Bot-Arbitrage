@@ -52,11 +52,13 @@ class Publisher:
         raw=os.getenv("INVOCATION_ID","")
         self.invocation=raw if HEX32.fullmatch(raw) else None
         self.data=dict(schema_version=1,worker_id=worker,invocation_id=self.invocation,
-                       published_at=time.time(),mode=None,configuration_version=None,quotes=[],health=[],events=[],permissions="unknown")
+                       published_at=time.time(),mode=None,configuration_version=None,quotes=[],health=[],events=[],permissions="unknown",balance=None,balance_history=[],opportunities=[])
         try:
             old=safe_read(self.path,os.geteuid())
             if old["worker_id"]==worker:
                 self.data["events"]=[event(x) for x in old["events"][-MAX_EVENTS:]]
+                from finance_schema import balance_frame,MAX_BALANCE_HISTORY
+                self.data["balance_history"]=[balance_frame(x) for x in old.get("balance_history",[])[-MAX_BALANCE_HISTORY*2:]]
         except Exception:pass
         self.q=queue.Queue(128)
         self.thread=threading.Thread(target=self._run,daemon=True)
@@ -77,6 +79,7 @@ class Publisher:
             row=health(value)
             self.data["health"]=[h for h in self.data["health"] if h["venue"]!=row["venue"]]+[row]
             if row["status"]=="failed":
+                self.data["opportunities"]=[]
                 venue="DEX" if row["venue"]=="RPC" else row["venue"]
                 self.data["quotes"]=[q for q in self.data["quotes"] if q["venue"]!=venue]
         elif kind=="quote":
@@ -87,11 +90,37 @@ class Publisher:
         elif kind=="config":
             mode,version=value
             if mode not in ("Normal","Dry-Run","Read-only") or not HEX64.fullmatch(version):return
-            self.data.update(mode=mode,configuration_version=version,quotes=[])
+            self.data.update(mode=mode,configuration_version=version,quotes=[],balance=None,opportunities=[])
+        elif kind=="balance":
+            from finance_schema import balance_frame,MAX_BALANCE_HISTORY
+            row=balance_frame(value)
+            if row["mode"]!=self.data["mode"]:return
+            self.data["balance"]=row
+            old=self.data["balance_history"]
+            same=[x for x in old if x["mode"]==row["mode"]]
+            # Keep recent samples and changes; unchanged rapid refreshes need not consume retention.
+            if not same or same[-1]["rows"]!=row["rows"] or row["at"]-same[-1]["at"]>=30:
+                same=(same+[row])[-MAX_BALANCE_HISTORY:]
+                other=[x for x in old if x["mode"]!=row["mode"]][-MAX_BALANCE_HISTORY:]
+                self.data["balance_history"]=sorted(same+other,key=lambda x:x["at"])
+        elif kind=="balance_clear":
+            self.data["balance"]=None
+        elif kind=="opportunity":
+            from finance_schema import opportunity
+            row=opportunity(value)
+            self.data["opportunities"]=[x for x in self.data["opportunities"] if (x["route"],x["side"])!=(row["route"],row["side"])]+[row]
+        elif kind=="opportunity_update":
+            from finance_schema import opportunity
+            route,side,decision,funding=value
+            self.data["opportunities"]=[opportunity(x|{"decision":decision,"funding":funding or x["funding"]}) if (x["route"],x["side"])==(route,side) else x for x in self.data["opportunities"]]
+        elif kind=="opportunities_clear":
+            self.data["opportunities"]=[x for x in self.data["opportunities"] if value is not None and x["route"]!=value]
         elif kind=="permissions":
             if value in ("verified","failed"):self.data["permissions"]=value
         elif kind=="clear":
             self.data["quotes"]=[]
+            self.data["opportunities"]=[]
+            self.data["balance"]=None
 
     def _run(self):
         while True:
@@ -103,7 +132,7 @@ class Publisher:
                 except queue.Empty:break
             for kind,value in batch:
                 try:
-                    if kind=="close":stopping=True;self.data["quotes"]=[]
+                    if kind=="close":stopping=True;self.data.update(quotes=[],opportunities=[],balance=None)
                     else:self._apply(kind,value)
                 except Exception:pass
             try:

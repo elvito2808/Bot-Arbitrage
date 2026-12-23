@@ -141,7 +141,7 @@ def create_app(settings=None, *, clock=None, control=None):
 
     @app.get(API + "/health")
     def health():
-        return {"status": "ok", "phase": "F04", "engine_connected": False}
+        return {"status": "ok", "phase": "F05", "engine_connected": False}
 
     @app.post(API + "/auth/login")
     def login(data: Login, request: Request, response: Response):
@@ -333,6 +333,42 @@ def create_app(settings=None, *, clock=None, control=None):
     @app.post(API+"/connections/{worker}/select")
     def connection_select(worker:str,data:ConnectionSelect,request:Request):
         return connection_mutation(worker,request,"connection_select",data.model_dump())
+
+    def finance_response(message):
+        from .finance import validate as validate_finance
+        try:response=validate_finance(message,manager.finance(message))
+        except Exception:response={"result":"unavailable"}
+        return JSONResponse(response,status_code=200 if response["result"]=="success" else 503)
+
+    @app.get(API+"/finance/live")
+    def finance_live(request:Request):
+        require_session(request)
+        return finance_response({"action":"finance_live"})
+
+    @app.get(API+"/finance/balances")
+    def finance_balances(request:Request,mode:Literal["Dry-Run","Normal"],page:int=0):
+        require_session(request)
+        if not 0<=page<=5:raise HTTPException(422,"Invalid history page")
+        return finance_response(dict(action="balance_history",mode=mode,page=page))
+
+    @app.get(API+"/finance/summary")
+    def finance_summary(request:Request,mode:Literal["Dry-Run","Normal"]):
+        require_session(request)
+        return finance_response(dict(action="trade_summary",mode=mode))
+
+    @app.get(API+"/finance/trades")
+    def finance_trades(request:Request,mode:Literal["Dry-Run","Normal"],
+          route:Literal["all","m.USDT","m.USDC"]="all",
+          state:Literal["all","ACTIVE","COMPLETE","FIRST_FAILED","ABORTED","FAILED","INCOMPLETE_FINAL","INCOMPLETE"]="all",
+          before:int|None=None,since:str|None=None,until:str|None=None):
+        require_session(request)
+        from datetime import date
+        try:
+            for d in (since,until):
+                if d is not None and (len(d)!=10 or date.fromisoformat(d).isoformat()!=d):raise ValueError()
+            if since and until and since>until or before is not None and not 1<=before<=2**53-1:raise ValueError()
+        except ValueError:raise HTTPException(422,"Invalid history filter") from None
+        return finance_response(dict(action="trade_history",mode=mode,route=route,state=state,before=before,since=since,until=until))
 
     @app.get(API + "/audit")
     def audit(request: Request):

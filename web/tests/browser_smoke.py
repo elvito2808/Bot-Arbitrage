@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as state:
             page.goto("http://127.0.0.1:8765/")
             page.get_by_label("Password").fill(secret); page.get_by_role("button",name="Sign in").click()
             page.get_by_role("heading",name="Dashboard",exact=True).wait_for()
-            page.get_by_text("NetSwap",exact=True).wait_for()
+            page.get_by_text("NetSwap",exact=True).first.wait_for()
             if os.environ.get("DASHBOARD_TEST_SCREENSHOTS"):
                 page.screenshot(path=str(Path(os.environ["DASHBOARD_TEST_SCREENSHOTS"])/"dashboard-desktop.png"))
             for title in ["Workers","Configuration","Live Prices","Opportunities","Live Logs","Balances","Trade History","Connections","Notifications","System Monitor","Updates & Backup","Security"]:

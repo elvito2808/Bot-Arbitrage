@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import "./style.css";
 import { Configuration } from "./configuration";
 import { LivePanels } from "./live";
+import { FinanceDashboard, Opportunities, Balances, Trades } from "./finance";
 
 const apiRoot = "/api/v1";
 const panels = [
@@ -109,10 +110,7 @@ function WorkersTable({ workers, controls, busy, onAction }: { workers: Worker[]
         <span className="muted">Unavailable</span>}</div></td>}</tr>)}</tbody></table>
   </div>;
 }
-const pending: Record<Exclude<Panel, "dashboard" | "workers" | "configuration" | "security" | "prices" | "logs" | "connections">, { phase: string; description: string; headers: string[] }> = {
-  opportunities: {phase:"F05", description:"No opportunity feed is connected. Missing observations are not zero-profit opportunities.", headers:["Worker", "Direction", "Estimated result", "Decision"]},
-  balances: {phase:"F05", description:"Balance adapters are not connected. Real and paper inventories are unavailable.", headers:["Worker", "Venue", "Asset", "Mode", "Available"]},
-  trades: {phase:"F05", description:"The trade journal is not connected. No trade records have been read.", headers:["Time", "Worker", "Mode", "Direction", "Status", "Result"]},
+const pending: Record<Exclude<Panel, "dashboard" | "workers" | "configuration" | "security" | "prices" | "logs" | "connections" | "opportunities" | "balances" | "trades">, { phase: string; description: string; headers: string[] }> = {
   notifications: {phase:"F06", description:"The Telegram companion is not connected. Test messages are disabled.", headers:["Time", "Event", "Delivery"]},
   system: {phase:"F06", description:"Server telemetry is not connected. Resource usage has not been measured.", headers:["Metric", "Value", "Sample time"]},
   updates: {phase:"F07", description:"Deployment and backup management are not connected. No production changes are possible from this dashboard.", headers:["Operation", "Version", "Status", "Time"]},
@@ -164,6 +162,7 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
     finally {setBusy(false);}
   }, [expire]);
   useEffect(() => {void refresh();}, [refresh]);
+  useEffect(()=>{if(active!=="dashboard")return;const timer=window.setInterval(()=>{void refresh()},15000);return()=>window.clearInterval(timer)},[active,refresh]);
   async function execute() {
     if(!confirmation || operationBusy || !confirmation.worker.revision)return;
     const {worker,action}=confirmation;
@@ -201,7 +200,7 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
           <a className={id===active ? "nav-link selected" : "nav-link"} key={id} href={"/"+id}
             aria-current={id===active ? "page" : undefined} onClick={e => navigate(e,id)}>
             <span className="nav-icon" aria-hidden="true">{icon}</span>{label}</a>)}</div>)}</nav>
-      <div className="sidebar-bottom"><span className="dot" /> Live telemetry · F04</div>
+      <div className="sidebar-bottom"><span className="dot" /> Dashboard data · F05</div>
     </aside>
     <div className="workspace">
       <header className="topbar"><button className="mobile-menu secondary" onClick={()=>setNavOpen(!navOpen)} aria-expanded={navOpen} aria-label="Toggle menu">☰</button>
@@ -214,10 +213,11 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
         {active === "dashboard" && <>
           <div className="metrics"><div className="metric"><span>Registered workers</span><strong>{overview?.workers.length ?? "—"}</strong><small>Configured catalog</small></div>
             <div className="metric"><span>Running workers</span><strong>{overview?.running_count ?? "—"}</strong><small>{overview?.running_count===null || overview?.running_count===undefined?"Incomplete observations":"Observed service state"}</small></div>
-            <div className="metric"><span>Opportunities</span><strong>—</strong><small>Feed unavailable</small></div>
-            <div className="metric"><span>Trade result</span><strong>—</strong><small>Journal unavailable</small></div>
+            <div className="metric"><span>Control link</span><strong>{overview?.control_connected?"Online":"—"}</strong><small>Restricted broker</small></div>
+            <div className="metric"><span>Service observation</span><strong>{overview?.observed_at?new Date(overview.observed_at*1000).toLocaleTimeString():"—"}</strong><small>Catalog status</small></div>
           </div>
           <Section title="Worker status">{overview ? <WorkersTable workers={overview.workers} /> : <p className="muted">Worker catalog unavailable.</p>}</Section>
+          <FinanceDashboard request={request} expire={expire}/>
         </>}
         {active === "workers" && <Section title="Registered workers">
           <div className="notice"><p>NetSwap uses cooperative Safe Stop and Dry-Run only for web Start/Restart. Other workers are read-only; active service status is not trading readiness.</p>
@@ -234,7 +234,10 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
         {active === "security" && <Security session={session} expire={expire} />}
         {active === "configuration" && <Configuration request={request} csrf={session.csrf_token} expire={expire} />}
         {(active==="prices" || active==="logs" || active==="connections") && <LivePanels key={active} panel={active} request={request} csrf={session.csrf_token} expire={expire} />}
-        {active !== "dashboard" && active !== "workers" && active !== "configuration" && active !== "security" && active !== "prices" && active !== "logs" && active !== "connections" && <PendingPanel panel={active} />}
+        {active==="opportunities"&&<Opportunities request={request} expire={expire}/>}
+        {active==="balances"&&<Balances request={request} expire={expire}/>}
+        {active==="trades"&&<Trades request={request} expire={expire}/>}
+        {active !== "dashboard" && active !== "workers" && active !== "configuration" && active !== "security" && active !== "prices" && active !== "logs" && active !== "connections" && active !== "opportunities" && active !== "balances" && active !== "trades" && <PendingPanel panel={active} />}
       </main>
     </div>
   </div>;

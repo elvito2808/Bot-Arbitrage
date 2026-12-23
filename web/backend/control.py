@@ -57,6 +57,9 @@ def validate_status(data, worker):
 
 
 class DisabledControl:
+    def finance(self,message):
+        return {"result":"unavailable"}
+
     def telemetry(self,message):
         return {"result":"unavailable"}
 
@@ -82,6 +85,11 @@ class UnixControl:
             channel.settimeout(timeout)
             channel.sendall(packet(message))
             return receive(channel)
+
+    def finance(self,message):
+        from .finance import validate
+        try:return validate(message,self._exchange(message,20))
+        except (OSError,ValueError,TypeError,KeyError,AttributeError,ArithmeticError):return {"result":"unavailable"}
 
     def telemetry(self,message):
         from .telemetry import validate

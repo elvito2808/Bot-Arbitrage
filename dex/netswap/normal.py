@@ -1,5 +1,6 @@
 """Normal service composition. Single NetSwap mode, live ownership and durable recovery."""
 import notify_events as notify
+import finance_publish as finance
 import telemetry_writer as telemetry
 from dataclasses import replace
 import os
@@ -215,6 +216,7 @@ class NormalWorker:
                 report.finish()
 
     def _tick(self, pending, draining, continue_trade, refresh, report):
+        finance.clear()
         frame = {}
         for name, (worker, controls) in self.routes.items():
             if pending and name not in pending:
@@ -299,13 +301,15 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
 
         def read_balances(*, final=False):
             with lock, read_budget(10 if final else 30, None if final else cancel):
+                finance.clear_balance()
                 balances = notify.observed("KuCoin", market.balances, refresh=True)
                 values = {}
                 for coordinator, controls in worker.routes.values():
                     if (controls.enabled and not coordinator.dex.dex.invalid) or coordinator.pending:
                         snapshot = notify.observed("Metis", coordinator.dex.available)
-                        if notify.enabled():
-                            values.update(snapshot)
+                        values.update(snapshot)
+                finance.real_balance(values,balances,settings.balance_interval,
+                    max((controls.reserve for _,controls in worker.routes.values() if controls.enabled),default=None))
                 if notify.enabled():
                     public = notify.real(values)
                     public.update({"KUCOIN/" + k: str(v.available) for k, v in balances.items()

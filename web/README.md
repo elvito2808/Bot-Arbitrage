@@ -1,4 +1,4 @@
-# Bot-Arbitrage Web Dashboard (F04 live telemetry)
+# Bot-Arbitrage Web Dashboard (F05 finance views)
 
 The dashboard is an independent, single-owner administrative process. F01
 provides authentication, session revocation, basic audit, a compiled React UI
@@ -6,6 +6,7 @@ with 13 routes and a static worker capability catalog. F02 adds opt-in restricte
 socket. The web process never imports trading adapters or directly invokes
 systemctl. F03 adds stopped-only versioned configuration for five fixed scopes.
 F04 adds live price observations, structured worker logs and connection controls.
+F05 adds read-only Dashboard, Opportunities, Balances and Trade History, using the existing NetSwap engine decisions and managed journal records. See [financial data contract](contracts/finance.md).
 Default development mode is disconnected. There is no
 Analytics page and no simulated financial data in the UI.
 

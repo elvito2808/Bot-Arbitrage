@@ -1,6 +1,7 @@
 """METIS service. One execution mode covers all enabled routes."""
 import notify_events as notify
 import telemetry_writer as telemetry
+import finance_publish as finance
 from dataclasses import dataclass, replace
 from decimal import Decimal
 import json
@@ -263,12 +264,15 @@ class MissionWorker(IntegratedMetisWorker):
     def _publish_inventory(self):
         # The same mutex covers SQLite commits, reads and frame publication.
         self.frame = None
+        finance.clear_balance()
         inventory = self.ledger.inventory()
         notify.emit("balance", values=notify.paper(inventory))
         now = self.clock()
         expires = now + self.dex.settings.balance_interval
         frames = {venue: BalanceSnapshot(amounts, now, expires) for venue, amounts in inventory.items()}
         self.frame = set(self.routes), frames, expires
+        finance.balance("Dry-Run",inventory,interval=self.dex.settings.balance_interval,
+                        reserve=max((d.settings.reserve for d in self.routes.values()),default=None))
 
     def refresh(self):
         with self.frame_lock:
@@ -388,6 +392,7 @@ class MissionWorker(IntegratedMetisWorker):
                     if self.clock() >= min(buy.expires, sell.expires):
                         continue
                     result = evaluate(buy, sell, frame[1], dex.settings.profit_threshold, clock=self.clock)
+                    finance.paper(stable,side,buy,sell,result,dex.settings.profit_threshold,self.clock,frame[2])
                     notify.emit("ok", key=f"Pricing {stable} {side}")
                     gross = sell.gross - buy.gross
                     pre_gas = gross - market.observed_cost
@@ -433,11 +438,13 @@ class MissionWorker(IntegratedMetisWorker):
 
     def assess(self, stop):
         with self.cycle_lock:
+            finance.clear()
             report = MetisCycleLog(self.logger, {s: dex.settings.amount for s, dex in self.routes.items()})
             try:
                 self._assess(stop, report)
             except Exception:
                 report.incomplete = True
+                finance.clear()
                 raise
             finally:
                 report.finish()
@@ -464,6 +471,7 @@ class MissionWorker(IntegratedMetisWorker):
                 notify.emit("ok", key="Shared market")
             except Unavailable as error:
                 notify.emit("error", key="Shared market")
+                finance.clear()
                 self.logger.warning("Shared market observation unavailable: %s", diagnostic("market", error))
                 return
             for _, stable, side, buy, sell, result in candidates:
@@ -472,6 +480,7 @@ class MissionWorker(IntegratedMetisWorker):
                     dex.require_current(snap.dex)
                     notify.emit("ok", key="Freshness " + stable)
                 except RpcError as error:
+                    finance.update(stable,side,"expired")
                     notify.emit("error", key="Freshness " + stable)
                     self.logger.warning("Quote discarded: %s", diagnostic("final freshness check", error))
                     continue
@@ -485,15 +494,18 @@ class MissionWorker(IntegratedMetisWorker):
                     return
                 with self.frame_lock:
                     if self.frame is not frame or not admitted():
+                        finance.update(stable,side,"blocked")
                         continue
                     route = "METIS" if stable == "m.USDT" else "METIS/m.USDC"
                     status = self.ledger.trade(route, side, buy, sell, result, dex.settings.profit_threshold,
                                                self.clock, admitted=admitted, allow_reset=False)
+                finance.update(stable,side,status)
                 self.trades.info("Dry-Run METIS/%s %s/%s/%s amount=%s %s costs=%s,%s estimated net USDT=%s",
                                  stable, snap.dex.block_hash, snap.book.exchange_ms, side, buy.target, status,
                                  buy.asset_costs, sell.asset_costs, result.estimated_profit)
                 if status == "filled_dry_run":
                     filled.add(stable)
+                    finance.update(stable,"sell" if side=="buy" else "buy","route_filled","unknown")
                     self.refresh()
                     self.logger.debug("Balances updated (Dry-Run inventory)")
                     self.timer.request()
