@@ -73,7 +73,9 @@ class SetupTests(unittest.TestCase):
         self.assertEqual((self.bot/"credentials").stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.config.stat().st_mode & 0o777, 0o640)
         subprocess.run([sys.executable, "-B", "-c",
-                        "import owner_cli, metis_service, metis_telegram, metis_cli"],
+                        "import owner_cli, metis_service, metis_telegram, metis_cli; "
+                        "import worker_diagnostics, tools.check_quickswap, tools.check_ubeswap; "
+                        "import dex.mmfinance.worker, dex.quickswap.client, dex.ubeswap.client"],
                        cwd=self.root/"opt/metis-bot", check=True)
 
     def test_reinstall_preserves_state_and_secrets(self):
