@@ -1,6 +1,8 @@
 """Synthetic Celo Ubeswap responses; no RPC or wallet access."""
 
+from contextlib import redirect_stdout
 from dataclasses import replace
+from io import StringIO
 from decimal import Decimal
 import unittest
 from unittest.mock import patch
@@ -94,7 +96,11 @@ class UbeswapTest(unittest.TestCase):
         self.dex = c.Ubeswap(self.rpc, clock=lambda: 100)
 
     def test_exact_pool_and_pricing_vector(self):
-        self.assertEqual((c.CHAIN_ID, c.PAIR.pool), (42220, PAIR.pool))
+        self.assertEqual(c.CHAIN_ID, 42220)
+        self.assertEqual(PAIR.base, "0x471ece3750da237f93b8e339c536989b8978a438")
+        self.assertEqual(PAIR.quote, "0x918146359264c492bd6934071c6bd31c854edbc3")
+        self.assertEqual(PAIR.pool, "0xb460f9ae1fea4f77107146c1960bb1c978118816")
+        self.assertEqual((PAIR.base_symbol, PAIR.quote_symbol), ("CELO", "mcUSD"))
         self.assertEqual(c.pair_for(PAIR.base, PAIR.quote), PAIR.pool)
         self.assertEqual(c.atomic(PAIR.amount, 18), AMOUNT)
         quote = self.dex.quote()
@@ -105,6 +111,23 @@ class UbeswapTest(unittest.TestCase):
         )
         self.assertEqual((quote.block, quote.timestamp, quote.expires), (100, 100, 110))
         self.assertIsInstance(c.Ubeswap().rpc, ReadOnlyRpc)
+
+    def test_owner_candidate_reserve_fixture_and_readonly_cli(self):
+        # Rounded owner-reported reserves are a synthetic fixture, not live proof.
+        base, quote = 749_298 * 10**18, 32_555 * 10**18
+        buy, sell = 43_636_303_820_977_591_373, 43_259_431_290_359_125_410
+        self.rpc.calls[(PAIR.pool, "getReserves")] = (base, quote, 99)
+        self.rpc.calls[(ROUTER, "getAmountsIn")] = (buy, AMOUNT)
+        self.rpc.calls[(ROUTER, "getAmountsOut")] = (AMOUNT, sell)
+        from tools import check_ubeswap
+        with patch.object(check_ubeswap, "Ubeswap", return_value=self.dex), redirect_stdout(StringIO()) as output:
+            self.assertEqual(check_ubeswap.main(), 0)
+        message = output.getvalue()
+        for expected in (PAIR.pool, "Liquidity OK", "749298", "32555", "BUY  1000 CELO", "SELL 1000 CELO",
+                         "43.636303820977591373 mcUSD", "43.25943129035912541 mcUSD", "USD parity is not verified"):
+            self.assertIn(expected, message)
+        self.assertTrue(all(call[0] in {"eth_chainId", "eth_getBlockByNumber", "eth_getCode", "eth_call"}
+                            for call in self.rpc.seen))
 
     def test_create2_is_independent_of_token_argument_order(self):
         self.assertEqual(c.pair_for(PAIR.quote, PAIR.base), PAIR.pool)
