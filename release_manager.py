@@ -96,14 +96,18 @@ def fingerprint(path,owner):
     return hashlib.sha256(json.dumps(items,sort_keys=True,separators=(",",":")).encode()).hexdigest()
 
 BUILD_CHECK="""import pathlib,shutil,subprocess,tempfile,sys
-source=pathlib.Path(sys.argv[1])
+source=pathlib.Path(sys.argv[1]).resolve()
+def ignore_output(directory,names):
+ # Only the application's own build output/cache; dependency dist directories
+ # contain executable code (including Vite's CLI) and must remain intact.
+ return set(names)&{'dist','.vite'} if pathlib.Path(directory)==source else ()
 with tempfile.TemporaryDirectory() as d:
  p=pathlib.Path(d)/'frontend'
- shutil.copytree(source,p,symlinks=True,ignore=shutil.ignore_patterns('dist','.vite'))
+ shutil.copytree(source,p,symlinks=True,ignore=ignore_output)
  subprocess.run(['/usr/bin/npm','run','build'],cwd=p,check=True)
  def files(root):
   return {x.relative_to(root).as_posix():x.read_bytes() for x in root.rglob('*') if x.is_file()}
- if files(p/'dist')!=files(source/'dist'):raise SystemExit('Build mismatch')"""
+ if not (p/'dist'/'index.html').is_file() or files(p/'dist')!=files(source/'dist'):raise SystemExit('Build mismatch')"""
 
 def sandbox(command,cwd):
     # Test candidate as a dedicated account; no production credentials, network or root.

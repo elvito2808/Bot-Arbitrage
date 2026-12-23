@@ -2,11 +2,11 @@ from contextlib import nullcontext
 import io,json,os
 from pathlib import Path
 import sqlite3,tarfile,tempfile,unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from maintenance_schema import empty,revision,STEPS,BRANCH
 from maintenance_queue import Queue
 from maintenance_vault import Vault
-from release_manager import Releases,fingerprint,upstream
+from release_manager import Releases,fingerprint,upstream,BUILD_CHECK
 from maintenance_admin import Admin
 from tools.prepare_release import unpack
 SHA_A="a"*40
@@ -123,3 +123,38 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn("https://github.com/elvito2808/Bot-Arbitrage.git",run.call_args.args[0])
         run.return_value=SHA_A+" refs/heads/main"
         with self.assertRaises(ValueError):upstream(run)
+
+
+class FrontendBuildGateTests(unittest.TestCase):
+    def setUp(self):
+        t=tempfile.TemporaryDirectory();self.addCleanup(t.cleanup)
+        self.frontend=Path(t.name)/"frontend"
+        self.output=self.frontend/"dist"
+        self.output.mkdir(parents=True)
+        (self.output/"index.html").write_bytes(b"expected")
+        (self.frontend/".vite").mkdir()
+        self.cli=self.frontend/"node_modules/vite/dist/node/cli.js"
+        self.cli.parent.mkdir(parents=True)
+        self.cli.write_bytes(b"dependency CLI")
+
+    def build(self,content):
+        def run(args,*,cwd,check):
+            self.assertEqual(args,["/usr/bin/npm","run","build"])
+            self.assertTrue(check)
+            self.assertFalse((cwd/"dist").exists())
+            self.assertFalse((cwd/".vite").exists())
+            self.assertEqual((cwd/self.cli.relative_to(self.frontend)).read_bytes(),b"dependency CLI")
+            if content is not None:
+                (cwd/"dist").mkdir()
+                (cwd/"dist/index.html").write_bytes(content)
+        with patch("sys.argv",["build-check",str(self.frontend)]),patch("subprocess.run",side_effect=run):
+            exec(BUILD_CHECK,{})
+        self.assertEqual((self.output/"index.html").read_bytes(),b"expected")
+
+    def test_dependency_dist_survives_copy_and_matching_build_passes(self):
+        self.build(b"expected")
+
+    def test_missing_or_different_build_is_rejected(self):
+        for content in (None,b"unexpected"):
+            with self.subTest(content=content),self.assertRaisesRegex(SystemExit,"Build mismatch"):
+                self.build(content)
