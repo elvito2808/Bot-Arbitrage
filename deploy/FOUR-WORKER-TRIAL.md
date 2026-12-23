@@ -64,7 +64,7 @@ On Ubuntu with Python 3.12 and `libseccomp2`, in a venv with project requirement
 git diff --check 9fbe7b0b70706872e465c87de581d5193b195ba9 HEAD
 ```
 
-The added tests cover CLI dispatch, MMFinance `account=None`, diagnostic failure isolation and installed-module imports. **Agent 0 has not executed this suite or a VPS trial from this chat**; offline tests and all live RPC outputs are pending evidence. Validate code version, startup mode and outputs on the VPS before promoting anything. Never use live trading in this task.
+The added tests cover CLI dispatch, MMFinance `account=None`, diagnostic failure isolation, installed-module imports, independent peer-menu numbering and lazy diagnostics loading. Legacy CLI tests use temporary installation markers instead of reading the host marker. The full offline suite passed locally on Linux/Python 3.12 (350 tests), both with an absent marker and with a simulated installed-host marker; `pip check` reported no broken requirements. The actual Ubuntu VPS rerun and live RPC outputs are still pending evidence. Validate code version, startup mode and outputs on the VPS before promoting anything. Never use live trading in this task.
 
 ## What to report after the trial
 

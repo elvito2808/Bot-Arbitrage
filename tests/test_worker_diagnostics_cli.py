@@ -1,6 +1,7 @@
 """Offline coverage for the read-only, non-Metis diagnostics CLI."""
 from contextlib import redirect_stdout
 from io import StringIO
+from importlib import import_module
 from unittest.mock import patch, Mock
 import unittest
 
@@ -42,24 +43,55 @@ class WorkerDiagnosticsTests(unittest.TestCase):
             imported.assert_called_once()
 
     def test_standalone_cli_exposes_diagnostic_submenu_without_service_commands(self):
-        with patch("metis_cli.Path") as installed, \
+        with patch.object(metis_cli, "INSTALLED_MARKER") as installed, \
                 patch("metis_cli.import_module") as imported, \
                 patch("builtins.input", side_effect=["6", "0"]):
-            installed.return_value.is_file.return_value = False
+            installed.is_file.return_value = False
             metis_cli.menu()
             imported.assert_called_once_with("worker_diagnostics")
             imported.return_value.menu.assert_called_once_with()
 
 
     def test_installed_owner_menu_exposes_diagnostics_without_start(self):
-        import owner_cli
-        with patch("os.geteuid", return_value=0), \
+        with patch.object(metis_cli, "INSTALLED_MARKER") as installed, \
+                patch("os.geteuid", return_value=0), \
                 patch("builtins.input", side_effect=["11", "0"]), \
                 patch("worker_diagnostics.menu") as diagnostic, \
                 patch("owner_cli.action") as service:
-            owner_cli.menu()
+            installed.is_file.return_value = True
+            metis_cli.menu()
             diagnostic.assert_called_once_with()
             service.assert_not_called()
+
+    def test_peer_menu_and_diagnostics_have_distinct_choices(self):
+        peer, diagnostic = Mock(), Mock()
+        entries = {"NetSwap": "dex.netswap.cli", "Fixture": "test_peer"}
+        with patch.object(metis_cli, "INSTALLED_MARKER") as installed, \
+                patch.dict(metis_cli.DEXES, entries, clear=True), \
+                patch.object(metis_cli, "import_module", side_effect={
+                    "test_peer": peer, metis_cli.DIAGNOSTICS: diagnostic
+                }.__getitem__) as imported, \
+                patch("builtins.input", side_effect=["6", "7", "0"]) as prompt:
+            installed.is_file.return_value = False
+            metis_cli.menu()
+        self.assertIn("6. Fixture", prompt.call_args.args[0])
+        self.assertIn("7. Read-only DEX diagnostics", prompt.call_args.args[0])
+        self.assertEqual(imported.call_count, 2)
+        peer.menu.assert_called_once_with()
+        diagnostic.menu.assert_called_once_with()
+        peer.action.assert_not_called()
+
+    def test_installed_status_does_not_load_cross_dex_diagnostics(self):
+        with patch.object(metis_cli, "INSTALLED_MARKER") as installed, \
+                patch("os.geteuid", return_value=0), \
+                patch("builtins.input", side_effect=["5", "0"]), \
+                patch("owner_cli.action") as action, \
+                patch.object(metis_cli, "import_module", wraps=import_module) as imported:
+            installed.is_file.return_value = True
+            metis_cli.menu()
+        action.assert_called_once_with("status")
+        imported.assert_called_once_with("owner_cli")
+
 
 if __name__ == "__main__":
     unittest.main()

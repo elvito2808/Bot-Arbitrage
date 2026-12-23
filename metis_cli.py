@@ -4,21 +4,28 @@ from pathlib import Path
 
 DEXES = {"NetSwap": "dex.netswap.cli"}
 DIAGNOSTICS = "worker_diagnostics"
+INSTALLED_MARKER = Path("/etc/metis-bot/installed")
 ACTIONS = {"1": "start", "2": "stop", "3": "restart", "4": "status"}
 
 
+def diagnostics_menu():
+    """Load the cross-DEX dispatcher only on explicit operator selection."""
+    import_module(DIAGNOSTICS).menu()
+
+
 def menu():
-    if Path('/etc/metis-bot/installed').is_file():
-        return import_module('owner_cli').menu()
+    if INSTALLED_MARKER.is_file():
+        return import_module("owner_cli").menu(diagnostics=diagnostics_menu)
     while True:
         entries = {str(i): item for i, item in enumerate(DEXES.items(), 5)}
+        diagnostic_choice = str(5 + len(entries))
         names = "\n".join(f"{key}. {name}" for key, (name, _) in entries.items())
         choice = input("BOT-ARBITRAGE\n\n1. Start Bot\n2. Stop Bot\n3. Restart Bot\n4. Bot Status"
-                       f"\n\n{names}\n6. Read-only DEX diagnostics\n\n0. Exit\n> ").strip()
+                       f"\n\n{names}\n{diagnostic_choice}. Read-only DEX diagnostics\n\n0. Exit\n> ").strip()
         if choice == "0":
             return
-        if choice == "6":
-            import_module(DIAGNOSTICS).menu()
+        if choice == diagnostic_choice:
+            diagnostics_menu()
             continue
         if choice not in entries and choice not in ACTIONS:
             continue

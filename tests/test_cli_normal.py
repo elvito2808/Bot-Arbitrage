@@ -51,6 +51,7 @@ class OperatorTests(unittest.TestCase):
         self.manifest = self.root / "journals.json"
         self.manifest.write_text(json.dumps(self.paths))
         stack.enter_context(patch.multiple(cli, CONFIG=self.path, STATE=self.root))
+        stack.enter_context(patch.object(metis_cli, "INSTALLED_MARKER", self.root / "installed"))
         stack.enter_context(isolated_lock(self.root))
         self.output = stack.enter_context(redirect_stdout(StringIO()))
         self.active = False
@@ -149,6 +150,8 @@ class OperatorTests(unittest.TestCase):
         peer.menu.assert_called_once()
         visit(["5", "0", "0"])
         self.assertIn("6. Fixture", prompts[0])
+        self.assertIn("7. Read-only DEX diagnostics", prompts[0])
+        self.assertIn("6. Read-only DEX diagnostics", prompts[-1])
         self.assertNotIn("Fixture", prompts[-1])
         self.assertEqual(prompts[2], prompts[-2])
         self.assertIn("5. NetSwap", prompts[-1])
