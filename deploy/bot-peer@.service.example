@@ -1,0 +1,33 @@
+# F02 read-only trial template. Install only reviewed allowlisted instances.
+# Neither enabled nor installed by the existing install.sh.
+[Unit]
+Description=Bot-Arbitrage independent read-only quote service (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bot-peer-%i
+Group=bot-peer-%i
+StateDirectory=bot-peer-%i
+StateDirectoryMode=0700
+WorkingDirectory=/opt/bot-arbitrage-web
+ExecStart=/opt/bot-arbitrage-web/.venv/bin/python -EsB -m peer_worker --worker %i --state /var/lib/bot-peer-%i
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+InaccessiblePaths=-/etc/metis-bot -/etc/metis-telegram -/var/lib/metis-bot -/var/lib/metis-telegram -/run/bot-arbitrage -/run/metis-telegram -/opt/metis-bot
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

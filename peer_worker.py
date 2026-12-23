@@ -1,0 +1,188 @@
+"""Independent read-only quote service; never uses wallet, order or execution locks."""
+from contextlib import contextmanager
+from decimal import Decimal, localcontext
+import argparse
+import fcntl
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+from tempfile import NamedTemporaryFile
+from threading import Event
+import time
+from uuid import uuid4
+
+from network_read import read_budget
+from rpc import ReadOnlyRpc
+
+PEERS = ("cronos_mmfinance_v2", "polygon_quickswap_v2", "celo_ubeswap_v2")
+LOG = logging.getLogger("bot-peer")
+
+
+def atomic_display(value, decimals):
+    with localcontext() as ctx:
+        ctx.prec = max(80, decimals + 40)
+        return format(Decimal(value).scaleb(-decimals), "f")
+
+
+def quote_reader(worker):
+    """Import only selected DEX and call its existing read-only quote logic."""
+    if worker == "cronos_mmfinance_v2":
+        from dex.mmfinance.config import PAIR, RPC_URL
+        from dex.mmfinance.worker import qualify
+        rpc = ReadOnlyRpc(os.getenv("CRONOS_RPC_URL", RPC_URL))
+
+        def read():
+            q = qualify(rpc, pair=PAIR, account=None)
+            # Explicit allowlist; never forward optional calldata/account details.
+            return dict(
+                block=q["height"], block_hash=q["block_hash"], observed_at=q["received_at"],
+                expires_at=q["expires_at"], base=PAIR.base_symbol, quote=PAIR.quote_symbol,
+                base_decimals=q["base_decimals"], quote_decimals=q["quote_decimals"],
+                amount=q["amount"], amount_atomic=q["amount_atomic"],
+                reserve_base_atomic=q["reserve_base"], reserve_quote_atomic=q["reserve_quote"],
+                fee_bps=q["fee_bps"], buy_cost=q["buy_cost"], sell_revenue=q["sell_revenue"],
+                buy_price=q["buy_price"], sell_price=q["sell_price"],
+            )
+        return read
+    if worker == "polygon_quickswap_v2":
+        from dex.quickswap.client import QuickSwap
+        from dex.quickswap.config import PAIR
+        client = QuickSwap()
+        def read():
+            return normalize_v2(client.quote(), "ORBS", "USDC.e",
+                                PAIR.base_decimals, PAIR.quote_decimals)
+        return read
+    if worker == "celo_ubeswap_v2":
+        from dex.ubeswap.client import Ubeswap
+        from dex.ubeswap.config import PAIR
+        client = Ubeswap()
+        def read():
+            q = client.quote()
+            return normalize_v2(q, PAIR.base_symbol, PAIR.quote_symbol,
+                                q.base_decimals, q.quote_decimals)
+        return read
+    raise ValueError("Unknown read-only worker")
+
+
+def normalize_v2(q, base, stable, bd, qd):
+    return dict(block=q.block, block_hash=q.anchor, observed_at=q.timestamp,
+                expires_at=q.expires, base=base, quote=stable,
+                base_decimals=bd, quote_decimals=qd, amount=atomic_display(q.amount, bd),
+                amount_atomic=str(q.amount), reserve_base_atomic=str(q.reserve_base),
+                reserve_quote_atomic=str(q.reserve_quote), fee_bps=30,
+                buy_cost=atomic_display(q.buy, qd), sell_revenue=atomic_display(q.sell, qd),
+                buy_price=str(q.buy_price), sell_price=str(q.sell_price))
+
+
+@contextmanager
+def worker_lock(directory):
+    """A fixed inode in the service's own private state dir, not the trading lock."""
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError("Peer state directory must be private")
+    fd = os.open(directory / "worker.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW |
+                 os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+            raise ValueError("Invalid peer lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def publish(directory, snapshot):
+    """Atomic replacement. Errors propagate rather than silently presenting stale state."""
+    with NamedTemporaryFile("w", dir=directory, delete=False, encoding="utf-8") as temp:
+        path = Path(temp.name)
+        try:
+            json.dump(snapshot, temp, allow_nan=False, separators=(",", ":"))
+            temp.write("\n")
+            temp.flush()
+            os.fsync(temp.fileno())
+            os.replace(path, directory / "snapshot.json")
+            fd = os.open(directory, os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def run(worker, directory, stop, *, read=None, clock=time.time, interval=5, retry=5,
+        budget=15, wait=None):
+    if worker not in PEERS or any(type(v) is not int or not 1 <= v <= 300 for v in (interval, retry, budget)):
+        raise ValueError("Invalid peer worker settings")
+    wait = wait or stop.wait
+    run_id = uuid4().hex
+    invocation = os.getenv("INVOCATION_ID", "")
+    invocation = invocation if re.fullmatch(r"[a-f0-9]{32}", invocation) else None
+    sequence = 0
+
+    def snapshot(status, quote=None, reason=None):
+        nonlocal sequence
+        sequence += 1
+        publish(directory, dict(schema_version=1, worker_id=worker, mode="Read-only",
+            run_id=run_id, invocation_id=invocation, sequence=sequence, published_at=clock(),
+            status=status, quote=quote, reason=reason))
+
+    with worker_lock(directory):
+        snapshot("starting")
+        LOG.info("Peer %s starting (read-only)", worker)
+        try:
+            reader = read
+            while not stop.is_set():
+                try:
+                    if reader is None:
+                        reader = quote_reader(worker)
+                    with read_budget(budget, stop):
+                        q = reader()
+                    if stop.is_set():
+                        break
+                    now = clock()
+                    for value in (q["observed_at"], q["expires_at"]):
+                        if type(value) not in (int, float) or not math.isfinite(value):
+                            raise ValueError("Invalid observation time")
+                    if not q["observed_at"] <= now < q["expires_at"]:
+                        raise ValueError("Expired observation")
+                except Exception:
+                    if stop.is_set():
+                        break
+                    snapshot("unavailable", reason="quote_failed")
+                    LOG.warning("Peer %s quote unavailable", worker)
+                    wait(retry)
+                    continue
+                snapshot("quote", quote=q)
+                LOG.info("Peer %s quote observed at block %s", worker, q["block"])
+                wait(interval)
+        finally:
+            snapshot("stopped")
+            LOG.info("Peer %s stopped", worker)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Independent read-only DEX quote service")
+    parser.add_argument("--worker", choices=PEERS, required=True)
+    parser.add_argument("--state", type=Path, required=True)
+    options = parser.parse_args()
+    if os.geteuid() == 0:
+        parser.exit(1, "Run read-only peer as an unprivileged service account.\n")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    stop = Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    try:
+        run(options.worker, options.state, stop)
+    except Exception:
+        parser.exit(1, "Peer service could not publish or acquire ownership.\n")
+
+
+if __name__ == "__main__":
+    main()
