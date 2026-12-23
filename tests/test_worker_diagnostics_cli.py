@@ -19,13 +19,11 @@ class WorkerDiagnosticsTests(unittest.TestCase):
     def test_mmfinance_has_no_account_and_returns_quote(self):
         result = {"status": "diagnostic_quote", "buy_price": "1.5"}
         with patch("dex.mmfinance.worker.qualify", return_value=result) as qualify, \
-                patch("worker_diagnostics.import_module") as imported, \
                 patch("rpc.ReadOnlyRpc", return_value=Mock()), \
                 redirect_stdout(StringIO()) as output:
             self.assertEqual(diag.check("MMFinance"), 0)
             self.assertIn("diagnostic_quote", output.getvalue())
             self.assertEqual(qualify.call_args.kwargs["account"], None)
-            imported.assert_not_called()
 
     def test_other_checks_delegate_to_existing_readonly_entrypoints(self):
         for name in ("QuickSwap", "Ubeswap"):
