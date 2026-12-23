@@ -167,3 +167,23 @@ def validate_fixed(scope,values):
         else: valid=isinstance(v,str) and HEX.fullmatch(v) is not None
         if not valid: raise ValueError("Invalid fixed configuration")
     return values
+
+
+def net_values(settings):
+    """Normalized actual managed values; shared with applied telemetry."""
+    result={}
+    for f in fields(NETSWAP):
+        k=f["key"]
+        if k.startswith("usdc_") or k.startswith("kucoin_"): continue
+        v=getattr(settings,k)
+        result[k]=format(v,"f") if isinstance(v,Decimal) else v
+    second=settings.usdc
+    result.update(usdc_present=second is not None,
+                  usdc_enabled=second.enabled if second else False,
+                  usdc_amount=format(second.amount,"f") if second else "50",
+                  usdc_profit_threshold=format(second.profit_threshold,"f") if second else "0.15")
+    for k in ("freshness","slippage","receipt_timeout","timeout","ipv4"):
+        v=getattr(settings.kucoin,k)
+        result["kucoin_"+k]=format(v,"f") if isinstance(v,Decimal) else v
+    return validate(NETSWAP,result)
+

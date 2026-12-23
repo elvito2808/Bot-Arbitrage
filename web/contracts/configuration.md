@@ -81,9 +81,8 @@ only fixed scope, action and result, never values.
   not byte-for-byte copies of legacy formatting or ignored fields.
 - Resolved version describes the next explicit start, not a live runtime
   acknowledgement. Peer snapshots now contain configuration_version of
-  the actual effective profile consumed on that invocation for F04. Live
-  NetSwap applied version observation remains unavailable; F04 connects live
-  observations and logs. A missing/config-invalid service is not claimed ready.
+  the actual effective profile consumed on that invocation for F04. F04 now exposes the
+  applied effective version for matching active observations; see telemetry contract. A missing/config-invalid service is not claimed ready.
 - F09 must install the root-owned directories from
   deploy/bot-dashboard-config.conf.example, and both updated root broker and
   peer runtime code. The templates remain uninstalled; DASHBOARD_CONTROL=0

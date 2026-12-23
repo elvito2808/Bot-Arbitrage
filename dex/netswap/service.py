@@ -1,5 +1,6 @@
 """METIS service. One execution mode covers all enabled routes."""
 import notify_events as notify
+import telemetry_writer as telemetry
 from dataclasses import dataclass, replace
 from decimal import Decimal
 import json
@@ -362,6 +363,7 @@ class MissionWorker(IntegratedMetisWorker):
                         notify.emit("error", key=f"Depth {stable} {side}")
                         self.logger.warning("METIS/%s %s exact-size depth unavailable: %s", stable, side, diagnostic("depth or route", error))
                         continue
+                    telemetry.cex_quote(other,dex.settings.amount,gross_book,snap.book)
                     if report is not None:
                         report.market.setdefault(stable, {})[other] = gross_book.gross / dex.settings.amount
                     self.logger.debug("Paper quote METIS/%s %s size=%s DEX buy/sell=%s/%s "

@@ -69,21 +69,8 @@ class Document:
 def public_net(raw):
     from dex.netswap.service import config
     settings,_=config(Document(raw))
-    result={}
-    for f in fields(NETSWAP):
-        k=f["key"]
-        if k.startswith("usdc_") or k.startswith("kucoin_"): continue
-        v=getattr(settings,k)
-        result[k]=format(v,"f") if isinstance(v,Decimal) else v
-    second=settings.usdc
-    result.update(usdc_present=second is not None,
-                  usdc_enabled=second.enabled if second else False,
-                  usdc_amount=format(second.amount,"f") if second else "50",
-                  usdc_profit_threshold=format(second.profit_threshold,"f") if second else "0.15")
-    for k in ("freshness","slippage","receipt_timeout","timeout","ipv4"):
-        v=getattr(settings.kucoin,k)
-        result["kucoin_"+k]=format(v,"f") if isinstance(v,Decimal) else v
-    return validate(NETSWAP,result)
+    from configuration_schema import net_values
+    return net_values(settings)
 
 
 def net_document(values):
@@ -143,6 +130,18 @@ def lifecycle_metadata(worker, *, net_path=NET_PATH, peer_dir=PEER_DIR, owner=0)
         return digest(dict(scope=worker,values=values,effective=resolved)), markets
     except Exception:
         return None,None
+
+
+def applied_identity(worker):
+    """Fingerprint of the effective settings the engine actually consumes."""
+    try:
+        if worker==NETSWAP:
+            values=public_net(read_public(NET_PATH,owner=0))
+        else:
+            from peer_configuration import runtime
+            values=runtime(worker)
+        return identifier(worker,values)
+    except Exception:return None
 
 
 @contextmanager

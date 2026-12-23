@@ -1,5 +1,6 @@
 """Normal service composition. Single NetSwap mode, live ownership and durable recovery."""
 import notify_events as notify
+import telemetry_writer as telemetry
 from dataclasses import replace
 import os
 import re
@@ -261,7 +262,11 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
             try:
                 check_recovery(journal, base.wallet, uid)
                 verify_exchange(uid, credentials)
+                from telemetry_writer import send
+                send("permissions","verified")
             except SetupError as error:
+                from telemetry_writer import send
+                send("permissions","failed")
                 raise ReadinessError(str(error)) from None
     except ReadinessError as error:
         log.error("Normal startup failed: %s", error)
@@ -283,6 +288,9 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
         apply_market_settings(market, settings)
         log.setLevel(settings.log_level)
         worker = NormalWorker(base, market, settings, session, uid, trades, stop, signing_key=key)
+        from telemetry_writer import net_config
+        net_config(settings)
+        telemetry.net_config(settings)
         cancel = Event()
         lock = Lock()
         routes = [coordinator.dex.dex for coordinator, _ in worker.routes.values()]

@@ -169,6 +169,12 @@ class AuthStore:
         with self.connect() as db:
             self._audit(db, f"configuration.{scope}.{action}", result, int(self.clock()))
 
+    def record_connection(self,worker,action,result):
+        from control_protocol import UNITS, RESULTS
+        if worker not in UNITS or action not in ("connection_probe","connection_select") or result not in (*RESULTS,"requested"):raise ValueError("Invalid audit event")
+        with self.connect() as db:
+            self._audit(db,f"connection.{worker}.{action}",result,int(self.clock()))
+
     def audit(self):
         with self.connect() as db:
             return [dict(row) for row in db.execute(

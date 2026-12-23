@@ -27,7 +27,8 @@ def revision(row):
     # A stale UI (or duplicate click after successful restart) cannot mutate
     # a different invocation or change a newly selected mode/boot intent.
     values = [row[key] for key in ("id", "state", "mode", "reboot_intent", "invocation", "actions", "configuration_revision")]
-    return hashlib.sha256(packet(values)).hexdigest()
+    from telemetry_reader import selection_revision
+    return hashlib.sha256(packet(values+[selection_revision(row["id"])] )).hexdigest()
 
 
 def finish(row):
@@ -56,6 +57,10 @@ class Systemd:
         if set(fields) != set(PROPERTIES):
             raise ValueError("Incomplete systemd response")
         return fields
+
+    def probe(self,worker):
+        if worker not in UNITS:raise ValueError("Unknown worker")
+        subprocess.run(["/usr/bin/systemctl","--no-ask-password","--no-pager","start","bot-rpc-probe@"+worker+".service"],check=True,capture_output=True,timeout=30,env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
 
     def command(self, worker, action):
         # NetSwap is deliberately excluded from raw start/stop/restart here.
@@ -302,6 +307,8 @@ class Broker:
     def dispatch(self, message):
         if not isinstance(message,dict):
             raise ValueError("Invalid request")
+        from telemetry_reader import OPS, Reader
+        if message.get("action") in OPS:return Reader(self).dispatch(message)
         from configuration_schema import CONFIG_OPS
         if message.get("action") in CONFIG_OPS:
             from settings_store import SettingsStore

@@ -1,5 +1,6 @@
 """METIS service. Select the launch path from validated NetSwap settings."""
 import notify_events as notify
+import telemetry_writer as telemetry
 import argparse
 import os
 from dataclasses import replace
@@ -63,6 +64,7 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
     ledger = PaperLedger(state / "paper.sqlite3", read_balances(settings_path.with_name("balances.json")),
                          new_session=True)
     worker = MissionWorker(base.dex, base.wallet, market, ledger, trades, log)
+    telemetry.net_config(settings)
     if not initialize(worker.routes.values(), stop, log):
         return
     notify.emit("ok", key="Service startup")
@@ -104,6 +106,7 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
                     worker.configure(updated)
                     notify.configure(updated)
                     apply_market_settings(market, updated)
+                    telemetry.net_config(updated)
                     log.setLevel(updated.log_level)
                     with worker.cycle_lock:
                         if not initialize(worker.routes.values(), stop, log):
@@ -152,7 +155,17 @@ def main():
     try:
         with service_ownership(options.state), execution_ownership() as ownership:
             stage = "Service startup: check mode, account, configuration and journal permissions"
-            serve(options.config, options.state, stop, ownership=ownership)
+            telemetry.start(options.state,"metis_netswap")
+            try:
+                serve(options.config, options.state, stop, ownership=ownership)
+            except ReadinessError:
+                telemetry.log("startup_failed")
+                raise
+            except Exception:
+                telemetry.log("service_failed")
+                raise
+            finally:
+                telemetry.stop()
     except ReadinessError as error:
         notify.emit("error", key="Service startup", critical=True)
         # Only fixed messages from account and journal validation reach the console.
@@ -161,6 +174,7 @@ def main():
         notify.emit("error", key="Service failure", critical=True)
         raise SystemExit(diagnostic(stage, error)) from None
     finally:
+        telemetry.stop()
         notify.shutdown()
 
 

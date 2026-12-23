@@ -17,6 +17,7 @@ from threading import Event
 import time
 from uuid import uuid4
 
+import telemetry_writer as telemetry
 from network_read import read_budget
 from rpc import ReadOnlyRpc
 
@@ -39,7 +40,8 @@ def quote_reader(worker, settings=None):
     if worker == "cronos_mmfinance_v2":
         from dex.mmfinance.config import RPC_URL
         from dex.mmfinance.worker import qualify
-        rpc = ReadOnlyRpc(os.getenv("CRONOS_RPC_URL", RPC_URL), **options)
+        from connection_config import resolve
+        rpc = ReadOnlyRpc(resolve(worker,lambda:os.getenv("CRONOS_RPC_URL", RPC_URL)), **options)
 
         def read():
             q = qualify(rpc, pair=pair, account=None, validity=settings["validity"])
@@ -57,7 +59,8 @@ def quote_reader(worker, settings=None):
     if worker == "polygon_quickswap_v2":
         from dex.quickswap.client import QuickSwap
         from dex.quickswap.config import RPC_URL
-        client = QuickSwap(ReadOnlyRpc(RPC_URL, **options),pair=pair,validity=settings["validity"])
+        from connection_config import resolve
+        client = QuickSwap(ReadOnlyRpc(resolve(worker,lambda:RPC_URL), **options),pair=pair,validity=settings["validity"])
         def read():
             return normalize_v2(client.quote(), settings["base_symbol"], settings["quote_symbol"],
                                 pair.base_decimals, pair.quote_decimals)
@@ -122,7 +125,7 @@ def publish(directory, snapshot):
 
 
 def run(worker, directory, stop, *, read=None, clock=time.time, interval=5, retry=5,
-        budget=15, wait=None, settings=None):
+        budget=15, wait=None, settings=None, publish_telemetry=False):
     if worker not in PEERS or any(type(v) is not int or not 1 <= v <= 300 for v in (interval, retry, budget)):
         raise ValueError("Invalid peer worker settings")
     wait = wait or stop.wait
@@ -134,19 +137,22 @@ def run(worker, directory, stop, *, read=None, clock=time.time, interval=5, retr
                       sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
                       if settings is not None else None)
 
-    def snapshot(status, quote=None, reason=None):
+    def snapshot(status, quote=None, reason=None, latency_ms=None):
         nonlocal sequence
         sequence += 1
         publish(directory, dict(schema_version=1, worker_id=worker, mode="Read-only",
             run_id=run_id, invocation_id=invocation, sequence=sequence, published_at=clock(),
-            status=status, quote=quote, reason=reason, configuration_version=config_version))
+            status=status, quote=quote, reason=reason, configuration_version=config_version, latency_ms=latency_ms))
+        telemetry.log("quote" if status=="quote" else "quote_failed" if reason=="rate_limited" else reason or status, quote.get("block") if quote else None)
 
     with worker_lock(directory):
+        if publish_telemetry:telemetry.start(directory,worker)
         snapshot("starting")
         LOG.info("Peer %s starting (read-only)", worker)
         try:
             reader = read
             while not stop.is_set():
+                started=time.monotonic()
                 try:
                     if settings is not None and not settings["enabled"]:
                         snapshot("unavailable", reason="disabled")
@@ -164,19 +170,20 @@ def run(worker, directory, stop, *, read=None, clock=time.time, interval=5, retr
                             raise ValueError("Invalid observation time")
                     if not q["observed_at"] <= now < q["expires_at"]:
                         raise ValueError("Expired observation")
-                except Exception:
+                except Exception as error:
                     if stop.is_set():
                         break
-                    snapshot("unavailable", reason="quote_failed")
+                    snapshot("unavailable", reason="rate_limited" if str(error).endswith("HTTP 429") else "quote_failed",latency_ms=(time.monotonic()-started)*1000)
                     LOG.warning("Peer %s quote unavailable", worker)
                     wait(retry)
                     continue
-                snapshot("quote", quote=q)
+                snapshot("quote", quote=q,latency_ms=(time.monotonic()-started)*1000)
                 LOG.info("Peer %s quote observed at block %s", worker, q["block"])
                 wait(interval)
         finally:
             snapshot("stopped")
             LOG.info("Peer %s stopped", worker)
+            if publish_telemetry:telemetry.stop()
 
 
 def main():
@@ -195,9 +202,11 @@ def main():
         settings = runtime(options.worker)
         LOG.setLevel(settings["log_level"])
         run(options.worker, options.state, stop, interval=settings["interval"],
-            retry=settings["retry"], budget=settings["budget"], settings=settings)
+            retry=settings["retry"], budget=settings["budget"], settings=settings,publish_telemetry=True)
     except Exception:
         parser.exit(1, "Peer service could not publish or acquire ownership.\n")
+    finally:
+        telemetry.stop()
 
 
 if __name__ == "__main__":

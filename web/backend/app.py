@@ -100,6 +100,17 @@ class WorkerAction(BaseModel):
     expected: str = Field(pattern=r"^[a-f0-9]{64}$", min_length=64, max_length=64)
 
 
+class ConnectionProbe(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+
+
+class ConnectionSelect(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    slot: Literal["primary","backup"]
+    expected: str = Field(pattern=r"^[a-f0-9]{64}$",min_length=64,max_length=64)
+    selection_revision: str = Field(pattern=r"^[a-f0-9]{64}$",min_length=64,max_length=64)
+
+
 def create_app(settings=None, *, clock=None, control=None):
     settings = settings or Settings.from_env()
     args = {} if clock is None else {"clock": clock}
@@ -130,7 +141,7 @@ def create_app(settings=None, *, clock=None, control=None):
 
     @app.get(API + "/health")
     def health():
-        return {"status": "ok", "phase": "F03", "engine_connected": False}
+        return {"status": "ok", "phase": "F04", "engine_connected": False}
 
     @app.post(API + "/auth/login")
     def login(data: Login, request: Request, response: Response):
@@ -275,6 +286,53 @@ def create_app(settings=None, *, clock=None, control=None):
     @app.post(API+"/configuration/{scope}/backup")
     def configuration_backup(scope:str,data:ConfigBackup,request:Request):
         return configuration_mutation(scope,request,"config_backup",data)
+
+    def telemetry(message):
+        try:return manager.telemetry(message)
+        except Exception:return {"result":"unavailable"}
+
+    def live_worker(worker):
+        if worker not in UNITS:raise HTTPException(404,"Unknown worker")
+
+    def live_response(message,mutation=False):
+        worker,action=message["worker"],message["action"]
+        if mutation:
+            try:store.record_connection(worker,action,"requested")
+            except Exception:raise HTTPException(503,"Audit unavailable; operation not sent") from None
+        response=telemetry(message)
+        result=response["result"]
+        if mutation:
+            try:store.record_connection(worker,action,result)
+            except Exception:raise HTTPException(503,"Outcome audit unavailable; refresh status") from None
+        return JSONResponse(response,status_code=200 if result=="success" else 409 if result in ("denied","busy") else 503)
+
+    @app.get(API+"/live/{worker}")
+    def live(worker:str,request:Request):
+        require_session(request)
+        live_worker(worker)
+        return live_response(dict(action="live_get",worker=worker))
+
+    @app.get(API+"/logs/{worker}")
+    def live_logs(worker:str,request:Request,page:int=0):
+        require_session(request)
+        live_worker(worker)
+        if not 0<=page<=3:raise HTTPException(422,"Invalid history page")
+        return live_response(dict(action="live_logs",worker=worker,page=page))
+
+    def connection_mutation(worker,request,action,values):
+        require_csrf(request)
+        live_worker(worker)
+        if request.headers.get("content-type","").split(";")[0].strip().lower()!="application/json":
+            raise HTTPException(415,"JSON required")
+        return live_response(dict(action=action,worker=worker,**values),mutation=True)
+
+    @app.post(API+"/connections/{worker}/probe")
+    def connection_probe(worker:str,data:ConnectionProbe,request:Request):
+        return connection_mutation(worker,request,"connection_probe",data.model_dump())
+
+    @app.post(API+"/connections/{worker}/select")
+    def connection_select(worker:str,data:ConnectionSelect,request:Request):
+        return connection_mutation(worker,request,"connection_select",data.model_dump())
 
     @app.get(API + "/audit")
     def audit(request: Request):

@@ -206,6 +206,17 @@ def poll(token, user, chat):
     store = Store(DATABASE)
     menu = [{"command": name, "description": name.replace("_", " ").capitalize()} for name in COMMANDS]
     configured = False
+    def report(ok,started,reason):
+        try:
+            from telemetry_writer import atomic
+            from telemetry_schema import observation, HEX32
+            invocation=os.getenv("INVOCATION_ID","")
+            if HEX32.fullmatch(invocation):
+                atomic(REQUEST.parent/"dashboard-health.json",
+                       dict(invocation=invocation,health=observation("Telegram","success" if ok else "failed",
+                           time.time(),latency_ms=(time.monotonic()-started)*1000,
+                           reason=reason,source="telegram_poll")))
+        except Exception:pass
     while True:
         try:
             if not configured:
@@ -215,8 +226,14 @@ def poll(token, user, chat):
                 except Exception:
                     # An owner who has never started the bot may have no chat yet.
                     pass
-            updates = api(token, "getUpdates", offset=store.get("offset", 0), timeout=25,
-                          allowed_updates=["message"])
+            started=time.monotonic()
+            try:
+                updates = api(token, "getUpdates", offset=store.get("offset", 0), timeout=25,
+                              allowed_updates=["message"])
+            except Exception as error:
+                report(False,started,"rate_limited" if isinstance(error,Retry) and error.args and error.args[0]>0 else "read_failed")
+                raise
+            report(True,started,"read_ok")
             for update in updates:
                 with store.db:
                     action = command(store, update, user, chat, time.time())

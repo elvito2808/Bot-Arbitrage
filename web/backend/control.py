@@ -57,6 +57,9 @@ def validate_status(data, worker):
 
 
 class DisabledControl:
+    def telemetry(self,message):
+        return {"result":"unavailable"}
+
     def configuration(self, message):
         from .configuration import unavailable
         return unavailable()
@@ -79,6 +82,11 @@ class UnixControl:
             channel.settimeout(timeout)
             channel.sendall(packet(message))
             return receive(channel)
+
+    def telemetry(self,message):
+        from .telemetry import validate
+        try:return validate(message,self._exchange(message,40))
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):return {"result":"unavailable"}
 
     def configuration(self,message):
         from .configuration import validate_response, unavailable

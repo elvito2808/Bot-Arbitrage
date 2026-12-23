@@ -1,10 +1,11 @@
-# Bot-Arbitrage Web Dashboard (F03 configuration)
+# Bot-Arbitrage Web Dashboard (F04 live telemetry)
 
 The dashboard is an independent, single-owner administrative process. F01
 provides authentication, session revocation, basic audit, a compiled React UI
 with 13 routes and a static worker capability catalog. F02 adds opt-in restricted worker lifecycle control through a local Unix
 socket. The web process never imports trading adapters or directly invokes
 systemctl. F03 adds stopped-only versioned configuration for five fixed scopes.
+F04 adds live price observations, structured worker logs and connection controls.
 Default development mode is disconnected. There is no
 Analytics page and no simulated financial data in the UI.
 
@@ -69,10 +70,10 @@ requires no live RPC or exchange.
   dashboard publicly.
 - Start/Restart of NetSwap from the web requires Dry-Run; Stop is cooperative
   even for a running Normal instance. Normal selection/start remains local CLI.
-  Service state is not trading readiness. Quotes are not yet integrated into
-  the web UI; balances, trades, connections and updates are pending.
+  Service state is not trading readiness. Live observations are integrated; balances, trades and updates are pending.
 - All pages are accessible after owner authentication; Dashboard, Workers,
-  Configuration and Security are connected to the restricted APIs.
+  Configuration, Live Prices, Live Logs, Connections and Security are connected to the restricted APIs.
+  See [telemetry contract](contracts/telemetry.md) for limitations and F09 probe/backup provisioning.
 - F03 configuration is typed, backed up before each save/restore, and
   guarded by the lifecycle locks and stopped/reconciled state. A separate
   root-owned config directory template must be installed during F09; no

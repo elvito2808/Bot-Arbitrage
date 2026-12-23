@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
 import { Configuration } from "./configuration";
+import { LivePanels } from "./live";
 
 const apiRoot = "/api/v1";
 const panels = [
@@ -108,13 +109,10 @@ function WorkersTable({ workers, controls, busy, onAction }: { workers: Worker[]
         <span className="muted">Unavailable</span>}</div></td>}</tr>)}</tbody></table>
   </div>;
 }
-const pending: Record<Exclude<Panel, "dashboard" | "workers" | "configuration" | "security">, { phase: string; description: string; headers: string[] }> = {
-  prices: {phase:"F04", description:"Quote streaming is not connected. No live prices have been received.", headers:["Worker", "Market", "Buy", "Sell", "Observed at"]},
+const pending: Record<Exclude<Panel, "dashboard" | "workers" | "configuration" | "security" | "prices" | "logs" | "connections">, { phase: string; description: string; headers: string[] }> = {
   opportunities: {phase:"F05", description:"No opportunity feed is connected. Missing observations are not zero-profit opportunities.", headers:["Worker", "Direction", "Estimated result", "Decision"]},
-  logs: {phase:"F04", description:"The log reader is not connected. No worker logs have been retrieved.", headers:["Time", "Worker", "Level", "Message"]},
   balances: {phase:"F05", description:"Balance adapters are not connected. Real and paper inventories are unavailable.", headers:["Worker", "Venue", "Asset", "Mode", "Available"]},
   trades: {phase:"F05", description:"The trade journal is not connected. No trade records have been read.", headers:["Time", "Worker", "Mode", "Direction", "Status", "Result"]},
-  connections: {phase:"F04", description:"Connection diagnostics are not connected. No RPC, exchange or Telegram probe has run.", headers:["Connection", "Worker", "Status", "Latency"]},
   notifications: {phase:"F06", description:"The Telegram companion is not connected. Test messages are disabled.", headers:["Time", "Event", "Delivery"]},
   system: {phase:"F06", description:"Server telemetry is not connected. Resource usage has not been measured.", headers:["Metric", "Value", "Sample time"]},
   updates: {phase:"F07", description:"Deployment and backup management are not connected. No production changes are possible from this dashboard.", headers:["Operation", "Version", "Status", "Time"]},
@@ -203,7 +201,7 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
           <a className={id===active ? "nav-link selected" : "nav-link"} key={id} href={"/"+id}
             aria-current={id===active ? "page" : undefined} onClick={e => navigate(e,id)}>
             <span className="nav-icon" aria-hidden="true">{icon}</span>{label}</a>)}</div>)}</nav>
-      <div className="sidebar-bottom"><span className="dot" /> Configuration · F03</div>
+      <div className="sidebar-bottom"><span className="dot" /> Live telemetry · F04</div>
     </aside>
     <div className="workspace">
       <header className="topbar"><button className="mobile-menu secondary" onClick={()=>setNavOpen(!navOpen)} aria-expanded={navOpen} aria-label="Toggle menu">☰</button>
@@ -235,7 +233,8 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
             onAction={(worker,action)=>setConfirmation({worker,action})}/> : <p className="muted">Worker catalog unavailable.</p>}</Section>}
         {active === "security" && <Security session={session} expire={expire} />}
         {active === "configuration" && <Configuration request={request} csrf={session.csrf_token} expire={expire} />}
-        {active !== "dashboard" && active !== "workers" && active !== "configuration" && active !== "security" && <PendingPanel panel={active} />}
+        {(active==="prices" || active==="logs" || active==="connections") && <LivePanels key={active} panel={active} request={request} csrf={session.csrf_token} expire={expire} />}
+        {active !== "dashboard" && active !== "workers" && active !== "configuration" && active !== "security" && active !== "prices" && active !== "logs" && active !== "connections" && <PendingPanel panel={active} />}
       </main>
     </div>
   </div>;

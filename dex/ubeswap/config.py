@@ -47,4 +47,5 @@ PAIR = Pair(
 
 
 def celo_endpoint():
-    return rpc_endpoint("celo", RPC_URL)
+    from connection_config import resolve
+    return resolve("celo_ubeswap_v2",lambda:rpc_endpoint("celo", RPC_URL))
