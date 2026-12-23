@@ -75,3 +75,35 @@ td small {margin-top:4px;}
 .state-failed .dot { background:#f27882; }
 .confirm-box { background:#1b2935; border:1px solid #53667c; border-radius:8px; padding:16px; margin-bottom:16px; display:grid; gap:12px; }
 .confirm-box h2 { margin:0; }
+
+/* F03: scope navigation, grouped operational forms and reviewable versions. */
+.config-layout {display:grid;grid-template-columns: minmax(160px,210px) minmax(0,1fr);gap:18px;align-items:start}
+.config-scopes {display:flex;flex-direction:column;gap:7px;min-width:0}
+.config-scope {text-align:left;padding:13px 15px;border:1px solid #293745;border-radius:10px;background:#131c26;color:#e6edf5}
+.config-scope small {display:block;color:#93a2b3;margin-top:3px}
+.config-selected {border-color:#39cda3;background:#152b29}
+.config-body {min-width:0;display:grid;gap:16px}
+.config-header {display:flex;justify-content:space-between;align-items:flex-start;gap:14px;margin-bottom:16px}
+.config-header h2 {margin-bottom:6px}
+.config-header .secondary {flex-shrink:0}
+.config-meta {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:12px;border:1px solid #293847;border-radius:9px;margin:12px 0}
+.config-meta span,.config-meta strong,.config-meta code {display:block;overflow-wrap:anywhere}
+.config-meta span {font-size:12px;margin-bottom:4px}
+.config-meta .good {color:#58d4ad}
+.config-help {margin:12px 0;font-size:13px}
+.config-fieldset {border:1px solid #2c3948;border-radius:10px;padding:14px;margin:14px 0;min-width:0}
+.config-fieldset legend {padding:0 6px;font-weight:650;color:#d4e4ec}
+.config-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.config-field {min-width:0;display:flex;flex-direction:column;gap:6px}
+.config-field label {display:block;line-height:1.4}
+.config-field select {padding:12px;border-radius:8px;color:#e6edf5;background:#0e151d;border:1px solid #374758;width:100%;font:inherit}
+.config-field input:disabled,.config-field select:disabled {opacity:.68}
+.config-field small {overflow-wrap:anywhere}
+.config-field .inherit-check {display:flex;flex-direction:row;align-items:center;font-size:12px;gap:6px}
+.inherit-check input {width:15px;height:15px;accent-color:#36cfa4}
+.config-actions {display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}
+.config-modal-backdrop {position:fixed;inset:0;display:grid;place-items:center;background:#05080dcc;z-index:100;padding:16px}
+.config-modal {width:min(720px,100%);max-height:90vh;overflow-y:auto;min-width:0;box-shadow:0 12px 55px #0008}
+.config-section .details dd {overflow-wrap:anywhere}
+@media(max-width:980px){.config-layout{grid-template-columns:minmax(0,1fr)}.config-scopes{flex-direction:row;overflow-x:auto}.config-scope{min-width:145px}}
+@media(max-width:540px){.config-grid,.config-meta{grid-template-columns:minmax(0,1fr)}.config-header{flex-wrap:wrap}.config-section{min-width:0}.config-actions button{width:100%}}

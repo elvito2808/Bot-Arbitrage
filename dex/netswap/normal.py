@@ -245,7 +245,7 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
     from logging_utils import worker_logging
     if settings.mode != "Normal" or ownership() is not True:
         raise ReadinessError("Normal requires a running service with the shared lock")
-    log, trades = worker_logging("METIS", state / "logs", chain_id=CHAIN_ID)
+    log, trades = worker_logging("METIS", state / "logs", level=settings.log_level, chain_id=CHAIN_ID)
     try:
         base = build_worker(log)
     except (ValueError, OSError, TypeError):
@@ -279,7 +279,9 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
     session = ExecutionSession(journal, ownership, current_mode)
     while not stop.is_set():
         timer = BalanceTimer()
-        market.settings = replace(market.settings, freshness=10, balance_interval=settings.balance_interval)
+        from dex.netswap.service import apply_market_settings
+        apply_market_settings(market, settings)
+        log.setLevel(settings.log_level)
         worker = NormalWorker(base, market, settings, session, uid, trades, stop, signing_key=key)
         cancel = Event()
         lock = Lock()

@@ -54,4 +54,5 @@ def receive(sock):
 def unknown(worker, reason="broker_disconnected"):
     return {"id": worker, "state": "unknown", "mode": None, "observed_at": None,
             "pid": None, "uptime_seconds": None, "reboot_intent": None,
-            "actions": [], "reason": reason, "invocation": None}
+            "actions": [], "reason": reason, "invocation": None,
+            "configuration_revision": None, "configured_markets": None}

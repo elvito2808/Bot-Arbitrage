@@ -172,7 +172,7 @@ def simulate(rpc, block, account, token, required, method, data, expected, gas_p
                 unsigned=dict(tx, chainId=hex(CHAIN_ID), nonce=hex(nonce), gas=hex(gas)))
 
 
-def qualify(rpc, pair=PAIR, *, account=None, clock=time):
+def qualify(rpc, pair=PAIR, *, account=None, clock=time, validity=VALIDITY):
     """One block, two mutually exclusive alternatives. No signing or broadcast."""
     if account is not None:
         account = address(account)
@@ -181,7 +181,9 @@ def qualify(rpc, pair=PAIR, *, account=None, clock=time):
     observed = inspect_pool(rpc, pair, clock=clock)
     block = hex(observed["height"])
     start = clock()
-    expires = min(start, observed["block_time"]) + VALIDITY
+    if type(validity) is not int or not 1 <= validity <= 60:
+        raise ValueError("Invalid quote validity")
+    expires = min(start, observed["block_time"]) + validity
     deadline = int(start) + DEADLINE
 
     def check_time():

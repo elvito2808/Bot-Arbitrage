@@ -14,7 +14,7 @@ from config import address
 from rpc import ReadOnlyRpc, RpcError, quantity, rpc_reads
 from .config import (
     CHAIN_ID, DEADLINE, FACTORY, INIT_HASH, PAIR, PRAGUE_BLOCK, ROUTER, RPC_URL,
-    SLIPPAGE_BPS, VALIDITY, WORKER_ID,
+    SLIPPAGE_BPS, VALIDITY, WORKER_ID, Pair,
 )
 
 WEB3 = Web3()
@@ -31,7 +31,7 @@ SWAP = ABI["swapTokensForExactTokens"][0]
 def calldata(method, *args, target=None):
     name, _ = FUNCTIONS[method]
     if method == "factory":
-        name = "pair" if target == PAIR.pool else "router"
+        name = "router" if target == ROUTER else "pair"
     values = [Web3.to_checksum_address(v) if t == "address" else
               list(map(Web3.to_checksum_address, v)) if t == "address[]" else v
               for t, v in zip(ABI[method][0], args, strict=True)]
@@ -98,7 +98,10 @@ def minimum_gas(data, block):
 class QuickSwap:
     worker_id = WORKER_ID
 
-    def __init__(self, rpc=None, *, clock=time):
+    def __init__(self, rpc=None, *, pair=PAIR, validity=VALIDITY, clock=time):
+        if not isinstance(pair, Pair) or type(validity) is not int or not 1 <= validity <= 60:
+            raise ValueError("Invalid QuickSwap configuration")
+        self.pair, self.validity = pair, validity
         self.rpc = ReadOnlyRpc(RPC_URL) if rpc is None else rpc
         self.clock = clock
 
@@ -129,7 +132,7 @@ class QuickSwap:
 
     def validate(self, block):
         """Check the selected deployment relationships and read its ordered reserves."""
-        p = PAIR
+        p = self.pair
         first, second = sorted((p.base, p.quote))
         targets = (ROUTER, FACTORY, p.pool, p.base, p.quote)
         codes = rpc_reads(self.rpc, (("eth_getCode", t, block) for t in targets))
@@ -148,14 +151,14 @@ class QuickSwap:
         return (a, b) if first == p.base else (b, a)
 
     def quote(self):
-        p = PAIR
+        p = self.pair
         if pair_for(p.base, p.quote) != p.pool:
             raise RpcError("CREATE2 pool mismatch")
         head = self.connect()
         block = head["number"]
         number = quantity(block)
         stamp = int(self.clock())
-        if not 0 <= stamp - quantity(head.get("timestamp")) < VALIDITY:
+        if not 0 <= stamp - quantity(head.get("timestamp")) < self.validity:
             raise RpcError("invalid or stale head")
         base, quote = self.validate(block)
         buy, sell = prices(base, quote, p.amount)
@@ -166,7 +169,7 @@ class QuickSwap:
         if paths != ((buy, p.amount), (p.amount, sell)):
             raise RpcError("Router price mismatch")
         unit = Decimal(10**p.base_decimals) / (p.amount * 10**p.quote_decimals)
-        q = Quote(number, head["hash"], stamp, stamp + VALIDITY, p.amount,
+        q = Quote(number, head["hash"], stamp, stamp + self.validity, p.amount,
                   buy, sell, buy * unit, sell * unit, base, quote)
         self._check(q)
         return q
@@ -183,12 +186,12 @@ class QuickSwap:
         deadline = q.timestamp + ttl
         if side == "BUY":
             method = "swapTokensForExactTokens"
-            path = [PAIR.quote, PAIR.base]
+            path = [self.pair.quote, self.pair.base]
             limit = required = q.buy * (10000 + bps) // 10000
             expected = (q.buy, q.amount)
         else:
             method = "swapExactTokensForTokens"
-            path = [PAIR.base, PAIR.quote]
+            path = [self.pair.base, self.pair.quote]
             limit = (q.sell * (10000 - bps) + 9999) // 10000
             required = q.amount
             expected = (q.amount, q.sell)

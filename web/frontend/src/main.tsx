@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
+import { Configuration } from "./configuration";
 
 const apiRoot = "/api/v1";
 const panels = [
@@ -24,7 +25,7 @@ type Action = "start" | "stop" | "restart" | "enable_boot" | "disable_boot" | "s
 type Worker = { id: string; name: string; network: string; chain_id: number; markets: string[]; baseline: string;
   state: string; mode: string | null; controls_available: boolean; observed_at: number | null; reason: string;
   pid: number | null; uptime_seconds: number | null; reboot_intent: boolean | null; actions: Action[];
-  revision: string | null; invocation: string | null };
+  revision: string | null; invocation: string | null; configuration_revision:string|null; configured_markets:string[]|null };
 type Overview = { workers: Worker[]; running_count: number | null; balances: unknown; trades: unknown;
   opportunities: unknown; observed_at: number | null; engine_connected: boolean; control_connected: boolean };
 type Audit = { id: number; at: number; event: string; result: string };
@@ -94,7 +95,7 @@ function WorkersTable({ workers, controls, busy, onAction }: { workers: Worker[]
   onAction?: (w: Worker, action: Action) => void }) {
   return <div className="overflow-x-auto"><table><thead><tr><th>Worker / network</th><th>Market</th><th>Configured mode / type</th><th>Status</th><th>PID / uptime</th><th>Reboot intent</th>{controls && <th>Actions</th>}</tr></thead>
     <tbody>{workers.map(w => <tr key={w.id}><td><strong>{w.name}</strong><small className="block muted">{w.network} · {w.chain_id}</small></td>
-      <td>{w.markets.map(m => <div key={m}>{m}</div>)}</td>
+      <td>{w.markets.map(m => <div key={m}>{m}</div>)}{w.configuration_revision===null&&<small className="block muted">Catalog market</small>}</td>
       <td>{w.mode ?? (w.baseline === "managed" ? "Managed · unknown" : "Read-only · unknown")}</td>
       <td><span className={"state " + (w.state==="active"?"state-active":w.state==="failed"?"state-failed":"")}><span className="dot" aria-hidden="true"/>{w.state === "unknown" ? "Not observed" : w.state}</span>
         <small className="block muted">{w.observed_at===null?"No observation":time(w.observed_at)}</small>
@@ -107,8 +108,7 @@ function WorkersTable({ workers, controls, busy, onAction }: { workers: Worker[]
         <span className="muted">Unavailable</span>}</div></td>}</tr>)}</tbody></table>
   </div>;
 }
-const pending: Record<Exclude<Panel, "dashboard" | "workers" | "security">, { phase: string; description: string; headers: string[] }> = {
-  configuration: {phase:"F03", description:"Configuration adapters are not connected. No settings have been loaded or changed.", headers:["Setting", "Effective value", "Source", "Applies"]},
+const pending: Record<Exclude<Panel, "dashboard" | "workers" | "configuration" | "security">, { phase: string; description: string; headers: string[] }> = {
   prices: {phase:"F04", description:"Quote streaming is not connected. No live prices have been received.", headers:["Worker", "Market", "Buy", "Sell", "Observed at"]},
   opportunities: {phase:"F05", description:"No opportunity feed is connected. Missing observations are not zero-profit opportunities.", headers:["Worker", "Direction", "Estimated result", "Decision"]},
   logs: {phase:"F04", description:"The log reader is not connected. No worker logs have been retrieved.", headers:["Time", "Worker", "Level", "Message"]},
@@ -203,7 +203,7 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
           <a className={id===active ? "nav-link selected" : "nav-link"} key={id} href={"/"+id}
             aria-current={id===active ? "page" : undefined} onClick={e => navigate(e,id)}>
             <span className="nav-icon" aria-hidden="true">{icon}</span>{label}</a>)}</div>)}</nav>
-      <div className="sidebar-bottom"><span className="dot" /> Worker control · F02</div>
+      <div className="sidebar-bottom"><span className="dot" /> Configuration · F03</div>
     </aside>
     <div className="workspace">
       <header className="topbar"><button className="mobile-menu secondary" onClick={()=>setNavOpen(!navOpen)} aria-expanded={navOpen} aria-label="Toggle menu">☰</button>
@@ -234,7 +234,8 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
           {overview ? <WorkersTable workers={overview.workers} controls busy={busy || operationBusy || !!confirmation}
             onAction={(worker,action)=>setConfirmation({worker,action})}/> : <p className="muted">Worker catalog unavailable.</p>}</Section>}
         {active === "security" && <Security session={session} expire={expire} />}
-        {active !== "dashboard" && active !== "workers" && active !== "security" && <PendingPanel panel={active} />}
+        {active === "configuration" && <Configuration request={request} csrf={session.csrf_token} expire={expire} />}
+        {active !== "dashboard" && active !== "workers" && active !== "configuration" && active !== "security" && <PendingPanel panel={active} />}
       </main>
     </div>
   </div>;

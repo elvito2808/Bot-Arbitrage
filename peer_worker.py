@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from decimal import Decimal, localcontext
 import argparse
 import fcntl
+import hashlib
 import json
 import logging
 import math
@@ -29,19 +30,23 @@ def atomic_display(value, decimals):
         return format(Decimal(value).scaleb(-decimals), "f")
 
 
-def quote_reader(worker):
-    """Import only selected DEX and call its existing read-only quote logic."""
+def quote_reader(worker, settings=None):
+    """Import only selected DEX and call its read-only quote logic."""
+    from peer_configuration import runtime, make_pair
+    settings = runtime(worker) if settings is None else settings
+    pair = make_pair(worker,settings)
+    options = dict(timeout=settings["timeout"],ipv4=settings["ipv4"])
     if worker == "cronos_mmfinance_v2":
-        from dex.mmfinance.config import PAIR, RPC_URL
+        from dex.mmfinance.config import RPC_URL
         from dex.mmfinance.worker import qualify
-        rpc = ReadOnlyRpc(os.getenv("CRONOS_RPC_URL", RPC_URL))
+        rpc = ReadOnlyRpc(os.getenv("CRONOS_RPC_URL", RPC_URL), **options)
 
         def read():
-            q = qualify(rpc, pair=PAIR, account=None)
+            q = qualify(rpc, pair=pair, account=None, validity=settings["validity"])
             # Explicit allowlist; never forward optional calldata/account details.
             return dict(
                 block=q["height"], block_hash=q["block_hash"], observed_at=q["received_at"],
-                expires_at=q["expires_at"], base=PAIR.base_symbol, quote=PAIR.quote_symbol,
+                expires_at=q["expires_at"], base=pair.base_symbol, quote=pair.quote_symbol,
                 base_decimals=q["base_decimals"], quote_decimals=q["quote_decimals"],
                 amount=q["amount"], amount_atomic=q["amount_atomic"],
                 reserve_base_atomic=q["reserve_base"], reserve_quote_atomic=q["reserve_quote"],
@@ -51,19 +56,19 @@ def quote_reader(worker):
         return read
     if worker == "polygon_quickswap_v2":
         from dex.quickswap.client import QuickSwap
-        from dex.quickswap.config import PAIR
-        client = QuickSwap()
+        from dex.quickswap.config import RPC_URL
+        client = QuickSwap(ReadOnlyRpc(RPC_URL, **options),pair=pair,validity=settings["validity"])
         def read():
-            return normalize_v2(client.quote(), "ORBS", "USDC.e",
-                                PAIR.base_decimals, PAIR.quote_decimals)
+            return normalize_v2(client.quote(), settings["base_symbol"], settings["quote_symbol"],
+                                pair.base_decimals, pair.quote_decimals)
         return read
     if worker == "celo_ubeswap_v2":
         from dex.ubeswap.client import Ubeswap
-        from dex.ubeswap.config import PAIR
-        client = Ubeswap()
+        from dex.ubeswap.config import celo_endpoint
+        client = Ubeswap(ReadOnlyRpc(celo_endpoint(), **options),pair=pair,validity=settings["validity"])
         def read():
             q = client.quote()
-            return normalize_v2(q, PAIR.base_symbol, PAIR.quote_symbol,
+            return normalize_v2(q, pair.base_symbol, pair.quote_symbol,
                                 q.base_decimals, q.quote_decimals)
         return read
     raise ValueError("Unknown read-only worker")
@@ -117,7 +122,7 @@ def publish(directory, snapshot):
 
 
 def run(worker, directory, stop, *, read=None, clock=time.time, interval=5, retry=5,
-        budget=15, wait=None):
+        budget=15, wait=None, settings=None):
     if worker not in PEERS or any(type(v) is not int or not 1 <= v <= 300 for v in (interval, retry, budget)):
         raise ValueError("Invalid peer worker settings")
     wait = wait or stop.wait
@@ -125,13 +130,16 @@ def run(worker, directory, stop, *, read=None, clock=time.time, interval=5, retr
     invocation = os.getenv("INVOCATION_ID", "")
     invocation = invocation if re.fullmatch(r"[a-f0-9]{32}", invocation) else None
     sequence = 0
+    config_version = (hashlib.sha256(json.dumps(dict(scope=worker,schema=1,values=settings),
+                      sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
+                      if settings is not None else None)
 
     def snapshot(status, quote=None, reason=None):
         nonlocal sequence
         sequence += 1
         publish(directory, dict(schema_version=1, worker_id=worker, mode="Read-only",
             run_id=run_id, invocation_id=invocation, sequence=sequence, published_at=clock(),
-            status=status, quote=quote, reason=reason))
+            status=status, quote=quote, reason=reason, configuration_version=config_version))
 
     with worker_lock(directory):
         snapshot("starting")
@@ -140,8 +148,12 @@ def run(worker, directory, stop, *, read=None, clock=time.time, interval=5, retr
             reader = read
             while not stop.is_set():
                 try:
+                    if settings is not None and not settings["enabled"]:
+                        snapshot("unavailable", reason="disabled")
+                        wait(interval)
+                        continue
                     if reader is None:
-                        reader = quote_reader(worker)
+                        reader = quote_reader(worker) if settings is None else quote_reader(worker,settings)
                     with read_budget(budget, stop):
                         q = reader()
                     if stop.is_set():
@@ -179,7 +191,11 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
     try:
-        run(options.worker, options.state, stop)
+        from peer_configuration import runtime
+        settings = runtime(options.worker)
+        LOG.setLevel(settings["log_level"])
+        run(options.worker, options.state, stop, interval=settings["interval"],
+            retry=settings["retry"], budget=settings["budget"], settings=settings)
     except Exception:
         parser.exit(1, "Peer service could not publish or acquire ownership.\n")
 

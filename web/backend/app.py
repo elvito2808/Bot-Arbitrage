@@ -14,6 +14,8 @@ from .registry import PANELS, worker_catalog
 from .settings import Settings
 from .control import DisabledControl, UnixControl
 from control_protocol import UNITS
+from configuration_schema import SCOPES, HEX, validate
+from .configuration import unavailable as config_unavailable
 
 MAX_BODY = 8192
 API = "/api/v1"
@@ -77,6 +79,21 @@ class Login(BaseModel):
     password: str = Field(min_length=1, max_length=256, repr=False)
 
 
+class ConfigSave(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    expected: str = Field(pattern=r"^[a-f0-9]{64}$")
+    values: dict[str, str | int | bool | None]
+
+class ConfigVersion(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    expected: str = Field(pattern=r"^[a-f0-9]{64}$")
+    version: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+class ConfigBackup(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    expected: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class WorkerAction(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     action: Literal["start","stop","restart","enable_boot","disable_boot","select_dry_run"]
@@ -113,7 +130,7 @@ def create_app(settings=None, *, clock=None, control=None):
 
     @app.get(API + "/health")
     def health():
-        return {"status": "ok", "phase": "F02", "engine_connected": False}
+        return {"status": "ok", "phase": "F03", "engine_connected": False}
 
     @app.post(API + "/auth/login")
     def login(data: Login, request: Request, response: Response):
@@ -193,6 +210,71 @@ def create_app(settings=None, *, clock=None, control=None):
             raise HTTPException(503,"Operation outcome audit unavailable; refresh status") from None
         return JSONResponse(response,status_code=200 if result=="success" else
                             409 if result in ("denied","busy") else 503)
+
+    def config_scope(scope):
+        if scope not in SCOPES:
+            raise HTTPException(404,"Unknown configuration scope")
+
+    def config_response(message):
+        try:
+            response=manager.configuration(message)
+            result=response["result"]
+        except Exception:
+            response=config_unavailable("unverified")
+            result="unverified"
+        return response,result
+
+    def send_config(message, mutation=False):
+        scope,action=message["scope"],message["action"]
+        if mutation:
+            try: store.record_configuration(scope,action,"requested")
+            except Exception:
+                raise HTTPException(503,"Audit unavailable; operation not sent") from None
+        response,result=config_response(message)
+        if mutation:
+            try: store.record_configuration(scope,action,result)
+            except Exception:
+                raise HTTPException(503,"Outcome audit unavailable; refresh configuration") from None
+        return JSONResponse(response,status_code=200 if result=="success" else
+            409 if result in ("denied","busy") else 422 if result=="invalid" else 503)
+
+    @app.get(API+"/configuration/{scope}")
+    def configuration(scope: str, request: Request, page:int=0):
+        require_session(request)
+        config_scope(scope)
+        if not 0<=page<50: raise HTTPException(422,"Invalid history page")
+        return send_config(dict(action="config_get",scope=scope,page=page))
+
+    @app.get(API+"/configuration/{scope}/versions/{version}")
+    def configuration_version(scope: str, version: str, request: Request):
+        require_session(request)
+        config_scope(scope)
+        if not HEX.fullmatch(version): raise HTTPException(422,"Invalid version")
+        return send_config(dict(action="config_version",scope=scope,version=version))
+
+    def configuration_mutation(scope,request,action,data):
+        require_csrf(request)
+        config_scope(scope)
+        if request.headers.get("content-type","").split(";")[0].strip().lower()!="application/json":
+            raise HTTPException(415,"JSON required")
+        values=data.model_dump()
+        if action=="config_save":
+            try: values["values"]=validate(scope,values["values"])
+            except (ValueError,TypeError):
+                raise HTTPException(422,"Invalid configuration values") from None
+        return send_config(dict(action=action,scope=scope,**values),mutation=True)
+
+    @app.post(API+"/configuration/{scope}/save")
+    def configuration_save(scope:str,data:ConfigSave,request:Request):
+        return configuration_mutation(scope,request,"config_save",data)
+
+    @app.post(API+"/configuration/{scope}/restore")
+    def configuration_restore(scope:str,data:ConfigVersion,request:Request):
+        return configuration_mutation(scope,request,"config_restore",data)
+
+    @app.post(API+"/configuration/{scope}/backup")
+    def configuration_backup(scope:str,data:ConfigBackup,request:Request):
+        return configuration_mutation(scope,request,"config_backup",data)
 
     @app.get(API + "/audit")
     def audit(request: Request):

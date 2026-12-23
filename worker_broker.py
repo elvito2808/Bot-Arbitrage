@@ -26,7 +26,7 @@ PROPERTIES = ("LoadState", "ActiveState", "MainPID", "InvocationID",
 def revision(row):
     # A stale UI (or duplicate click after successful restart) cannot mutate
     # a different invocation or change a newly selected mode/boot intent.
-    values = [row[key] for key in ("id", "state", "mode", "reboot_intent", "invocation", "actions")]
+    values = [row[key] for key in ("id", "state", "mode", "reboot_intent", "invocation", "actions", "configuration_revision")]
     return hashlib.sha256(packet(values)).hexdigest()
 
 
@@ -130,10 +130,14 @@ class NetSwapControl:
 
 class Broker:
     def __init__(self, *, system=None, netswap=None, locks=lifecycle_lock, clock=time.time,
-                 monotonic=time.monotonic):
+                 monotonic=time.monotonic, metadata=None):
         self.system = system or Systemd()
         self.netswap = netswap or NetSwapControl()
         self.locks, self.clock, self.monotonic = locks, clock, monotonic
+        if metadata is None:
+            from settings_store import lifecycle_metadata
+            metadata = lifecycle_metadata
+        self.metadata=metadata
 
     def _snapshot(self, worker):
         try:
@@ -203,9 +207,11 @@ class Broker:
                 actions.append("disable_boot" if intent else "enable_boot")
         else:
             reason = "transitioning"
+        config_revision,markets=self.metadata(worker)
         return finish(dict(id=worker, state=state, mode=mode, observed_at=int(self.clock()),
                            pid=pid or None, uptime_seconds=uptime, reboot_intent=intent,
-                           actions=actions, reason=reason, invocation=invocation))
+                           actions=actions, reason=reason, invocation=invocation,
+                           configuration_revision=config_revision, configured_markets=markets))
 
     def status(self, worker):
         if worker not in UNITS:
@@ -296,6 +302,10 @@ class Broker:
     def dispatch(self, message):
         if not isinstance(message,dict):
             raise ValueError("Invalid request")
+        from configuration_schema import CONFIG_OPS
+        if message.get("action") in CONFIG_OPS:
+            from settings_store import SettingsStore
+            return SettingsStore(self).dispatch(message)
         if message == {"action":"status_all"}:
             return {"workers":[self.status(w) for w in UNITS]}
         if set(message)=={"action","worker"} and message["action"]=="status":

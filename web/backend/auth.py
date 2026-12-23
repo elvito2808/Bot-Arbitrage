@@ -162,6 +162,13 @@ class AuthStore:
         with self.connect() as db:
             self._audit(db, f"worker.{worker}.{action}", result, int(self.clock()))
 
+    def record_configuration(self, scope, action, result):
+        from configuration_schema import SCOPES, CONFIG_RESULTS
+        if scope not in SCOPES or action not in ("config_save","config_restore","config_backup") or result not in (*CONFIG_RESULTS,"requested"):
+            raise ValueError("Invalid audit event")
+        with self.connect() as db:
+            self._audit(db, f"configuration.{scope}.{action}", result, int(self.clock()))
+
     def audit(self):
         with self.connect() as db:
             return [dict(row) for row in db.execute(

@@ -21,7 +21,7 @@ from network_read import read_budget
 from paper_trading import PaperLedger, read_balances
 
 from dex.netswap.service import BalanceTimer as BalanceTimer, ServiceSettings as ServiceSettings
-from dex.netswap.service import MissionWorker, config, diagnostic, initialize, monitor_liquidity
+from dex.netswap.service import MissionWorker, config, diagnostic, initialize, monitor_liquidity, apply_market_settings
 
 
 def reconciled_history(manifest):
@@ -55,11 +55,11 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
     manifest = settings_path.with_name("journals.json")
     if manifest.exists():
         reconciled_history(manifest)
-    log, trades = worker_logging("METIS", state / "logs", chain_id=1088)
+    log, trades = worker_logging("METIS", state / "logs", level=settings.log_level, chain_id=1088)
     base = _metis_worker(log)
     market = _market(False)
     base.dex.settings = settings
-    market.settings = replace(market.settings, freshness=10, balance_interval=settings.balance_interval)
+    apply_market_settings(market, settings)
     ledger = PaperLedger(state / "paper.sqlite3", read_balances(settings_path.with_name("balances.json")),
                          new_session=True)
     worker = MissionWorker(base.dex, base.wallet, market, ledger, trades, log)
@@ -103,7 +103,8 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
                 if updated != worker.dex.settings:
                     worker.configure(updated)
                     notify.configure(updated)
-                    market.settings = replace(market.settings, balance_interval=updated.balance_interval)
+                    apply_market_settings(market, updated)
+                    log.setLevel(updated.log_level)
                     with worker.cycle_lock:
                         if not initialize(worker.routes.values(), stop, log):
                             break

@@ -1,5 +1,6 @@
 """Polygon PoS QuickSwap V2 qualification settings, independent of production."""
 from dataclasses import dataclass
+from config import address
 
 WORKER_ID = "polygon_quickswap_v2"
 CHAIN_ID = 137
@@ -25,6 +26,17 @@ class Pair:
     base_decimals: int
     quote_decimals: int
     amount: int
+
+
+    def __post_init__(self):
+        for key in ("base","quote","pool"):
+            object.__setattr__(self,key,address(getattr(self,key)))
+        if len({self.base,self.quote,self.pool,ROUTER,FACTORY})!=5 or "0x"+"0"*40 in (self.base,self.quote,self.pool):
+            raise ValueError("Invalid QuickSwap contracts")
+        if any(type(n) is not int or not 0<=n<=255 for n in (self.base_decimals,self.quote_decimals)):
+            raise ValueError("Invalid token decimals")
+        if type(self.amount) is not int or not 0<self.amount<2**112:
+            raise ValueError("Invalid atomic amount")
 
 
 PAIR = Pair(

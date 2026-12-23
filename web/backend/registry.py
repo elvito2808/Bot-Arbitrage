@@ -40,6 +40,7 @@ def worker_catalog(statuses=None):
         from .control import unavailable
         statuses = [unavailable(w.id) for w in WORKERS]
     by_id = {row["id"]: row for row in statuses}
-    return [dict(asdict(w), **{k:v for k,v in by_id[w.id].items() if k != "id"},
+    return [dict(asdict(w) | {"markets":by_id[w.id]["configured_markets"] or w.markets},
+                 **{k:v for k,v in by_id[w.id].items() if k != "id"},
                  controls_available=bool(by_id[w.id]["actions"]))
             for w in WORKERS]

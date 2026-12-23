@@ -12,6 +12,7 @@ from dex.netswap.config import M_USDC, Settings, NATIVE_SCALE, STABLE_SCALE
 from dex.netswap.client import NetSwap
 from rpc import RpcError, TransportError, failure_reason
 from kucoin.client import FeePolicy, price_side
+from kucoin.config import Settings as KuCoinSettings
 from kucoin.transport import Unavailable
 from logging_utils import MetisCycleLog
 from dex.netswap.simulation import IntegratedMetisWorker
@@ -24,6 +25,7 @@ class ServiceSettings(Settings):
     usdc: Settings | None = None
     retry_interval: int = 5
     mode: str = "Dry-Run"
+    kucoin: KuCoinSettings = KuCoinSettings(freshness=10)
 
 
 def config(path):
@@ -34,7 +36,8 @@ def config(path):
         raise ValueError("expected Dry-Run or Normal")
     allowed = {"mode", "amount", "interval", "retry_interval", "balance_interval", "profit_threshold",
                "max_loss", "second_leg_retries", "enabled", "usdc", "quote_validity", "liquidity_interval", "receipt_timeout",
-               "gas_multiplier", "max_attempts", "slippage_bps", "deadline", "fee_cap"}
+               "gas_multiplier", "max_attempts", "slippage_bps", "deadline", "fee_cap",
+               "allowance_cap", "reserve", "log_level", "kucoin"}
     if raw.keys() - allowed:
         raise ValueError("unknown service setting")
     retry = raw.pop("retry_interval", 5)
@@ -45,19 +48,38 @@ def config(path):
     usdc = raw.pop("usdc", None)
     if usdc is not None and (not isinstance(usdc, dict) or usdc.keys() - {"amount", "enabled", "profit_threshold"}):
         raise ValueError("invalid usdc settings")
-    if "fee_cap" in raw:
-        if not isinstance(raw["fee_cap"], str):
-            raise ValueError("fee_cap must be a decimal string")
+    for key in ("fee_cap", "allowance_cap", "reserve"):
+        if key in raw:
+            if not isinstance(raw[key], str):
+                raise ValueError("expected decimal string")
+            try:
+                raw[key] = Decimal(raw[key])
+            except ArithmeticError:
+                raise ValueError("invalid monetary setting") from None
+    market = raw.pop("kucoin", {})
+    if not isinstance(market,dict) or set(market) - {"freshness","slippage","receipt_timeout","timeout","ipv4"}:
+        raise ValueError("invalid KuCoin configuration")
+    if "slippage" in market:
+        if not isinstance(market["slippage"],str):
+            raise ValueError("expected decimal string")
         try:
-            raw["fee_cap"] = Decimal(raw["fee_cap"])
+            market["slippage"] = Decimal(market["slippage"])
         except ArithmeticError:
-            raise ValueError("invalid fee_cap") from None
+            raise ValueError("invalid KuCoin slippage") from None
+    kucoin = replace(KuCoinSettings(freshness=10), **market,
+                     balance_interval=raw.get("balance_interval",1800))
     base = Settings(**reload_values(raw))
     second = None
     if usdc is not None:
         controls = {"amount": Decimal("50"), "profit_threshold": Decimal("0.15"), "enabled": True}
         second = replace(base, **(controls | reload_values(usdc)))
-    return ServiceSettings(**vars(base), usdc=second, retry_interval=retry, mode=mode), retry
+    return ServiceSettings(**vars(base), usdc=second, retry_interval=retry, mode=mode, kucoin=kucoin), retry
+
+
+def apply_market_settings(market, settings):
+    """Apply shared managed config to market and its REST transport."""
+    market.settings = settings.kucoin
+    market.rest.settings = settings.kucoin
 
 
 @dataclass(frozen=True)

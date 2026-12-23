@@ -30,6 +30,13 @@ def validate_status(data, worker):
     if data["invocation"] is not None and (not isinstance(data["invocation"],str) or
             not re.fullmatch(r"[a-f0-9]{32}",data["invocation"])):
         raise ValueError("Invalid invocation")
+    configured=data["configuration_revision"]
+    if configured is not None and (not isinstance(configured,str) or not re.fullmatch(r"[a-f0-9]{64}",configured)):
+        raise ValueError("Invalid configuration revision")
+    markets=data["configured_markets"]
+    if markets is not None and (not isinstance(markets,list) or not 1<=len(markets)<=2
+            or any(not isinstance(m,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,20}/[A-Za-z0-9._-]{1,20}",m) for m in markets)):
+        raise ValueError("Invalid configured market")
     if not isinstance(data["revision"],str) or not re.fullmatch(r"[a-f0-9]{64}",data["revision"]):
         raise ValueError("Invalid revision")
     if not isinstance(data["actions"],list) or any(a not in ACTIONS for a in data["actions"]):
@@ -50,6 +57,10 @@ def validate_status(data, worker):
 
 
 class DisabledControl:
+    def configuration(self, message):
+        from .configuration import unavailable
+        return unavailable()
+
     def statuses(self):
         return False,[unavailable(w) for w in UNITS]
 
@@ -68,6 +79,13 @@ class UnixControl:
             channel.settimeout(timeout)
             channel.sendall(packet(message))
             return receive(channel)
+
+    def configuration(self,message):
+        from .configuration import validate_response, unavailable
+        try:
+            return validate_response(message["scope"],self._exchange(message,90))
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):
+            return unavailable("unavailable" if message["action"] in ("config_get","config_version") else "unverified")
 
     def statuses(self):
         try:
