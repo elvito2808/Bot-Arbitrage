@@ -17,7 +17,6 @@ def check(name):
     if name not in CHECKS:
         raise ValueError("Unknown worker")
     try:
-        module = import_module(CHECKS[name])
         if name == "MMFinance":
             # Never include the optional wallet/allowance simulation in the CLI.
             from dex.mmfinance.config import PAIR, RPC_URL
@@ -28,8 +27,9 @@ def check(name):
             result = qualify(ReadOnlyRpc(os.getenv("CRONOS_RPC_URL", RPC_URL)), pair=PAIR, account=None)
             print(json.dumps(result, indent=2))
             return 0
-        return module.main()
-    except (ImportError, OSError, ValueError, TypeError, KeyError) as error:
+        return import_module(CHECKS[name]).main()
+    except Exception as error:
+        # Includes RPC validation failures; never fall back to a stale price.
         print(f"{name}: diagnostic unavailable ({type(error).__name__}). No quote available.")
         return 1
 
