@@ -24,7 +24,7 @@ RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any
 # Only existing control state/locks/journal preflight; never account credentials.
-ReadWritePaths=/etc/metis-bot /var/lib/metis-bot /run/bot-arbitrage /etc/bot-dashboard-workers /var/lib/bot-dashboard-config /etc/bot-dashboard-notifications
-InaccessiblePaths=-/etc/metis-bot/credentials -/etc/metis-bot/readonly.env -/etc/metis-telegram -/var/lib/metis-telegram -/var/lib/bot-dashboard
+ReadWritePaths=/etc/metis-bot /var/lib/metis-bot /run/bot-arbitrage /etc/bot-dashboard-workers /var/lib/bot-dashboard-config /etc/bot-dashboard-notifications /var/lib/bot-dashboard-maintenance
+InaccessiblePaths=-/etc/metis-bot/credentials -/etc/metis-bot/readonly.env -/etc/metis-telegram -/var/lib/metis-telegram -/var/lib/bot-dashboard -/var/lib/bot-release-vault
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
 LimitCORE=0

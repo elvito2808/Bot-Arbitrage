@@ -57,6 +57,9 @@ def validate_status(data, worker):
 
 
 class DisabledControl:
+    def maintenance(self,message):
+        return {"result":"unavailable"}
+
     def operations(self,message):
         return {"result":"unavailable"}
 
@@ -88,6 +91,11 @@ class UnixControl:
             channel.settimeout(timeout)
             channel.sendall(packet(message))
             return receive(channel)
+
+    def maintenance(self,message):
+        from .maintenance import validate
+        try:return validate(message,self._exchange(message,15))
+        except (OSError,ValueError,TypeError,KeyError,AttributeError,ArithmeticError):return {"result":"unavailable"}
 
     def operations(self,message):
         from .operations import validate

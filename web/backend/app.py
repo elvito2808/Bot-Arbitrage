@@ -94,6 +94,16 @@ class ConfigBackup(BaseModel):
     expected: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class MaintenanceRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    expected:str=Field(pattern=r"^[a-f0-9]{64}$")
+    operation:Literal["check","test","backup","recover","activate","rollback"]
+    target:str|None=None
+
+class MaintenanceCancel(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    expected:str=Field(pattern=r"^[a-f0-9]{64}$")
+
 class NotificationSave(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     expected:str=Field(pattern=r"^[a-f0-9]{64}$")
@@ -150,7 +160,7 @@ def create_app(settings=None, *, clock=None, control=None):
 
     @app.get(API + "/health")
     def health():
-        return {"status": "ok", "phase": "F06", "engine_connected": False}
+        return {"status": "ok", "phase": "F07", "engine_connected": False}
 
     @app.post(API + "/auth/login")
     def login(data: Login, request: Request, response: Response):
@@ -417,6 +427,39 @@ def create_app(settings=None, *, clock=None, control=None):
     def system_monitor(request:Request):
         require_session(request)
         return operations({"action":"system_monitor"})
+
+    def maintenance(message,mutation=None):
+        from .maintenance import validate as validate_maintenance
+        if mutation:
+            try:store.record_maintenance(mutation,"requested")
+            except Exception:raise HTTPException(503,"Audit unavailable; request not sent") from None
+        try:response=validate_maintenance(message,manager.maintenance(message))
+        except Exception:response={"result":"unavailable"}
+        result=response["result"]
+        if mutation:
+            try:store.record_maintenance(mutation,result)
+            except Exception:raise HTTPException(503,"Outcome audit unavailable; refresh status") from None
+        return JSONResponse(response,status_code=200 if result=="success" else 409 if result in ("denied","busy") else 503)
+
+    @app.get(API+"/maintenance")
+    def maintenance_get(request:Request):
+        require_session(request)
+        return maintenance({"action":"maintenance_get"})
+
+    @app.post(API+"/maintenance/request")
+    def maintenance_request(data:MaintenanceRequest,request:Request):
+        require_csrf(request)
+        if request.headers.get("content-type","").split(";")[0].strip().lower()!="application/json":raise HTTPException(415,"JSON required")
+        from maintenance_schema import target
+        try:target(data.operation,data.target)
+        except (ValueError,TypeError):raise HTTPException(422,"Invalid maintenance target") from None
+        return maintenance(dict(action="maintenance_request",**data.model_dump()),data.operation)
+
+    @app.post(API+"/maintenance/cancel")
+    def maintenance_cancel(data:MaintenanceCancel,request:Request):
+        require_csrf(request)
+        if request.headers.get("content-type","").split(";")[0].strip().lower()!="application/json":raise HTTPException(415,"JSON required")
+        return maintenance(dict(action="maintenance_cancel",**data.model_dump()),"cancel")
 
     @app.get(API + "/audit")
     def audit(request: Request):

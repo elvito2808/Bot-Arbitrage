@@ -307,6 +307,8 @@ class Broker:
     def dispatch(self, message):
         if not isinstance(message,dict):
             raise ValueError("Invalid request")
+        from maintenance_queue import OPS as MAINTENANCE, Queue
+        if message.get("action") in MAINTENANCE:return Queue().dispatch(message)
         from operations_reader import OPS as OPERATIONS, Operations
         if message.get("action") in OPERATIONS:return Operations().dispatch(message)
         from finance_reader import OPS as FINANCE_OPS, FinanceReader

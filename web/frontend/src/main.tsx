@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import "./style.css";
 import { Configuration } from "./configuration";
 import { LivePanels } from "./live";
+import { Maintenance } from "./maintenance";
 import { Notifications, SystemMonitor } from "./operations";
 import { FinanceDashboard, Opportunities, Balances, Trades } from "./finance";
 
@@ -110,17 +111,6 @@ function WorkersTable({ workers, controls, busy, onAction }: { workers: Worker[]
           aria-label={actionLabels[action]+" "+w.name} onClick={()=>onAction?.(w,action)}>{actionLabels[action]}</button>) :
         <span className="muted">Unavailable</span>}</div></td>}</tr>)}</tbody></table>
   </div>;
-}
-const pending: Record<Exclude<Panel, "dashboard" | "workers" | "configuration" | "security" | "prices" | "logs" | "connections" | "opportunities" | "balances" | "trades" | "notifications" | "system">, { phase: string; description: string; headers: string[] }> = {
-  updates: {phase:"F07", description:"Deployment and backup management are not connected. No production changes are possible from this dashboard.", headers:["Operation", "Version", "Status", "Time"]},
-};
-function PendingPanel({ panel }: { panel: keyof typeof pending }) {
-  const p = pending[panel];
-  return <Section title={panels.find(x => x[0] === panel)?.[1] ?? ""}>
-    <div className="notice"><State text={"Not connected · " + p.phase} /><p>{p.description}</p></div>
-    <div className="overflow-x-auto"><table><thead><tr>{p.headers.map(h => <th key={h}>{h}</th>)}</tr></thead>
-      <tbody><tr><td colSpan={p.headers.length} className="empty-table">Data unavailable</td></tr></tbody></table></div>
-  </Section>;
 }
 function Security({ session, expire }: { session: Session; expire: () => void }) {
   const [events, setEvents] = useState<Audit[] | null>(null);
@@ -238,7 +228,7 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
         {active==="trades"&&<Trades request={request} expire={expire}/>}
         {active==="notifications"&&<Notifications request={request} csrf={session.csrf_token} expire={expire}/>}
         {active==="system"&&<SystemMonitor request={request} csrf={session.csrf_token} expire={expire}/>}
-        {active==="updates"&&<PendingPanel panel={active}/>}
+        {active==="updates"&&<Maintenance request={request} csrf={session.csrf_token} expire={expire}/>}
       </main>
     </div>
   </div>;

@@ -180,6 +180,12 @@ class AuthStore:
         if action not in ("notifications_save","notifications_test") or result not in (*RESULTS,"requested"):raise ValueError()
         with self.connect() as db:self._audit(db,"notification."+action,result,int(self.clock()))
 
+    def record_maintenance(self,action,result):
+        from control_protocol import RESULTS
+        from maintenance_schema import ACTIONS
+        if action not in (*ACTIONS,"cancel") or result not in (*RESULTS,"requested"):raise ValueError()
+        with self.connect() as db:self._audit(db,"maintenance."+action,result,int(self.clock()))
+
     def audit(self):
         with self.connect() as db:
             return [dict(row) for row in db.execute(

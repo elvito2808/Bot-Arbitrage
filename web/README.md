@@ -1,4 +1,4 @@
-# Bot-Arbitrage Web Dashboard (F06 operations views)
+# Bot-Arbitrage Web Dashboard (F07 maintenance views)
 
 The dashboard is an independent, single-owner administrative process. F01
 provides authentication, session revocation, basic audit, a compiled React UI
@@ -8,6 +8,7 @@ systemctl. F03 adds stopped-only versioned configuration for five fixed scopes.
 F04 adds live price observations, structured worker logs and connection controls.
 F05 adds read-only Dashboard, Opportunities, Balances and Trade History, using the existing NetSwap engine decisions and managed journal records. See [financial data contract](contracts/finance.md).
 F06 adds owner-only Telegram notification preferences, tracked fixed test requests and read-only Linux/systemd resource monitoring. See [operations contract](contracts/operations.md).
+F07 adds the reviewed release catalog, owner-confirmed maintenance request queue, private backup/recovery and tested code-slot switching. Actual execution is local-owner-only; read [maintenance contract](contracts/maintenance.md) and [owner runbook](../deploy/MAINTENANCE.md).
 Default development mode is disconnected. There is no
 Analytics page and no simulated financial data in the UI.
 

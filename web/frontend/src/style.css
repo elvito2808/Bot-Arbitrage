@@ -136,3 +136,7 @@ td small {margin-top:4px;}
 .ops-check{display:flex;align-items:center;gap:.55rem;font-weight:500;min-height:32px}
 .ops-check input{width:18px;height:18px;accent-color:#34d399}
 .ops-progress{width:100%;height:.5rem;accent-color:#34d399}
+.maintenance-panel{min-width:0}
+.maintenance-panel .metric strong,.maintenance-panel code,.maintenance-panel .notice,.maintenance-panel [role="status"],.maintenance-panel .live-heading .muted{overflow-wrap:anywhere;word-break:break-word}
+.maintenance-panel code{display:block;white-space:normal;max-width:100%}
+.maintenance-panel .worker-actions{flex-wrap:wrap}
