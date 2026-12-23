@@ -38,10 +38,10 @@ class Pair:
 
 PAIR = Pair(
     "0x471ece3750da237f93b8e339c536989b8978a438",
-    "0x64defa3544c695db8c535d289d843a189aa26b98",
-    "0xf5b1bc6c9c180b64f5711567b1d6a51a350f8422",
+    "0x918146359264c492bd6934071c6bd31c854edbc3",
+    "0xb460f9ae1fea4f77107146c1960bb1c978118816",
     "CELO",
-    "mcUSDxOLD",
+    "mcUSD",
     Decimal("1000"),
 )
 

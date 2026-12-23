@@ -98,7 +98,7 @@ def install(root=Path("/")):
         if directory.is_symlink() or (directory.exists() and
                 (directory.stat().st_uid != os.geteuid() or directory.stat().st_mode & 0o022)):
             raise SystemExit("Unsafe existing application directory.")
-    for pattern in ("*.py", "dex/**/*.py", "kucoin/**/*.py", "dex/netswap/abi/*.json", "requirements.txt"):
+    for pattern in ("*.py", "dex/**/*.py", "kucoin/**/*.py", "tools/*.py", "dex/**/*.json", "requirements.txt"):
         for source in SOURCE.glob(pattern):
             if source.is_symlink():
                 raise SystemExit("Unexpected source link.")

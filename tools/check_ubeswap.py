@@ -1,6 +1,6 @@
 """Owner-run read-only Celo Ubeswap V2 quote check."""
 
-from decimal import Decimal
+from decimal import Decimal, localcontext
 import sys
 
 from dex.ubeswap.client import Ubeswap
@@ -9,7 +9,9 @@ from rpc import RpcError
 
 
 def units(value, decimals):
-    return Decimal(value) / Decimal(10**decimals)
+    with localcontext() as context:
+        context.prec = max(50, len(str(value)) + decimals + 1)
+        return Decimal(value) / Decimal(10**decimals)
 
 
 def main():
@@ -26,7 +28,10 @@ def main():
     print("Code presence, CREATE2, Router, Factory, pair, token order and Router quotes checked.")
     print("Contract source/runtime matching and token transfer behavior remain unverified.")
     print(f"On-chain decimals: {PAIR.base_symbol}={base_scale}, {PAIR.quote_symbol}={quote_scale}")
+    print(f"Liquidity OK | {units(quote.reserve_base, base_scale):f} {PAIR.base_symbol} | "
+          f"{units(quote.reserve_quote, quote_scale):f} {PAIR.quote_symbol}")
     print("Both reserve-derived amounts match the Router at the same block.")
+    print("mcUSD is a Moola interest-bearing token; USD parity is not verified.")
     print("Published pool fee 0.30% included. CELO network fee excluded.")
     print(f"BUY  {PAIR.amount:f} {PAIR.base_symbol} costs "
           f"{units(quote.buy, quote_scale):f} {PAIR.quote_symbol} "
