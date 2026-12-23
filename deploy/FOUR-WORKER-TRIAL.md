@@ -61,7 +61,7 @@ On Ubuntu with Python 3.12 and `libseccomp2`, in a venv with project requirement
 ```bash
 .venv/bin/python -B tools/run_offline_tests.py
 .venv/bin/python -m pip check
-git diff --check
+git diff --check 9fbe7b0b70706872e465c87de581d5193b195ba9 HEAD
 ```
 
 The added tests cover CLI dispatch, MMFinance `account=None`, diagnostic failure isolation and installed-module imports. **Agent 0 has not executed this suite or a VPS trial from this chat**; offline tests and all live RPC outputs are pending evidence. Validate code version, startup mode and outputs on the VPS before promoting anything. Never use live trading in this task.
