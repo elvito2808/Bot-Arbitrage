@@ -12,6 +12,7 @@ from dotenv import dotenv_values
 from dex.netswap import cli
 from execution_journal import service_ownership
 import metis_telegram as telegram
+import worker_diagnostics
 from paper_trading import read_balances, paper_summary
 from service_setup import (BOT, STATE, TELEGRAM, SetupError, account, check_recovery, running,
                            save, verify_exchange, verify_rpc)
@@ -244,7 +245,7 @@ def menu():
         try:
             choice = input("\nBOT-ARBITRAGE\n1. Select Mode\n2. Start\n3. Stop\n4. Restart\n5. Status\n"
                            "6. Configuration (NetSwap and profit)\n7. Balances\n8. Logs\n"
-                           "9. Telegram Settings\n10. Update Normal credentials\n0. Exit\n> ").strip()
+                           "9. Telegram Settings\n10. Update Normal credentials\n11. Read-only DEX diagnostics\n0. Exit\n> ").strip()
             if choice == "0":
                 return
             if choice == "1":
@@ -264,6 +265,8 @@ def menu():
                         companion(replace=True)
             elif choice == "10":
                 credentials()
+            elif choice == "11":
+                worker_diagnostics.menu()
         except EOFError:
             return
         except KeyboardInterrupt:
