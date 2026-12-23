@@ -1,0 +1,33 @@
+# F01 template only. Not installed or enabled by install.sh.
+[Unit]
+Description=Bot-Arbitrage web dashboard (local access only)
+After=network.target
+
+[Service]
+Type=simple
+User=bot-dashboard
+Group=bot-dashboard
+WorkingDirectory=/opt/bot-arbitrage-web
+Environment=DASHBOARD_STATE_DIR=/var/lib/bot-dashboard
+Environment=DASHBOARD_ORIGIN=http://127.0.0.1:8765
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/bot-arbitrage-web/.web-venv/bin/python -m web.backend
+StateDirectory=bot-dashboard
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
