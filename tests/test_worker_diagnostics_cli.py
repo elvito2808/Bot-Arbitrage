@@ -19,7 +19,7 @@ class WorkerDiagnosticsTests(unittest.TestCase):
     def test_mmfinance_has_no_account_and_returns_quote(self):
         result = {"status": "diagnostic_quote", "buy_price": "1.5"}
         with patch("dex.mmfinance.worker.qualify", return_value=result) as qualify, \
-                patch("rpc.ReadOnlyRpc", return_value=Mock()), \
+                patch("dex.mmfinance.worker.ReadOnlyRpc", return_value=Mock()), \
                 redirect_stdout(StringIO()) as output:
             self.assertEqual(diag.check("MMFinance"), 0)
             self.assertIn("diagnostic_quote", output.getvalue())
