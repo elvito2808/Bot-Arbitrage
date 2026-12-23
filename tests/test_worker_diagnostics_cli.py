@@ -51,5 +51,15 @@ class WorkerDiagnosticsTests(unittest.TestCase):
             imported.return_value.menu.assert_called_once_with()
 
 
+    def test_installed_owner_menu_exposes_diagnostics_without_start(self):
+        import owner_cli
+        with patch("os.geteuid", return_value=0), \
+                patch("builtins.input", side_effect=["11", "0"]), \
+                patch("worker_diagnostics.menu") as diagnostic, \
+                patch("owner_cli.action") as service:
+            owner_cli.menu()
+            diagnostic.assert_called_once_with()
+            service.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()
