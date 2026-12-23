@@ -14,6 +14,7 @@ import threading
 import time
 
 from telegram_store import Store, timestamp
+from lifecycle_lock import lifecycle_lock
 
 DATABASE = "/var/lib/metis-telegram/state.sqlite"
 REQUEST = Path("/run/metis-telegram/request")
@@ -75,9 +76,18 @@ def state():
 
 
 def control(action, *, request=None):
-    request = REQUEST if request is None else request
     if action not in ACTIONS:
         return "Blocked"
+    # Covers both the companion itself and installed root CLI/web callers.
+    # No retry if another operator owns the lifecycle lock.
+    try:
+        with lifecycle_lock():
+            return _control(action, request=REQUEST if request is None else request)
+    except (OSError, PermissionError):
+        return "Blocked – lifecycle busy or unavailable"
+
+
+def _control(action, *, request):
     old = systemctl("show", "-p", "InvocationID", "--value")
     current = state()
     if action == "start_bot" or (action == "restart_bot" and current == "inactive"):

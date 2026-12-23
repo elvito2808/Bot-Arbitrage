@@ -66,3 +66,12 @@ td small {margin-top:4px;}
 .details dd {margin:0;overflow-wrap:anywhere;}
 @media (max-width: 900px) { .metrics {grid-template-columns:repeat(2,minmax(0,1fr));}.sidebar{width:205px;} .topbar,.content{padding-left:18px;padding-right:18px;} }
 @media (max-width: 640px) { .sidebar{display:none;position:fixed;inset:69px auto 0 0;z-index:5;width:min(86vw,260px);overflow-y:auto;box-shadow:0 0 50px #000b;} .sidebar.open{display:flex;} .mobile-menu{display:block;} .breadcrumb{display:none;} .topbar {padding:0 12px;}.top-actions{gap:9px}.top-actions .state{font-size:10px;} .content{padding:18px 12px;gap:13px;} .surface,.metric{padding:13px;} .metrics{gap:9px;} .login-panel{padding:24px;} }
+.worker-actions { display:flex; flex-wrap:wrap; gap:7px; min-width:140px; }
+.worker-actions button { white-space:nowrap; }
+.danger { border-color:#874448; color:#ffb5b5; }
+.state-active { color:#78e3bf; }
+.state-active .dot { background:#49d4aa; }
+.state-failed { color:#ffb5b5; }
+.state-failed .dot { background:#f27882; }
+.confirm-box { background:#1b2935; border:1px solid #53667c; border-radius:8px; padding:16px; margin-bottom:16px; display:grid; gap:12px; }
+.confirm-box h2 { margin:0; }

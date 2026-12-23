@@ -1,5 +1,6 @@
-"""Local web foundation. F01 deliberately cannot read or execute trading operations."""
+"""Authenticated dashboard; lifecycle only through an optional restricted control broker."""
 import hmac
+from typing import Literal
 
 from fastapi import FastAPI, Request, HTTPException, Response
 from fastapi.exceptions import RequestValidationError
@@ -11,6 +12,8 @@ from starlette.staticfiles import StaticFiles
 from .auth import AuthStore, csrf, valid_token
 from .registry import PANELS, worker_catalog
 from .settings import Settings
+from .control import DisabledControl, UnixControl
+from control_protocol import UNITS
 
 MAX_BODY = 8192
 API = "/api/v1"
@@ -74,10 +77,17 @@ class Login(BaseModel):
     password: str = Field(min_length=1, max_length=256, repr=False)
 
 
-def create_app(settings=None, *, clock=None):
+class WorkerAction(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["start","stop","restart","enable_boot","disable_boot","select_dry_run"]
+    expected: str = Field(pattern=r"^[a-f0-9]{64}$", min_length=64, max_length=64)
+
+
+def create_app(settings=None, *, clock=None, control=None):
     settings = settings or Settings.from_env()
     args = {} if clock is None else {"clock": clock}
     store = AuthStore(settings.state, settings.idle_seconds, settings.absolute_seconds, **args)
+    manager = control if control is not None else (UnixControl() if settings.control_enabled else DisabledControl())
     app = FastAPI(title="Bot-Arbitrage Dashboard", docs_url=None, redoc_url=None, openapi_url=None,
                   debug=False)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=[settings.host])
@@ -103,7 +113,7 @@ def create_app(settings=None, *, clock=None):
 
     @app.get(API + "/health")
     def health():
-        return {"status": "ok", "phase": "F01", "engine_connected": False}
+        return {"status": "ok", "phase": "F02", "engine_connected": False}
 
     @app.post(API + "/auth/login")
     def login(data: Login, request: Request, response: Response):
@@ -135,24 +145,54 @@ def create_app(settings=None, *, clock=None):
         require_session(request)
         return [{"id": item, "label": label} for item, label in PANELS]
 
+    def observations():
+        connected, observed = manager.statuses()
+        return connected, worker_catalog(observed)
+
     @app.get(API + "/workers")
     def workers(request: Request):
         require_session(request)
-        return worker_catalog()
+        return observations()[1]
 
     @app.get(API + "/overview")
     def overview(request: Request):
         require_session(request)
-        return {"workers": worker_catalog(), "observed_at": None, "running_count": None,
-                "balances": None, "opportunities": None, "trades": None, "engine_connected": False}
+        connected, workers = observations()
+        complete = all(w["state"]!="unknown" and w["observed_at"] is not None for w in workers)
+        return {"workers": workers,
+                "observed_at": min(w["observed_at"] for w in workers) if complete else None,
+                "running_count": sum(w["state"]=="active" for w in workers) if complete else None,
+                "balances": None, "opportunities": None, "trades": None, "engine_connected": False,
+                "control_connected": connected}
 
     @app.get(API + "/workers/{worker_id}")
     def worker(worker_id: str, request: Request):
         require_session(request)
-        for item in worker_catalog():
-            if item["id"] == worker_id:
-                return item
-        raise HTTPException(404, "Unknown worker")
+        if worker_id not in UNITS:
+            raise HTTPException(404, "Unknown worker")
+        return next(w for w in observations()[1] if w["id"]==worker_id)
+
+    @app.post(API + "/workers/{worker_id}/actions")
+    def worker_action(worker_id: str, data: WorkerAction, request: Request):
+        require_csrf(request)
+        if worker_id not in UNITS:
+            raise HTTPException(404, "Unknown worker")
+        if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            raise HTTPException(415, "JSON required")
+        # If audit storage is unavailable, no mutation is sent.
+        try:
+            store.record_operation(worker_id,data.action,"requested")
+        except Exception:
+            raise HTTPException(503,"Audit unavailable; operation not sent") from None
+        response = manager.operate(worker_id,data.action,data.expected)
+        result = response["result"]
+        try:
+            store.record_operation(worker_id,data.action,result)
+        except Exception:
+            # Operation may have happened. Never suggest resending it.
+            raise HTTPException(503,"Operation outcome audit unavailable; refresh status") from None
+        return JSONResponse(response,status_code=200 if result=="success" else
+                            409 if result in ("denied","busy") else 503)
 
     @app.get(API + "/audit")
     def audit(request: Request):

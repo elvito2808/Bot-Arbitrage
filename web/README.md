@@ -1,9 +1,10 @@
-# Bot-Arbitrage Web Dashboard (F01 foundation)
+# Bot-Arbitrage Web Dashboard (F02 lifecycle)
 
 The dashboard is an independent, single-owner administrative process. F01
 provides authentication, session revocation, basic audit, a compiled React UI
-with 13 routes and a static worker capability catalog. It does not import any
-trading adapter, access production state or start/stop services. There is no
+with 13 routes and a static worker capability catalog. F02 adds opt-in restricted worker lifecycle control through a local Unix
+socket. The web process never imports trading adapters or directly invokes
+systemctl. Default development mode is disconnected. There is no
 Analytics page and no simulated financial data in the UI.
 
 ## Local development/review, not production deployment
@@ -59,13 +60,18 @@ requires no live RPC or exchange.
  
 ## Scope and known limitations
 
-- F01 catalog distinguishes NetSwap (existing managed service) from three
-  existing one-shot read-only diagnostics. Runtime state and prices are
-  **unknown** until F02/F04 integration is complete. Mutations of workers,
-  configurations, balances, connections, updates, and financial operations
-  are absent.
-- All pages are accessible after owner authentication; only the foundation
-  catalog and authentication audit have real data at this milestone.
+- F02 supports four independently observed units; the peer loops remain
+  read-only. The lifecycle broker is disabled by default (DASHBOARD_CONTROL=0).
+  The socket/service and peer templates are **not installed** by install.sh.
+  See [lifecycle contract](contracts/lifecycle.md). Install and systemd acceptance
+  on the actual Ubuntu host are deferred to F09. Do not expose this development
+  dashboard publicly.
+- Start/Restart of NetSwap from the web requires Dry-Run; Stop is cooperative
+  even for a running Normal instance. Normal selection/start remains local CLI.
+  Service state is not trading readiness. Quotes are not yet integrated into
+  the web UI; config, balances, trades, connections and updates are pending.
+- All pages are accessible after owner authentication; Dashboard, Workers,
+  and Security are connected to the lifecycle and audit APIs.
 - Single owner, scrypt password hash, SHA-256 hashed random session IDs,
   absolute/idle expiry, server-side revocation, same-origin and CSRF checks,
   persistent global login-attempt limit, content/security headers, and no

@@ -20,10 +20,13 @@ const panels = [
 ] as const;
 type Panel = typeof panels[number][0];
 type Session = { username: string; created_at: number; absolute_expires_at: number; csrf_token: string };
+type Action = "start" | "stop" | "restart" | "enable_boot" | "disable_boot" | "select_dry_run";
 type Worker = { id: string; name: string; network: string; chain_id: number; markets: string[]; baseline: string;
-  state: string; mode: string | null; controls_available: boolean; observed_at: number | null; reason: string };
+  state: string; mode: string | null; controls_available: boolean; observed_at: number | null; reason: string;
+  pid: number | null; uptime_seconds: number | null; reboot_intent: boolean | null; actions: Action[];
+  revision: string | null; invocation: string | null };
 type Overview = { workers: Worker[]; running_count: number | null; balances: unknown; trades: unknown;
-  opportunities: unknown; observed_at: number | null; engine_connected: boolean };
+  opportunities: unknown; observed_at: number | null; engine_connected: boolean; control_connected: boolean };
 type Audit = { id: number; at: number; event: string; result: string };
 class ApiError extends Error {
   status: number;
@@ -76,13 +79,32 @@ function Section({ title, children }: { title: string; children: React.ReactNode
   return <section className="surface"><h2>{title}</h2>{children}</section>;
 }
 function State({ text }: { text: string }) { return <span className="state"><span aria-hidden="true" className="dot" />{text}</span>; }
-function WorkersTable({ workers, controls }: { workers: Worker[]; controls?: boolean }) {
-  return <div className="overflow-x-auto"><table><thead><tr><th>Worker / network</th><th>Market</th><th>Baseline</th><th>Status</th>{controls && <th>Actions</th>}</tr></thead>
+const actionLabels: Record<Action,string> = {
+  start:"Start", stop:"Safe Stop", restart:"Restart", enable_boot:"Enable on boot",
+  disable_boot:"Disable on boot", select_dry_run:"Select Dry-Run",
+};
+const reasonLabels: Record<string,string> = { available:"", unavailable:"State unavailable",
+  not_installed:"Unit not installed", transitioning:"Service transitioning", normal_cli_required:"Normal start requires local CLI",
+  mode_unknown:"Mode not verified", boot_state_unknown:"Boot intent unknown", broker_disconnected:"Control channel unavailable", busy:"Another control is in progress" };
+function uptime(seconds: number | null) {
+  if(seconds === null) return "—"; const days=Math.floor(seconds/86400), h=Math.floor(seconds%86400/3600), m=Math.floor(seconds%3600/60);
+  return [days ? days+"d" : "",h+"h",m+"m"].filter(Boolean).join(" ");
+}
+function WorkersTable({ workers, controls, busy, onAction }: { workers: Worker[]; controls?: boolean; busy?: boolean;
+  onAction?: (w: Worker, action: Action) => void }) {
+  return <div className="overflow-x-auto"><table><thead><tr><th>Worker / network</th><th>Market</th><th>Configured mode / type</th><th>Status</th><th>PID / uptime</th><th>Reboot intent</th>{controls && <th>Actions</th>}</tr></thead>
     <tbody>{workers.map(w => <tr key={w.id}><td><strong>{w.name}</strong><small className="block muted">{w.network} · {w.chain_id}</small></td>
       <td>{w.markets.map(m => <div key={m}>{m}</div>)}</td>
-      <td>{w.baseline === "managed" ? "Managed service" : "Read-only diagnostic"}</td>
-      <td><State text={w.state === "unknown" ? "Not observed" : w.state} /></td>
-      {controls && <td><button className="secondary" disabled aria-label={"Start " + w.name}>Start</button></td>}</tr>)}</tbody></table>
+      <td>{w.mode ?? (w.baseline === "managed" ? "Managed · unknown" : "Read-only · unknown")}</td>
+      <td><span className={"state " + (w.state==="active"?"state-active":w.state==="failed"?"state-failed":"")}><span className="dot" aria-hidden="true"/>{w.state === "unknown" ? "Not observed" : w.state}</span>
+        <small className="block muted">{w.observed_at===null?"No observation":time(w.observed_at)}</small>
+        {reasonLabels[w.reason] && <small className="block muted">{reasonLabels[w.reason]}</small>}</td>
+      <td>{w.pid ?? "—"}<small className="block muted">{uptime(w.uptime_seconds)}</small></td>
+      <td>{w.reboot_intent===null?"Unknown":w.reboot_intent?"Run":"Do not run"}</td>
+      {controls && <td><div className="worker-actions">{w.actions.length ? w.actions.map(action=>
+        <button key={action} className={action==="stop"?"secondary danger":"secondary"} disabled={busy || !w.revision}
+          aria-label={actionLabels[action]+" "+w.name} onClick={()=>onAction?.(w,action)}>{actionLabels[action]}</button>) :
+        <span className="muted">Unavailable</span>}</div></td>}</tr>)}</tbody></table>
   </div>;
 }
 const pending: Record<Exclude<Panel, "dashboard" | "workers" | "security">, { phase: string; description: string; headers: string[] }> = {
@@ -131,6 +153,9 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [navOpen, setNavOpen] = useState(false);
+  const [confirmation,setConfirmation] = useState<{worker:Worker;action:Action}|null>(null);
+  const [operationBusy,setOperationBusy] = useState(false);
+  const [notice,setNotice] = useState("");
   useEffect(() => {
     const pop = () => setActive(currentPanel()); window.addEventListener("popstate", pop);
     return () => window.removeEventListener("popstate", pop);
@@ -141,9 +166,25 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
     finally {setBusy(false);}
   }, [expire]);
   useEffect(() => {void refresh();}, [refresh]);
+  async function execute() {
+    if(!confirmation || operationBusy || !confirmation.worker.revision)return;
+    const {worker,action}=confirmation;
+    setConfirmation(null);setOperationBusy(true);setNotice("");setError("");
+    try {
+      await request("/workers/"+encodeURIComponent(worker.id)+"/actions",{method:"POST",
+        headers:{"Content-Type":"application/json","X-CSRF-Token":session.csrf_token},
+        body:JSON.stringify({action,expected:worker.revision})});
+      setNotice(actionLabels[action]+" · "+worker.name+": verified.");
+    } catch(e) {
+      if(e instanceof ApiError && e.status===401){expire();return;}
+      setNotice(e instanceof ApiError && e.status===409 ?
+        "Action denied or state changed. Check the refreshed status before choosing another action." :
+        "Outcome not verified. Check the refreshed status; do not retry automatically.");
+    } finally {await refresh();setOperationBusy(false);}
+  }
   function navigate(event: React.MouseEvent, target: Panel) {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
-    event.preventDefault(); window.history.pushState({}, "", "/" + target); setActive(target);setNavOpen(false);
+    event.preventDefault(); window.history.pushState({}, "", "/" + target); setActive(target);setNavOpen(false);setConfirmation(null);
   }
   async function logout() {
     try {
@@ -162,26 +203,36 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
           <a className={id===active ? "nav-link selected" : "nav-link"} key={id} href={"/"+id}
             aria-current={id===active ? "page" : undefined} onClick={e => navigate(e,id)}>
             <span className="nav-icon" aria-hidden="true">{icon}</span>{label}</a>)}</div>)}</nav>
-      <div className="sidebar-bottom"><span className="dot" /> Foundation · F01</div>
+      <div className="sidebar-bottom"><span className="dot" /> Worker control · F02</div>
     </aside>
     <div className="workspace">
       <header className="topbar"><button className="mobile-menu secondary" onClick={()=>setNavOpen(!navOpen)} aria-expanded={navOpen} aria-label="Toggle menu">☰</button>
         <span className="breadcrumb">Control Center <span className="muted">/</span> {title}</span>
-        <div className="top-actions"><State text="Engine not connected" /><button className="secondary" onClick={logout}>Sign out</button></div>
+        <div className="top-actions"><State text={overview?.control_connected?"Control connected":"Control unavailable"} /><button className="secondary" onClick={logout}>Sign out</button></div>
       </header>
       <main className="content"><div className="page-title"><div><h1>{title}</h1><p className="muted">Bot-Arbitrage</p></div>
-        {(active==="dashboard" || active==="workers") && <button className="secondary" disabled={busy} onClick={refresh}>{busy ? "Loading…" : "Refresh"}</button>}</div>
+        {(active==="dashboard" || active==="workers") && <button className="secondary" disabled={busy || operationBusy} onClick={refresh}>{busy ? "Loading…" : "Refresh"}</button>}</div>
         {error && <p className="error" role="alert">{error}</p>}
         {active === "dashboard" && <>
           <div className="metrics"><div className="metric"><span>Registered workers</span><strong>{overview?.workers.length ?? "—"}</strong><small>Configured catalog</small></div>
-            <div className="metric"><span>Running workers</span><strong>—</strong><small>Runtime not connected</small></div>
+            <div className="metric"><span>Running workers</span><strong>{overview?.running_count ?? "—"}</strong><small>{overview?.running_count===null || overview?.running_count===undefined?"Incomplete observations":"Observed service state"}</small></div>
             <div className="metric"><span>Opportunities</span><strong>—</strong><small>Feed unavailable</small></div>
             <div className="metric"><span>Trade result</span><strong>—</strong><small>Journal unavailable</small></div>
           </div>
           <Section title="Worker status">{overview ? <WorkersTable workers={overview.workers} /> : <p className="muted">Worker catalog unavailable.</p>}</Section>
         </>}
-        {active === "workers" && <Section title="Registered workers"><div className="notice"><p>Lifecycle control is disabled until F02. No changes will be sent to running services.</p></div>
-          {overview ? <WorkersTable workers={overview.workers} controls /> : <p className="muted">Worker catalog unavailable.</p>}</Section>}
+        {active === "workers" && <Section title="Registered workers">
+          <div className="notice"><p>NetSwap uses cooperative Safe Stop and Dry-Run only for web Start/Restart. Other workers are read-only; active service status is not trading readiness.</p>
+            {!overview?.control_connected && <p>Control channel unavailable. No action can be sent.</p>}</div>
+          {notice && <p className="notice" role="status">{notice}</p>}
+          {operationBusy && <p role="status" className="notice">Waiting for verified service outcome. Do not repeat the operation.</p>}
+          {confirmation && <div className="confirm-box" role="alertdialog" aria-label="Confirm worker operation">
+            <h2>{actionLabels[confirmation.action]} {confirmation.worker.name}?</h2>
+            <p className="muted">{confirmation.action==="stop"?"This requests a safe stop and clears reboot intent. It does not force-kill the service.":confirmation.action==="select_dry_run"?"Requires stopped, reconciled NetSwap. This does not start the service.":"This changes only the selected worker. The observed state will be rechecked before execution."}</p>
+            <div className="worker-actions"><button className="secondary" onClick={()=>setConfirmation(null)}>Cancel</button><button className="primary" onClick={execute}>Confirm {actionLabels[confirmation.action]}</button></div>
+          </div>}
+          {overview ? <WorkersTable workers={overview.workers} controls busy={busy || operationBusy || !!confirmation}
+            onAction={(worker,action)=>setConfirmation({worker,action})}/> : <p className="muted">Worker catalog unavailable.</p>}</Section>}
         {active === "security" && <Security session={session} expire={expire} />}
         {active !== "dashboard" && active !== "workers" && active !== "security" && <PendingPanel panel={active} />}
       </main>

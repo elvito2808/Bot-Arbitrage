@@ -1,4 +1,4 @@
-# F01 template only. Not installed or enabled by install.sh.
+# F02 template only. Not installed or enabled by install.sh.
 [Unit]
 Description=Bot-Arbitrage web dashboard (local access only)
 After=network.target
@@ -10,6 +10,7 @@ Group=bot-dashboard
 WorkingDirectory=/opt/bot-arbitrage-web
 Environment=DASHBOARD_STATE_DIR=/var/lib/bot-dashboard
 Environment=DASHBOARD_ORIGIN=http://127.0.0.1:8765
+Environment=DASHBOARD_CONTROL=0
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/opt/bot-arbitrage-web/.web-venv/bin/python -m web.backend
 StateDirectory=bot-dashboard

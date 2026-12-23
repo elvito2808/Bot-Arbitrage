@@ -13,6 +13,7 @@ class Settings:
     dist: Path
     idle_seconds: int = 1800
     absolute_seconds: int = 28800
+    control_enabled: bool = False
 
     def __post_init__(self):
         try:
@@ -48,8 +49,11 @@ class Settings:
 
     @classmethod
     def from_env(cls):
+        flag = os.environ.get("DASHBOARD_CONTROL", "0")
+        if flag not in ("0", "1"):
+            raise ValueError("DASHBOARD_CONTROL must be 0 or 1")
         return cls(os.environ["DASHBOARD_ORIGIN"], Path(os.environ["DASHBOARD_STATE_DIR"]),
-                   Path(__file__).resolve().parents[1] / "frontend" / "dist")
+                   Path(__file__).resolve().parents[1] / "frontend" / "dist", control_enabled=flag=="1")
 
 
 def _is_loopback(host):

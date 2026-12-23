@@ -1,5 +1,6 @@
 """Pure registry: no import of trading adapters, no systemctl/network access."""
 from dataclasses import dataclass, asdict
+from control_protocol import UNITS
 
 PANELS = (
     ("dashboard", "Dashboard"), ("workers", "Workers"),
@@ -31,7 +32,14 @@ WORKERS = (
 )
 
 
-def worker_catalog():
-    return [dict(asdict(w), state="unknown", observed_at=None, mode=None,
-                 controls_available=False, reason="Lifecycle integration pending (F02).")
+assert tuple(w.id for w in WORKERS) == tuple(UNITS)
+
+
+def worker_catalog(statuses=None):
+    if statuses is None:
+        from .control import unavailable
+        statuses = [unavailable(w.id) for w in WORKERS]
+    by_id = {row["id"]: row for row in statuses}
+    return [dict(asdict(w), **{k:v for k,v in by_id[w.id].items() if k != "id"},
+                 controls_available=bool(by_id[w.id]["actions"]))
             for w in WORKERS]

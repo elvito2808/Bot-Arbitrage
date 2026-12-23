@@ -154,6 +154,14 @@ class AuthStore:
             db.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash(token),))
             self._audit(db, "auth.logout", "success", now)
 
+    def record_operation(self, worker, action, result):
+        # Only server-side validated registry IDs, enum actions and fixed results.
+        from control_protocol import ACTIONS, RESULTS, UNITS
+        if worker not in UNITS or action not in ACTIONS or result not in (*RESULTS, "requested"):
+            raise ValueError("Invalid audit event")
+        with self.connect() as db:
+            self._audit(db, f"worker.{worker}.{action}", result, int(self.clock()))
+
     def audit(self):
         with self.connect() as db:
             return [dict(row) for row in db.execute(
