@@ -6,6 +6,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
 Type=simple
 User=bot-peer-%i
 Group=bot-peer-%i

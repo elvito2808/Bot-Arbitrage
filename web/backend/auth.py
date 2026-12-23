@@ -175,6 +175,11 @@ class AuthStore:
         with self.connect() as db:
             self._audit(db,f"connection.{worker}.{action}",result,int(self.clock()))
 
+    def record_notification(self,action,result):
+        from control_protocol import RESULTS
+        if action not in ("notifications_save","notifications_test") or result not in (*RESULTS,"requested"):raise ValueError()
+        with self.connect() as db:self._audit(db,"notification."+action,result,int(self.clock()))
+
     def audit(self):
         with self.connect() as db:
             return [dict(row) for row in db.execute(

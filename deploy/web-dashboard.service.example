@@ -4,6 +4,9 @@ Description=Bot-Arbitrage web dashboard (local access only)
 After=network.target
 
 [Service]
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
 Type=simple
 User=bot-dashboard
 Group=bot-dashboard

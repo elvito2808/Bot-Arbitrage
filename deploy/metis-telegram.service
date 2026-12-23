@@ -6,6 +6,9 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
 User=metis-telegram
 Group=metis-telegram
 WorkingDirectory=/opt/metis-bot

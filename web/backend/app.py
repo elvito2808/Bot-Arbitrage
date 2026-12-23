@@ -94,6 +94,15 @@ class ConfigBackup(BaseModel):
     expected: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class NotificationSave(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    expected:str=Field(pattern=r"^[a-f0-9]{64}$")
+    policy:dict
+
+class NotificationTest(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    expected:str=Field(pattern=r"^[a-f0-9]{64}$")
+
 class WorkerAction(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     action: Literal["start","stop","restart","enable_boot","disable_boot","select_dry_run"]
@@ -141,7 +150,7 @@ def create_app(settings=None, *, clock=None, control=None):
 
     @app.get(API + "/health")
     def health():
-        return {"status": "ok", "phase": "F05", "engine_connected": False}
+        return {"status": "ok", "phase": "F06", "engine_connected": False}
 
     @app.post(API + "/auth/login")
     def login(data: Login, request: Request, response: Response):
@@ -369,6 +378,45 @@ def create_app(settings=None, *, clock=None, control=None):
             if since and until and since>until or before is not None and not 1<=before<=2**53-1:raise ValueError()
         except ValueError:raise HTTPException(422,"Invalid history filter") from None
         return finance_response(dict(action="trade_history",mode=mode,route=route,state=state,before=before,since=since,until=until))
+
+    def operations(message,mutation=False):
+        from .operations import validate as validate_ops
+        action=message["action"]
+        if mutation:
+            try:store.record_notification(action,"requested")
+            except Exception:raise HTTPException(503,"Audit unavailable; operation not sent") from None
+        try:response=validate_ops(message,manager.operations(message))
+        except Exception:response={"result":"unavailable"}
+        result=response["result"]
+        if mutation:
+            try:store.record_notification(action,result)
+            except Exception:raise HTTPException(503,"Outcome audit unavailable; refresh notifications") from None
+        return JSONResponse(response,status_code=200 if result=="success" else 409 if result in ("denied","busy") else 503)
+
+    @app.get(API+"/notifications")
+    def notifications(request:Request):
+        require_session(request)
+        return operations({"action":"notifications_get"})
+
+    @app.post(API+"/notifications/save")
+    def notification_save(data:NotificationSave,request:Request):
+        require_csrf(request)
+        if request.headers.get("content-type","").split(";")[0].strip().lower()!="application/json":raise HTTPException(415,"JSON required")
+        from notification_schema import policy
+        try:policy(data.policy)
+        except (ValueError,TypeError):raise HTTPException(422,"Invalid notification settings") from None
+        return operations(dict(action="notifications_save",**data.model_dump()),True)
+
+    @app.post(API+"/notifications/test")
+    def notification_test(data:NotificationTest,request:Request):
+        require_csrf(request)
+        if request.headers.get("content-type","").split(";")[0].strip().lower()!="application/json":raise HTTPException(415,"JSON required")
+        return operations(dict(action="notifications_test",**data.model_dump()),True)
+
+    @app.get(API+"/system")
+    def system_monitor(request:Request):
+        require_session(request)
+        return operations({"action":"system_monitor"})
 
     @app.get(API + "/audit")
     def audit(request: Request):

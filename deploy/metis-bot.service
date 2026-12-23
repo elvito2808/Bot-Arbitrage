@@ -6,6 +6,9 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
 Type=simple
 User=metis-bot
 Group=metis-bot

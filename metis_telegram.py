@@ -45,6 +45,7 @@ def api(token, method, **payload):
 
 def deliver(store, send):
     now = time.time()
+    with store.db:store.expire_tests(now)
     if now < store.get("rate", 0):
         return
     row = store.db.execute("SELECT id,body,tries FROM queue WHERE due<=? ORDER BY rank,rowid LIMIT 1",
@@ -52,6 +53,16 @@ def deliver(store, send):
     if not row:
         return
     identity, body, tries = row
+    tracked=store.db.execute("SELECT event,expires FROM dashboard_delivery WHERE queue_id=?",(identity,)).fetchone()
+    test=tracked is not None and tracked[0]=="test"
+    if test:
+        # At most one outbound attempt; never retry an ambiguous test send.
+        with store.db:
+            store.db.execute("DELETE FROM queue WHERE id=?",(identity,))
+            if now>=tracked[1]:
+                store.delivery(identity,"expired")
+                return
+            store.delivery(identity,"unverified",attempt=True)
     try:
         send(body)
     except Exception as error:
@@ -59,11 +70,15 @@ def deliver(store, send):
         delay = max(retry, min(300, 2**min(tries+1, 9)))
         with store.db:
             store.put("rate", time.time()+max(1, retry))
-            store.db.execute("UPDATE queue SET due=?, tries=tries+1 WHERE id=?", (time.time()+delay, identity))
+            if test and isinstance(error,Retry):store.delivery(identity,"failed")
+            if not test:
+                store.db.execute("UPDATE queue SET due=?, tries=tries+1 WHERE id=?", (time.time()+delay, identity))
+                store.delivery(identity,"retrying",attempt=True)
     else:
         with store.db:
             store.put("rate", time.time()+1)
             store.db.execute("DELETE FROM queue WHERE id=?", (identity,))
+            store.delivery(identity,"sent",attempt=not test)
 
 
 def systemctl(*args):
@@ -263,9 +278,9 @@ def monitor():
                         store.put("service_state", [current, invocation])
                         if previous and current != "active":
                             mode = store.get("mode", "Mode unknown")
-                            store.enqueue(2, mode + " Trading service " + current)
+                            store.alert("service","ERROR" if current=="failed" else "INFO",mode,2,mode + " Trading service " + current)
                         if previous and current == previous[0] == "active":
-                            store.enqueue(2, store.get("mode", "Mode unknown") + " Trading service restarted")
+                            store.alert("service","INFO",store.get("mode"),2,store.get("mode", "Mode unknown") + " Trading service restarted")
         except (OSError, subprocess.SubprocessError):
             pass
         time.sleep(5)
@@ -273,7 +288,27 @@ def monitor():
 
 def sender(token, chat):
     store = Store(DATABASE)
+    from notification_schema import DIRECTORY, RUNTIME, test_request, read_public, load_policy, revision
+    from telemetry_writer import atomic
+    from telemetry_schema import HEX32
+    last=0
     while True:
+        now=time.time()
+        try:
+            request=test_request(read_public(DIRECTORY/"test.json"))
+            with store.db:store.test_alert(request,now)
+        except Exception:pass
+        if now-last>=2:
+            try:
+                invocation=os.getenv("INVOCATION_ID","")
+                if HEX32.fullmatch(invocation):
+                    try:applied=revision(load_policy())
+                    except Exception:applied=None
+                    atomic(RUNTIME,dict(invocation=invocation,at=now,revision=applied,
+                        queued=store.db.execute("SELECT count(*) FROM queue").fetchone()[0],
+                        history=store.dashboard_history()))
+                last=now
+            except Exception:pass
         deliver(store, lambda body: api(token, "sendMessage", chat_id=chat, text=body,
                                        link_preview_options={"is_disabled": True}))
         time.sleep(.25)

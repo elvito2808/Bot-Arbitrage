@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import "./style.css";
 import { Configuration } from "./configuration";
 import { LivePanels } from "./live";
+import { Notifications, SystemMonitor } from "./operations";
 import { FinanceDashboard, Opportunities, Balances, Trades } from "./finance";
 
 const apiRoot = "/api/v1";
@@ -110,9 +111,7 @@ function WorkersTable({ workers, controls, busy, onAction }: { workers: Worker[]
         <span className="muted">Unavailable</span>}</div></td>}</tr>)}</tbody></table>
   </div>;
 }
-const pending: Record<Exclude<Panel, "dashboard" | "workers" | "configuration" | "security" | "prices" | "logs" | "connections" | "opportunities" | "balances" | "trades">, { phase: string; description: string; headers: string[] }> = {
-  notifications: {phase:"F06", description:"The Telegram companion is not connected. Test messages are disabled.", headers:["Time", "Event", "Delivery"]},
-  system: {phase:"F06", description:"Server telemetry is not connected. Resource usage has not been measured.", headers:["Metric", "Value", "Sample time"]},
+const pending: Record<Exclude<Panel, "dashboard" | "workers" | "configuration" | "security" | "prices" | "logs" | "connections" | "opportunities" | "balances" | "trades" | "notifications" | "system">, { phase: string; description: string; headers: string[] }> = {
   updates: {phase:"F07", description:"Deployment and backup management are not connected. No production changes are possible from this dashboard.", headers:["Operation", "Version", "Status", "Time"]},
 };
 function PendingPanel({ panel }: { panel: keyof typeof pending }) {
@@ -237,7 +236,9 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
         {active==="opportunities"&&<Opportunities request={request} expire={expire}/>}
         {active==="balances"&&<Balances request={request} expire={expire}/>}
         {active==="trades"&&<Trades request={request} expire={expire}/>}
-        {active !== "dashboard" && active !== "workers" && active !== "configuration" && active !== "security" && active !== "prices" && active !== "logs" && active !== "connections" && active !== "opportunities" && active !== "balances" && active !== "trades" && <PendingPanel panel={active} />}
+        {active==="notifications"&&<Notifications request={request} csrf={session.csrf_token} expire={expire}/>}
+        {active==="system"&&<SystemMonitor request={request} csrf={session.csrf_token} expire={expire}/>}
+        {active==="updates"&&<PendingPanel panel={active}/>}
       </main>
     </div>
   </div>;

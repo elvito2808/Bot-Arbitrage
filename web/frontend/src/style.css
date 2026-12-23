@@ -132,3 +132,7 @@ td small {margin-top:4px;}
 .trade-detail .details dd,.finance-opps .details dd{overflow-wrap:anywhere;min-width:0}
 @media(max-width:900px){.finance-opps,.finance-summary-grid{grid-template-columns:1fr}}
 @media(max-width:600px){.trade-detail summary{grid-template-columns:1fr 1fr}.trade-detail summary span:first-child{grid-column:span 2}.trade-detail .details,.finance-opps .details{grid-template-columns:1fr}}
+.ops-checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.75rem;margin:.75rem 0}
+.ops-check{display:flex;align-items:center;gap:.55rem;font-weight:500;min-height:32px}
+.ops-check input{width:18px;height:18px;accent-color:#34d399}
+.ops-progress{width:100%;height:.5rem;accent-color:#34d399}
