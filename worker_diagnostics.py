@@ -30,7 +30,7 @@ def check(name):
         return import_module(CHECKS[name]).main()
     except Exception as error:
         # Includes RPC validation failures; never fall back to a stale price.
-        print(f"{name}: diagnostic unavailable ({type(error).__name__}). No quote available.")
+        print(f"{name}: diagnostic unavailable ({type(error).__name__}: {error}). No quote available.")
         return 1
 
 
