@@ -47,8 +47,25 @@ subprocess.run(["chown","-hR","root:root",str(slot)],check=True)
 if fingerprint(slot,0)!=before:raise SystemExit("Seal changed")
 def runner(cmd,cwd):
     from release_manager import sandbox
+    from unittest.mock import patch
     print("Testing:",cmd[0],cmd[-1],flush=True)
-    sandbox(cmd,cwd)
+    # Keep the identical installed sandbox. Only expose a bounded failure log
+    # to the local owner terminal, never to the dashboard or catalog.
+    original_run=subprocess.run
+    def capture(args,**kwargs):
+        kwargs.update(stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors="replace")
+        try:
+            return original_run(args,**kwargs)
+        except subprocess.CalledProcessError as error:
+            print((error.stdout or "")[-24000:],flush=True)
+            raise
+        except subprocess.TimeoutExpired as error:
+            output=error.stdout or ""
+            if isinstance(output,bytes):output=output.decode(errors="replace")
+            print(output[-24000:],flush=True)
+            raise
+    with patch.object(subprocess,"run",side_effect=capture):
+        sandbox(cmd,cwd)
 record=Releases(runner=runner).test(sha)
 print(record,flush=True)
 if any(v!="pass" for v in record["tests"].values()):raise SystemExit("TEST GATE FAILED")

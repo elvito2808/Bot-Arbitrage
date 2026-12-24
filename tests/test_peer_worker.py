@@ -70,12 +70,17 @@ class PeerServiceTests(unittest.TestCase):
             self.assertEqual(result["sequence"],2)
             self.assertIsNone(result["quote"])
 
-    def test_mmfinance_reader_explicitly_no_account(self):
+    @patch("connection_config.slot", return_value="primary")
+    def test_mmfinance_reader_explicitly_no_account(self, _fixture_slot):
         result=dict(quote(),height=10,received_at=99,base_decimals=18,quote_decimals=6,
                     amount_atomic="500000000000000000000",reserve_base="3000",reserve_quote="1000",
                     buy_price="1",sell_price="0.9",status="diagnostic_quote",calldata="SECRET")
-        with patch("peer_worker.ReadOnlyRpc") as rpc, patch("dex.mmfinance.worker.qualify",return_value=result) as qualify:
+        from peer_configuration import runtime
+        with TemporaryDirectory() as d, \
+                patch("peer_configuration.runtime", side_effect=lambda worker: runtime(worker, Path(d)/"absent")) as fixture, \
+                patch("peer_worker.ReadOnlyRpc") as rpc, patch("dex.mmfinance.worker.qualify",return_value=result) as qualify:
             data=peer.quote_reader(WORKER)()
+            fixture.assert_called_once_with(WORKER)
             self.assertEqual(qualify.call_args.kwargs["account"],None)
             self.assertEqual(qualify.call_args.args[0],rpc.return_value)
             self.assertNotIn("calldata",data)

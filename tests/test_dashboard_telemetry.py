@@ -202,6 +202,17 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(result["sell_deviation_pct"],"14.285714")
         self.assertEqual(result["buy_price"],q["buy_price"])
 
+    def test_unreadable_rpc_slot_is_not_treated_as_missing(self):
+        from connection_config import resolve
+        primary=Mock(return_value="https://primary.invalid")
+        with patch("connection_config.read",side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                resolve(PEER,primary)
+        primary.assert_not_called()
+        with patch("connection_config.read",side_effect=FileNotFoundError):
+            self.assertEqual(resolve(PEER,primary),"https://primary.invalid")
+        primary.assert_called_once_with()
+
     def test_endpoint_resolver_never_silently_fails_over(self):
         from connection_config import resolve
         primary=Mock(return_value="https://primary.invalid")

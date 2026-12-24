@@ -95,7 +95,8 @@ class UbeswapTest(unittest.TestCase):
         self.rpc = Celo()
         self.dex = c.Ubeswap(self.rpc, clock=lambda: 100)
 
-    def test_exact_pool_and_pricing_vector(self):
+    @patch("connection_config.slot", return_value="primary")
+    def test_exact_pool_and_pricing_vector(self, _fixture_slot):
         self.assertEqual(c.CHAIN_ID, 42220)
         self.assertEqual(PAIR.base, "0x471ece3750da237f93b8e339c536989b8978a438")
         self.assertEqual(PAIR.quote, "0x918146359264c492bd6934071c6bd31c854edbc3")

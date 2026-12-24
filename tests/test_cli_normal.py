@@ -197,7 +197,8 @@ class OperatorTests(unittest.TestCase):
             service.serve(self.path, self.root, Event())
         normal.assert_not_called()
 
-    def test_cli_normal_service_submits_synthetic_pair_and_recovers_without_resend(self):
+    @patch("connection_config.slot", return_value="primary")
+    def test_cli_normal_service_submits_synthetic_pair_and_recovers_without_resend(self, _fixture_slot):
         self.choose("2")
         for path in self.source.iterdir():
             (self.root / ("account_" + path.name)).write_bytes(path.read_bytes())
@@ -292,7 +293,8 @@ class OperatorTests(unittest.TestCase):
         log.error.assert_called_once()
         self.assertNotIn("test-only-hidden", str(log.method_calls))
 
-    def test_running_normal_applies_settings_and_fences_old_session(self):
+    @patch("connection_config.slot", return_value="primary")
+    def test_running_normal_applies_settings_and_fences_old_session(self, _fixture_slot):
         from dex.netswap.normal import NormalWorker
         self.choose("2")
         for path in self.source.iterdir():

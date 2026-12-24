@@ -257,7 +257,8 @@ class TradeTest(unittest.TestCase):
     def test_paired_failed(self):
         self._paired_case("failed", "failed", "FAILED")
 
-    def test_normal_worker_routes_through_shared_journal_and_drains(self):
+    @patch("connection_config.slot", return_value="primary")
+    def test_normal_worker_routes_through_shared_journal_and_drains(self, _fixture_slot):
         from dex.netswap.normal import NormalWorker
         from metis_service import ServiceSettings
         from dex.netswap.config import M_USDT, Settings

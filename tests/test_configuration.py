@@ -218,7 +218,8 @@ class ConfigTests(unittest.TestCase):
         self.history.chmod(0o777)
         self.assertEqual(self.store.dispatch(dict(action="config_get",scope=GENERAL))["result"],"unavailable")
 
-    def test_all_peer_clients_consume_profile_values_and_no_account(self):
+    @patch("connection_config.slot", return_value="primary")
+    def test_all_peer_clients_consume_profile_values_and_no_account(self, _fixture_slot):
         for worker,module,constructor in ((MM,"dex.mmfinance.worker","qualify"),
                                             (QUICK,"dex.quickswap.client","QuickSwap"),
                                             (UBE,"dex.ubeswap.client","Ubeswap")):
