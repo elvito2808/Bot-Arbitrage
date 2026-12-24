@@ -17,7 +17,10 @@ to Safe Stop each worker and disable boot intent before activation. Stop
 and reconcile using the CLI if a worker cannot stop cleanly; do not
 force-kill. Type ACTIVATE at the prompt only after verifying workers stopped.
 A root-only verified backup precedes the code switch. No worker starts
-automatically. Existing Dry-Run guard remains installed.
+automatically. Existing Dry-Run guard remains installed. A missing
+/etc/metis-bot/approved-mode is the expected disarmed state from F09-A;
+never create the marker to satisfy the upgrade preflight. Conflicting
+approvals or non-Dry-Run configuration are rejected.
 
 When prompted, enter the existing admin password in the SSH terminal, add
 the displayed setup key manually to a time-based authenticator on the

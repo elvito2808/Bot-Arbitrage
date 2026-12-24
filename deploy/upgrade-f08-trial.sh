@@ -12,7 +12,7 @@ test "$(git rev-parse HEAD)" = "$SHA"
 test -z "$(git status --porcelain)"
 test "$(readlink "$ROOT/current")" = "versions/$OLD"
 test -f /etc/systemd/system/metis-bot.service.d/99-trial-safety.conf
-/usr/bin/python3 -EsB -c "import json;from pathlib import Path;assert json.loads(Path('/etc/metis-bot/service.json').read_text())['mode']=='Dry-Run';assert Path('/etc/metis-bot/approved-mode').read_text().strip()=='Dry-Run'"
+/usr/bin/python3 -EsB tools/trial_preflight.py
 test ! -e "$SLOT"
 ! pgrep -u bot-release-test >/dev/null
 test -t 0
@@ -77,19 +77,23 @@ restore_old_surfaces(){
 trap restore_old_surfaces ERR
 cd /opt/metis-bot
 .venv/bin/python -EsB - "$SHA" "$OLD" <<'PY'
-import sys
-from release_manager import Releases
+import sys,subprocess
+from release_manager import Releases,ROOT
 from maintenance_queue import Queue
 from maintenance_vault import Vault
 from maintenance_schema import LIMIT
 sha,old=sys.argv[1:]
+def backup():
+    # Releases.switch calls this inside its existing locked, idle guard.
+    subprocess.run(["/usr/bin/python3","-EsB",str(ROOT/"versions"/sha/"web/tools/trial_preflight.py")],check=True)
+    return Vault().create()
 q=Queue()
 with q.lock():
     c=q.read()
     if c["active"]!=old or any(j["state"] in ("pending","running") for j in c["jobs"]):
         raise SystemExit("Catalog not idle")
     record=next(r for r in c["releases"] if r["sha"]==sha)
-    backup=Releases().switch(sha,record,old,Vault().create)
+    backup=Releases().switch(sha,record,old,backup)
     c.update(active=sha,previous=old,backups=[backup,*c["backups"]][:LIMIT])
     q.write(c)
 print("=== VERIFIED BACKUP AND RELEASE SWITCH ===")
