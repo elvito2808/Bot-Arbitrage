@@ -1,6 +1,7 @@
 """Offline notification and isolation checks. Never open a network connection."""
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
 import queue
 import socket
@@ -12,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import metis_telegram as tg
+from lifecycle_lock import lifecycle_lock
 import notify_events as events
 from telegram_store import ASSETS, Store, report
 
@@ -27,6 +29,12 @@ class TelegramTest(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        lock = self.root/"lifecycle.lock"
+        lock.touch(mode=0o600)
+        guard = patch.object(tg, "lifecycle_lock",
+                             side_effect=lambda: lifecycle_lock(lock, owner_uid=os.geteuid()))
+        guard.start()
+        self.addCleanup(guard.stop)
         self.open_store()
         self.before = dict.fromkeys(ASSETS, "100")
         self.after = dict(zip(ASSETS, ["99", "105", "100.9", "97", "100"]))

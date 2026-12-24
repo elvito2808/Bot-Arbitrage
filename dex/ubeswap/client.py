@@ -101,11 +101,11 @@ class Quote:
 class Ubeswap:
     worker_id = WORKER_ID
 
-    def __init__(self, rpc=None, *, pair=PAIR, clock=time):
-        if not isinstance(pair, Pair):
+    def __init__(self, rpc=None, *, pair=PAIR, validity=VALIDITY, clock=time):
+        if not isinstance(pair, Pair) or type(validity) is not int or not 1 <= validity <= 60:
             raise ValueError("expected Ubeswap Pair configuration")
         self.rpc = ReadOnlyRpc(celo_endpoint()) if rpc is None else rpc
-        self.pair = pair
+        self.pair, self.validity = pair, validity
         self.clock = clock
 
     def _calls(self, block, calls):
@@ -172,7 +172,7 @@ class Ubeswap:
         block = head["number"]
         number = quantity(block)
         stamp = int(self.clock())
-        if not 0 <= stamp - quantity(head["timestamp"]) < VALIDITY:
+        if not 0 <= stamp - quantity(head["timestamp"]) < self.validity:
             raise RpcError("invalid or stale Celo head")
         base, stable, base_scale, quote_scale = self.validate(block)
         amount = atomic(p.amount, base_scale)
@@ -191,7 +191,7 @@ class Ubeswap:
             unit_ratio = Decimal(10**base_scale) / Decimal(10**quote_scale)
             buy_price = Decimal(buy) * unit_ratio / Decimal(amount)
             sell_price = Decimal(sell) * unit_ratio / Decimal(amount)
-        quote = Quote(number, head["hash"], stamp, stamp + VALIDITY, amount, buy, sell,
+        quote = Quote(number, head["hash"], stamp, stamp + self.validity, amount, buy, sell,
                       buy_price, sell_price, base, stable, base_scale, quote_scale)
         self._check(quote)
         return quote

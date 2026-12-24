@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import time
 
 from balance_manager import Resource
 
@@ -83,6 +84,10 @@ class ExecutionJournal(ABC):
                     policy TEXT NOT NULL, resources TEXT NOT NULL, state TEXT NOT NULL,
                     realized TEXT
                 );
+                CREATE TABLE IF NOT EXISTS arb_dashboard_times (
+                    trade TEXT PRIMARY KEY REFERENCES arb_trades(id),
+                    started_at REAL NOT NULL, settled_at REAL
+                );
                 DROP INDEX IF EXISTS arb_open_worker;
                 CREATE UNIQUE INDEX arb_open_worker
                     ON arb_trades(worker) WHERE state NOT IN ('COMPLETE','FIRST_FAILED','ABORTED','FAILED','INCOMPLETE_FINAL');
@@ -143,6 +148,7 @@ class ExecutionJournal(ABC):
                 json.dumps([asdict(resource) for resource in resources]), json.dumps(baseline),
                 json.dumps([[asdict(key), str(amount)] for key, amount in floors.items()]),
             ))
+            db.execute("INSERT INTO arb_dashboard_times(trade,started_at) VALUES (?,?)",(identity,time.time()))
 
     def trade(self, worker):
         with self._connect(self.path) as db:
@@ -193,6 +199,8 @@ class ExecutionJournal(ABC):
                         json.dumps(disposition) if disposition is not None else None, trade))
             if updated.rowcount != 1:
                 raise RuntimeError("trade already terminal or missing")
+            if state in self.TERMINAL:
+                db.execute("UPDATE arb_dashboard_times SET settled_at=? WHERE trade=?",(time.time(),trade))
 
     def uncertain_resources(self, exclude):
         with self._connect(self.path) as db:

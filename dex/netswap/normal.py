@@ -1,5 +1,7 @@
 """Normal service composition. Single NetSwap mode, live ownership and durable recovery."""
 import notify_events as notify
+import finance_publish as finance
+import telemetry_writer as telemetry
 from dataclasses import replace
 import os
 import re
@@ -214,6 +216,7 @@ class NormalWorker:
                 report.finish()
 
     def _tick(self, pending, draining, continue_trade, refresh, report):
+        finance.clear()
         frame = {}
         for name, (worker, controls) in self.routes.items():
             if pending and name not in pending:
@@ -245,7 +248,7 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
     from logging_utils import worker_logging
     if settings.mode != "Normal" or ownership() is not True:
         raise ReadinessError("Normal requires a running service with the shared lock")
-    log, trades = worker_logging("METIS", state / "logs", chain_id=CHAIN_ID)
+    log, trades = worker_logging("METIS", state / "logs", level=settings.log_level, chain_id=CHAIN_ID)
     try:
         base = build_worker(log)
     except (ValueError, OSError, TypeError):
@@ -261,7 +264,11 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
             try:
                 check_recovery(journal, base.wallet, uid)
                 verify_exchange(uid, credentials)
+                from telemetry_writer import send
+                send("permissions","verified")
             except SetupError as error:
+                from telemetry_writer import send
+                send("permissions","failed")
                 raise ReadinessError(str(error)) from None
     except ReadinessError as error:
         log.error("Normal startup failed: %s", error)
@@ -279,8 +286,13 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
     session = ExecutionSession(journal, ownership, current_mode)
     while not stop.is_set():
         timer = BalanceTimer()
-        market.settings = replace(market.settings, freshness=10, balance_interval=settings.balance_interval)
+        from dex.netswap.service import apply_market_settings
+        apply_market_settings(market, settings)
+        log.setLevel(settings.log_level)
         worker = NormalWorker(base, market, settings, session, uid, trades, stop, signing_key=key)
+        from telemetry_writer import net_config
+        net_config(settings)
+        telemetry.net_config(settings)
         cancel = Event()
         lock = Lock()
         routes = [coordinator.dex.dex for coordinator, _ in worker.routes.values()]
@@ -289,13 +301,15 @@ def serve_normal(config_path, settings, state, stop, ownership, build_worker, bu
 
         def read_balances(*, final=False):
             with lock, read_budget(10 if final else 30, None if final else cancel):
+                finance.clear_balance()
                 balances = notify.observed("KuCoin", market.balances, refresh=True)
                 values = {}
                 for coordinator, controls in worker.routes.values():
                     if (controls.enabled and not coordinator.dex.dex.invalid) or coordinator.pending:
                         snapshot = notify.observed("Metis", coordinator.dex.available)
-                        if notify.enabled():
-                            values.update(snapshot)
+                        values.update(snapshot)
+                finance.real_balance(values,balances,settings.balance_interval,
+                    max((controls.reserve for _,controls in worker.routes.values() if controls.enabled),default=None))
                 if notify.enabled():
                     public = notify.real(values)
                     public.update({"KUCOIN/" + k: str(v.available) for k, v in balances.items()

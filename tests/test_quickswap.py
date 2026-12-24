@@ -86,7 +86,7 @@ class Qualification(unittest.TestCase):
     def test_reverse_order_same_addresses(self):
         p = replace(PAIR, base=PAIR.quote, quote=PAIR.base, base_decimals=6, quote_decimals=18)
         self.rpc.calls["getReserves"] = (10**24, 123456000000, 0)
-        with patch.object(c, "PAIR", p):
+        with patch.object(self.dex, "pair", p):
             self.assertEqual(self.dex.quote().buy, BUY)
 
     def test_rounding_and_invalid_liquidity(self):
@@ -104,7 +104,7 @@ class Qualification(unittest.TestCase):
                          ("getAmountsOut", (AMOUNT, SELL+1)), ("getReserves", RpcError("timeout"))]:
             with self.subTest(key=key), patch.dict(self.rpc.calls, {key: bad}), self.assertRaises(RpcError):
                 self.dex.quote()
-        with patch.object(c, "PAIR", replace(PAIR, pool=WALLET)), self.assertRaises(RpcError):
+        with patch.object(self.dex, "pair", replace(PAIR, pool=WALLET)), self.assertRaises(RpcError):
             self.dex.quote()
         for key, value in [("eth_chainId", "0x1"), ("eth_getCode", "0x"),
                            ("canonical", dict(self.rpc.head, hash="0x" + "22"*32))]:

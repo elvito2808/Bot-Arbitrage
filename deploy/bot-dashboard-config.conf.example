@@ -1,0 +1,6 @@
+# F03 template, installed only during F09; no credentials in these paths.
+d /etc/bot-dashboard-workers 0755 root root -
+d /var/lib/bot-dashboard-config 0700 root root -
+d /etc/bot-dashboard-notifications 0755 root root -
+d /var/lib/bot-dashboard-maintenance 0700 root root -
+d /var/lib/bot-release-vault 0700 root root -

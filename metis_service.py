@@ -1,5 +1,6 @@
 """METIS service. Select the launch path from validated NetSwap settings."""
 import notify_events as notify
+import telemetry_writer as telemetry
 import argparse
 import os
 from dataclasses import replace
@@ -21,7 +22,7 @@ from network_read import read_budget
 from paper_trading import PaperLedger, read_balances
 
 from dex.netswap.service import BalanceTimer as BalanceTimer, ServiceSettings as ServiceSettings
-from dex.netswap.service import MissionWorker, config, diagnostic, initialize, monitor_liquidity
+from dex.netswap.service import MissionWorker, config, diagnostic, initialize, monitor_liquidity, apply_market_settings
 
 
 def reconciled_history(manifest):
@@ -55,14 +56,15 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
     manifest = settings_path.with_name("journals.json")
     if manifest.exists():
         reconciled_history(manifest)
-    log, trades = worker_logging("METIS", state / "logs", chain_id=1088)
+    log, trades = worker_logging("METIS", state / "logs", level=settings.log_level, chain_id=1088)
     base = _metis_worker(log)
     market = _market(False)
     base.dex.settings = settings
-    market.settings = replace(market.settings, freshness=10, balance_interval=settings.balance_interval)
+    apply_market_settings(market, settings)
     ledger = PaperLedger(state / "paper.sqlite3", read_balances(settings_path.with_name("balances.json")),
                          new_session=True)
     worker = MissionWorker(base.dex, base.wallet, market, ledger, trades, log)
+    telemetry.net_config(settings)
     if not initialize(worker.routes.values(), stop, log):
         return
     notify.emit("ok", key="Service startup")
@@ -103,7 +105,9 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
                 if updated != worker.dex.settings:
                     worker.configure(updated)
                     notify.configure(updated)
-                    market.settings = replace(market.settings, balance_interval=updated.balance_interval)
+                    apply_market_settings(market, updated)
+                    telemetry.net_config(updated)
+                    log.setLevel(updated.log_level)
                     with worker.cycle_lock:
                         if not initialize(worker.routes.values(), stop, log):
                             break
@@ -151,7 +155,17 @@ def main():
     try:
         with service_ownership(options.state), execution_ownership() as ownership:
             stage = "Service startup: check mode, account, configuration and journal permissions"
-            serve(options.config, options.state, stop, ownership=ownership)
+            telemetry.start(options.state,"metis_netswap")
+            try:
+                serve(options.config, options.state, stop, ownership=ownership)
+            except ReadinessError:
+                telemetry.log("startup_failed")
+                raise
+            except Exception:
+                telemetry.log("service_failed")
+                raise
+            finally:
+                telemetry.stop()
     except ReadinessError as error:
         notify.emit("error", key="Service startup", critical=True)
         # Only fixed messages from account and journal validation reach the console.
@@ -160,6 +174,7 @@ def main():
         notify.emit("error", key="Service failure", critical=True)
         raise SystemExit(diagnostic(stage, error)) from None
     finally:
+        telemetry.stop()
         notify.shutdown()
 
 
