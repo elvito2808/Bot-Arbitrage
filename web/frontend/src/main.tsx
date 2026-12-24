@@ -24,7 +24,7 @@ const panels = [
   ["security", "Security", "◇", "Administration"],
 ] as const;
 type Panel = typeof panels[number][0];
-type Session = { username: string; created_at: number; absolute_expires_at: number; csrf_token: string };
+type Session = { username: string; created_at: number; absolute_expires_at: number; csrf_token: string; mfa_enabled: boolean; idle_expires_at: number; fresh_until: number | null };
 type Action = "start" | "stop" | "restart" | "enable_boot" | "disable_boot" | "select_dry_run";
 type Worker = { id: string; name: string; network: string; chain_id: number; markets: string[]; baseline: string;
   state: string; mode: string | null; controls_available: boolean; observed_at: number | null; reason: string;
@@ -39,6 +39,7 @@ class ApiError extends Error {
 }
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(apiRoot + path, { ...init, credentials: "same-origin", cache: "no-store" });
+  if (response.status === 428) window.dispatchEvent(new Event("bot-reauth-required"));
   if (!response.ok) throw new ApiError(response.status);
   return response.json() as Promise<T>;
 }
@@ -50,18 +51,19 @@ function time(value: number) { return new Date(value * 1000).toLocaleString(); }
 function SignIn({ onSignedIn }: { onSignedIn: (session: Session) => void }) {
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
+  const [otp,setOtp] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   async function submit(event: React.FormEvent) {
     event.preventDefault(); setLoading(true); setError("");
     try {
       const session = await request<Session>("/auth/login", { method: "POST",
-        headers: {"Content-Type": "application/json"}, body: JSON.stringify({ username, password }) });
-      setPassword(""); onSignedIn(session);
+        headers: {"Content-Type": "application/json"}, body: JSON.stringify({ username, password, ...(otp ? {otp} : {}) }) });
+      setPassword(""); setOtp(""); onSignedIn(session);
     } catch (e) {
       setError(e instanceof ApiError && e.status === 429 ? "Too many attempts. Try again in five minutes." :
-        e instanceof ApiError && e.status === 401 ? "Invalid username or password." : "Unable to sign in. Check the connection.");
-      setPassword("");
+        e instanceof ApiError && e.status === 401 ? "Invalid username, password or authenticator code." : "Unable to sign in. Check the connection.");
+      setPassword(""); setOtp("");
     } finally { setLoading(false); }
   }
   return <main className="login-shell"><div className="login-panel">
@@ -72,6 +74,7 @@ function SignIn({ onSignedIn }: { onSignedIn: (session: Session) => void }) {
         onChange={e => setUsername(e.target.value)} /></label>
       <label>Password<input type="password" autoComplete="current-password" value={password}
         required maxLength={256} onChange={e => setPassword(e.target.value)} /></label>
+      <label>Authenticator code<input inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} value={otp} onChange={e=>setOtp(e.target.value)} /></label>
       {error && <p role="alert" className="error">{error}</p>}
       <button className="primary" type="submit" disabled={loading}>{loading ? "Signing in…" : "Sign in"}</button>
     </form>
@@ -112,24 +115,55 @@ function WorkersTable({ workers, controls, busy, onAction }: { workers: Worker[]
         <span className="muted">Unavailable</span>}</div></td>}</tr>)}</tbody></table>
   </div>;
 }
-function Security({ session, expire }: { session: Session; expire: () => void }) {
-  const [events, setEvents] = useState<Audit[] | null>(null);
-  const [error, setError] = useState("");
-  useEffect(() => { let active = true;
-    request<{events: Audit[]}>("/audit").then(r => {if(active)setEvents(r.events);})
-      .catch(e => { if (!active)return; if(e instanceof ApiError && e.status === 401)expire();else setError("Audit unavailable"); });
-    return () => {active=false;};
-  }, [expire]);
+type SessionItem={id:string;current:boolean;created_at:number;last_seen:number};
+function Security({ session, expire, onVerified }: { session: Session; expire: () => void; onVerified:(s:Session)=>void }) {
+  const [events,setEvents]=useState<Audit[]>([]);
+  const [sessions,setSessions]=useState<SessionItem[]>([]);
+  const [password,setPassword]=useState("");
+  const [otp,setOtp]=useState("");
+  const [error,setError]=useState("");
+  const [busy,setBusy]=useState(false);
+  const [notice,setNotice]=useState("");
+  const refresh=React.useCallback(async()=>{
+    try {
+      const [a,b]=await Promise.all([request<{events:Audit[]}>("/audit"),request<{sessions:SessionItem[]}>("/auth/sessions")]);
+      setEvents(a.events);setSessions(b.sessions);
+    } catch(e){if(e instanceof ApiError&&e.status===401)expire();else setError("Security data unavailable");}
+  },[expire]);
+  useEffect(()=>{void refresh()},[refresh]);
+  const headers={"Content-Type":"application/json","X-CSRF-Token":session.csrf_token};
+  async function verify(e:React.FormEvent){
+    e.preventDefault();setBusy(true);setError("");setNotice("");
+    try{
+      const updated=await request<Session>("/auth/reauth",{method:"POST",headers,body:JSON.stringify({password,otp:otp||null})});
+      onVerified(updated);setNotice("Owner verified. Return to the operation and review it again.");
+    }catch(e){setError(e instanceof ApiError&&e.status===429?"Too many attempts. Wait five minutes.":"Verification failed. Use a new code.");}
+    finally{setPassword("");setOtp("");setBusy(false);void refresh();}
+  }
+  async function revoke(id?:string){
+    if(!window.confirm("Revoke the selected other session(s)?"))return;
+    setBusy(true);setError("");setNotice("");
+    try{await request(id?"/auth/sessions/"+id+"/revoke":"/auth/sessions/revoke-others",{method:"POST",headers});setNotice("Other session access revoked.");}
+    catch(e){if(e instanceof ApiError&&e.status===401)expire();else setError("Revocation not confirmed.");}
+    finally{setBusy(false);void refresh();}
+  }
   return <div className="grid gap-4">
     <Section title="Current session"><dl className="details"><dt>Owner</dt><dd>{session.username}</dd><dt>Signed in</dt><dd>{time(session.created_at)}</dd>
-      <dt>Absolute expiry</dt><dd>{time(session.absolute_expires_at)}</dd><dt>MFA</dt><dd>Not enabled · F08</dd></dl></Section>
-    <Section title="Authentication audit">
-      {error && <p role="alert" className="error">{error}</p>}
+      <dt>Absolute expiry</dt><dd>{time(session.absolute_expires_at)}</dd><dt>MFA</dt><dd>{session.mfa_enabled?"Enabled · authenticator":"Not enrolled · local setup required"}</dd>
+      <dt>Protected actions verified until</dt><dd>{session.fresh_until?time(session.fresh_until):"Not verified"}</dd></dl>
+      <p className="muted">MFA enrollment and recovery require private local terminal access. Setup keys are never displayed here.</p></Section>
+    {session.mfa_enabled&&<Section title="Verify owner for protected actions"><form onSubmit={verify} className="grid gap-4">
+      <label>Password<input type="password" autoComplete="current-password" required value={password} maxLength={256} onChange={e=>setPassword(e.target.value)}/></label>
+      <label>Authenticator code<input inputMode="numeric" autoComplete="one-time-code" required pattern="[0-9]{6}" maxLength={6} value={otp} onChange={e=>setOtp(e.target.value)}/></label>
+      <button className="primary" disabled={busy}>Verify for five minutes</button></form></Section>}
+    {error&&<p role="alert" className="error">{error}</p>}{notice&&<p role="status" className="notice">{notice}</p>}
+    <Section title="Active sessions"><button className="secondary" disabled={busy} onClick={()=>revoke()}>Revoke all other sessions</button>
+      <div className="overflow-x-auto"><table><thead><tr><th>Session</th><th>Created</th><th>Last seen</th><th>Action</th></tr></thead><tbody>
+      {sessions.map(item=><tr key={item.id}><td>{item.current?"Current session":item.id.slice(0,12)}</td><td>{time(item.created_at)}</td><td>{time(item.last_seen)}</td><td>{!item.current&&<button className="secondary" disabled={busy} onClick={()=>revoke(item.id)}>Revoke</button>}</td></tr>)}</tbody></table></div></Section>
+    <Section title="Authentication audit"><button className="secondary" onClick={refresh}>Refresh security activity</button>
       <div className="overflow-x-auto"><table><thead><tr><th>Time</th><th>Event</th><th>Result</th></tr></thead><tbody>
-        {events?.map(event => <tr key={event.id}><td>{time(event.at)}</td><td>{event.event}</td><td>{event.result}</td></tr>)}
-        {(!events || events.length === 0) && <tr><td colSpan={3} className="empty-table">{events ? "No events" : "Audit unavailable"}</td></tr>}
-      </tbody></table></div>
-    </Section>
+        {events.map(event=><tr key={event.id}><td>{time(event.at)}</td><td>{event.event}</td><td>{event.result}</td></tr>)}
+      </tbody></table></div></Section>
   </div>;
 }
 function Workspace({ session, expire }: { session: Session; expire: () => void }) {
@@ -141,6 +175,10 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
   const [confirmation,setConfirmation] = useState<{worker:Worker;action:Action}|null>(null);
   const [operationBusy,setOperationBusy] = useState(false);
   const [notice,setNotice] = useState("");
+  const [securitySession,setSecuritySession]=useState(session);
+  const [reauthNeeded,setReauthNeeded]=useState(false);
+  useEffect(()=>{const listener=()=>setReauthNeeded(true);window.addEventListener("bot-reauth-required",listener);return()=>window.removeEventListener("bot-reauth-required",listener)},[]);
+
   useEffect(() => {
     const pop = () => setActive(currentPanel()); window.addEventListener("popstate", pop);
     return () => window.removeEventListener("popstate", pop);
@@ -198,6 +236,7 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
       </header>
       <main className="content"><div className="page-title"><div><h1>{title}</h1><p className="muted">Bot-Arbitrage</p></div>
         {(active==="dashboard" || active==="workers") && <button className="secondary" disabled={busy || operationBusy} onClick={refresh}>{busy ? "Loading…" : "Refresh"}</button>}</div>
+        {reauthNeeded&&<div className="notice" role="status">Verification expired. Protected operation was not sent. <a href="/security" onClick={e=>navigate(e,"security")}>Verify in Security</a></div>}
         {error && <p className="error" role="alert">{error}</p>}
         {active === "dashboard" && <>
           <div className="metrics"><div className="metric"><span>Registered workers</span><strong>{overview?.workers.length ?? "—"}</strong><small>Configured catalog</small></div>
@@ -220,7 +259,7 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
           </div>}
           {overview ? <WorkersTable workers={overview.workers} controls busy={busy || operationBusy || !!confirmation}
             onAction={(worker,action)=>setConfirmation({worker,action})}/> : <p className="muted">Worker catalog unavailable.</p>}</Section>}
-        {active === "security" && <Security session={session} expire={expire} />}
+        {active === "security" && <Security session={securitySession} expire={expire} onVerified={s=>{setSecuritySession(s);setReauthNeeded(false)}} />}
         {active === "configuration" && <Configuration request={request} csrf={session.csrf_token} expire={expire} />}
         {(active==="prices" || active==="logs" || active==="connections") && <LivePanels key={active} panel={active} request={request} csrf={session.csrf_token} expire={expire} />}
         {active==="opportunities"&&<Opportunities request={request} expire={expire}/>}

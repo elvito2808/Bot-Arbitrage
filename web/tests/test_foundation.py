@@ -36,7 +36,7 @@ class FoundationTests(unittest.TestCase):
         for path in ("/overview", "/workers", "/workers/metis_netswap", "/auth/session", "/audit", "/panels"):
             self.assertEqual(self.client.get("/api/v1"+path).status_code, 401, path)
         self.assertEqual(self.client.get("/api/v1/health").json(),
-                         {"status": "ok", "phase": "F07", "engine_connected": False})
+                         {"status": "ok", "phase": "F08", "engine_connected": False})
         self.assertEqual(self.client.post("/api/v1/workers/metis_netswap/actions",
                                           headers={"Origin": ORIGIN}, json={"action": "start","expected":"a"*64}).status_code, 401)
         self.assertEqual(self.client.get("/docs").status_code, 404)
