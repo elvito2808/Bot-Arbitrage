@@ -1,0 +1,18 @@
+# F02 template only. Not installed or enabled by install.sh.
+[Unit]
+Description=Restricted local dashboard control socket
+After=systemd-tmpfiles-setup.service
+Requires=systemd-tmpfiles-setup.service
+
+[Socket]
+ListenStream=/run/bot-dashboard-control/control.sock
+SocketUser=root
+SocketGroup=bot-dashboard
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+MaxConnections=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

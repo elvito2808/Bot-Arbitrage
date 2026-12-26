@@ -1,5 +1,7 @@
 # Bot-Arbitrage
 
+**Current web deployment:** follow [AGENTS.md](AGENTS.md), [owner update runbook](deploy/OWNER-UPDATE.md) and [last observed deployment](DEPLOYMENT_STATUS.md). Existing VPS installations must not use the historical CLI installer.
+
 For the integrated Ubuntu installer and unified CLI, use the [FINAL-SETUP-001 owner guide](deploy/FINAL-SETUP.md). It supersedes manual installation, first-start and reboot instructions below for managed installations.
 
 ## NetSwap V2 و BOT-SIMPLIFY-001

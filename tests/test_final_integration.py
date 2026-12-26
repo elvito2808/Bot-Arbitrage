@@ -51,7 +51,8 @@ class MarketRelay(Relay):
 
 
 class FinalIntegrationTest(unittest.TestCase):
-    def test_rpc_config_uses_local_file_and_validates_https(self):
+    @patch("connection_config.slot", return_value="primary")
+    def test_rpc_config_uses_local_file_and_validates_https(self, _fixture_slot):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "rpc.local.toml"
             with patch("config.LOCAL_RPC_CONFIG", path):

@@ -8,7 +8,8 @@ from config import address, rpc_endpoint
 
 
 def metis_endpoint():
-    return rpc_endpoint("metis", DEFAULT_RPC)
+    from connection_config import resolve
+    return resolve("metis_netswap",lambda:rpc_endpoint("metis", DEFAULT_RPC))
 
 
 def atomic(amount: Decimal, scale: int) -> int:

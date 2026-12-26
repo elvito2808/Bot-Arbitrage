@@ -2,13 +2,15 @@
 Description=Resume a previously requested METIS service on boot
 After=systemd-tmpfiles-setup.service network-online.target
 Wants=network-online.target
+Requires=systemd-tmpfiles-setup.service
 ConditionPathExists=/var/lib/metis-bot/running
 ConditionPathExists=/etc/metis-bot/approved-mode
 
 [Service]
 Type=oneshot
 User=root
-ExecStart=/usr/bin/systemctl --no-block start metis-bot.service
+WorkingDirectory=/opt/metis-bot
+ExecStart=/opt/metis-bot/.venv/bin/python -EsB -m metis_resume
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

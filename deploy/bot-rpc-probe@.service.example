@@ -1,0 +1,27 @@
+# F04 template; provision only fixed instances during F09.
+[Unit]
+Description=Read-only provider probe (%i)
+StartLimitIntervalSec=30
+StartLimitBurst=1
+
+[Service]
+Type=oneshot
+User=bot-rpc-%i
+Group=bot-peer-%i
+StateDirectory=bot-probe-%i
+StateDirectoryMode=0700
+WorkingDirectory=/opt/bot-arbitrage-web
+ExecStart=/opt/bot-arbitrage-web/.venv/bin/python -EsB -m connection_probe --worker %i --state /var/lib/bot-probe-%i
+TimeoutStartSec=25
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+InaccessiblePaths=-/etc/metis-bot -/etc/metis-telegram -/var/lib/metis-bot -/var/lib/metis-telegram -/run/bot-arbitrage -/run/metis-telegram -/opt/metis-bot -/var/lib/bot-peer-%i
+InaccessiblePaths=-/run/credentials
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitCORE=0

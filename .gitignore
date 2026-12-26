@@ -15,3 +15,10 @@ credentials/
 metis-signing-key
 kucoin-order
 kucoin-uid
+
+# Dashboard local build, admin state and isolated environment
+.web-venv/
+web/frontend/node_modules/
+web/frontend/dist/
+web/local-state/
+web-dashboard.sqlite*

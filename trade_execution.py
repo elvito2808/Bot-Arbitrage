@@ -1,6 +1,7 @@
 """DEX-first execution over independently supplied, evidenced venue adapters."""
 
 import notify_events as notify
+import finance_publish as finance
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -108,6 +109,7 @@ class TradeCoordinator:
                                 notify.emit("ok", key=f"Preflight {self.worker} {side}")
                             finally:
                                 if self.notice:
+                                    finance.update(self.worker,side,"preflight_blocked")
                                     notify.opportunity(*self.notice, "preflight or admission blocked")
                         except (OSError, RuntimeError, ValueError, ArithmeticError, TypeError) as error:
                             notify.emit("error", key=f"Preflight {self.worker} {side}")
@@ -188,6 +190,7 @@ class TradeCoordinator:
             first, second = self._plans(side, policy)
         estimate = first.cash_floor + second.cash_floor
         stable = "m.USDC" if self.worker == "METIS/m.USDC" else "m.USDT"
+        if self.paired:finance.normal(self.worker,side,policy,first,second,estimate,session.clock)
         if estimate <= policy.threshold:
             notify.opportunity(stable, side, policy.amount, estimate, "below threshold")
             if report is not None:
@@ -224,6 +227,7 @@ class TradeCoordinator:
         shortages = [(key, amount + floors[key], values[key]) for key, amount in costs.items()
                      if values[key] < amount + floors[key]]
         if shortages:
+            finance.update(self.worker,side,"insufficient_funds","insufficient")
             notify.opportunity(*self.notice, "insufficient funds")
             self.notice = None
             if report is not None:
@@ -257,6 +261,7 @@ class TradeCoordinator:
         if self.paired:
             if report is not None:
                 report.normal(self.worker, side, first, second, True)
+            finance.update(self.worker,side,"admitted","sufficient")
             notify.opportunity(*self.notice, "eligible")
             self.notice = None
             return self._send_pair(identity, first, second, baseline, expiry)

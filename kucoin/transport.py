@@ -134,6 +134,7 @@ class ClassicRest:
                 delay = max(delays, default=30)
                 with self._lock:
                     self._blocked[pool] = max(self._blocked[pool], self.clock() + max(1, delay))
+                raise Unavailable("KuCoin REST rate limited")
             if response.status == 200 and isinstance(payload, dict) and payload.get("code") == "200000":
                 return payload["data"]
         except (OSError, HTTPException, ValueError, TypeError, KeyError):

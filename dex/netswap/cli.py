@@ -1,5 +1,5 @@
 """NetSwap operator controls for the systemd-owned service."""
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from decimal import Decimal, localcontext
 import fcntl
 import json
@@ -13,10 +13,12 @@ from dotenv import dotenv_values
 from dex.netswap.normal import ReadinessError, account_files, execution_history
 from dex.netswap.service import config
 from execution_journal import service_ownership
+from lifecycle_lock import lifecycle_lock
 from paper_trading import paper_summary
 
 UNIT = "metis-bot.service"
-CONFIG = Path("/etc/metis-bot/service.json")
+INSTALLED_CONFIG = Path("/etc/metis-bot/service.json")
+CONFIG = INSTALLED_CONFIG
 STATE = Path("/var/lib/metis-bot")
 ACTIONS = {"1": "start", "2": "stop", "3": "restart", "4": "status"}
 
@@ -68,8 +70,10 @@ def edit(path, field, value, *, mode_change=False):
 
 @contextmanager
 def operator_lock():
-    # Serialize CLI controls, including the stop/check/write/start sequence.
-    with CONFIG.with_suffix(".operator.lock").open("a") as lock:
+    # Installed CLI, companion and dashboard contend on the same fixed inode.
+    # Preserve the legacy local config lock for compatibility and fixtures.
+    shared = lifecycle_lock() if CONFIG == INSTALLED_CONFIG else nullcontext()
+    with shared, CONFIG.with_suffix(".operator.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 

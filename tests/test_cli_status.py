@@ -24,6 +24,7 @@ class StatusTests(unittest.TestCase):
             original = '{"mode":"Dry-Run","usdc":{}}'
             config.write_text(original)
             with patch.multiple(cli, CONFIG=config, STATE=Path(root)), redirect_stdout(output), \
+                    patch.object(metis_cli, "INSTALLED_MARKER", config.with_name("installed")), \
                     patch("builtins.input", side_effect=["5", "4", "0", "0"] if nested else ["4", "0"]), \
                     patch("subprocess.run", side_effect=results) as run:
                 metis_cli.menu()

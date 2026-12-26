@@ -6,6 +6,7 @@ import logging
 import sqlite3
 import time
 import uuid
+from notification_schema import load_policy, allowed, DEFAULT, history_row
 
 ASSETS = ("KUCOIN/METIS", "KUCOIN/USDT", "NETSWAP/METIS", "NETSWAP/M.USDT", "NETSWAP/M.USDC")
 FIELDS = ("metis_kucoin", "usdt_kucoin", "metis_netswap", "m.USDT_netswap", "m.USDC_netswap")
@@ -61,6 +62,11 @@ class Store:
             CREATE TABLE IF NOT EXISTS queue(id TEXT PRIMARY KEY, rank INTEGER, body TEXT,
                                              due REAL DEFAULT 0, tries INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS history(category TEXT, line TEXT);
+            CREATE TABLE IF NOT EXISTS dashboard_delivery(
+                queue_id TEXT PRIMARY KEY, public_id TEXT NOT NULL, event TEXT NOT NULL,
+                level TEXT NOT NULL, mode TEXT, at REAL NOT NULL, updated REAL NOT NULL,
+                delivery TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, expires REAL
+            );
         """)
 
     def get(self, key, default=None):
@@ -78,7 +84,47 @@ class Store:
         if self.db.execute("SELECT count(*) FROM queue").fetchone()[0] > 1000:
             dropped, = self.db.execute("SELECT id FROM queue ORDER BY rank DESC,rowid LIMIT 1").fetchone()
             self.db.execute("DELETE FROM queue WHERE id=?", (dropped,))
+            self.delivery(dropped,"dropped")
             logging.warning("Notification dropped id=%s", dropped)
+
+    def delivery(self, identity, state, *, attempt=False):
+        self.db.execute("UPDATE dashboard_delivery SET delivery=?,updated=?,attempts=attempts+? WHERE queue_id=?",
+                        (state,time.time(),int(attempt),identity))
+
+    def track(self, identity, event, level, mode, at, state, *, public_id=None, expires=None):
+        self.db.execute("INSERT OR IGNORE INTO dashboard_delivery VALUES(?,?,?,?,?,?,?,?,0,?)",
+                        (identity,public_id or uuid.uuid4().hex,event,level,mode,at,time.time(),state,expires))
+        self.db.execute("""DELETE FROM dashboard_delivery WHERE queue_id NOT IN
+            (SELECT queue_id FROM dashboard_delivery ORDER BY rowid DESC LIMIT 100)
+            AND queue_id NOT IN (SELECT id FROM queue)""")
+
+    def alert(self, event, level, mode, rank, body, at=None, identity=None):
+        at=time.time() if at is None else at
+        identity=identity or uuid.uuid4().hex
+        try:enabled=allowed(load_policy(),event,level)
+        except Exception:enabled=allowed(DEFAULT,event,level) # preserve existing alerts if preferences unreadable
+        self.track(identity,event,level,mode if mode in ("Normal","Dry-Run") else None,at,"queued" if enabled else "suppressed")
+        if enabled:self.enqueue(rank,body,at,identity)
+
+    def test_alert(self, request, now):
+        identity="dashboard-test-"+request["id"]
+        # Record watermark before any delivery. Old mailbox contents never replay.
+        if self.get("dashboard_test")==request["id"]:return
+        self.put("dashboard_test",request["id"])
+        current= request["at"]<=now<request["expires_at"]
+        self.track(identity,"test","INFO",None,request["at"],"queued" if current else "expired",
+                   public_id=request["id"],expires=request["expires_at"])
+        if current:self.enqueue(2,"Bot-Arbitrage dashboard notification test",now,identity)
+
+    def expire_tests(self,now):
+        rows=self.db.execute("SELECT queue_id FROM dashboard_delivery WHERE event='test' AND expires<=? AND delivery='queued'",(now,)).fetchall()
+        for (identity,) in rows:
+            self.db.execute("DELETE FROM queue WHERE id=?",(identity,))
+            self.delivery(identity,"expired")
+
+    def dashboard_history(self):
+        rows=self.db.execute("SELECT public_id,event,level,mode,at,updated,delivery,attempts FROM dashboard_delivery ORDER BY rowid DESC LIMIT 40").fetchall()
+        return [history_row(dict(zip(("id","event","level","mode","at","updated_at","delivery","attempts"),r))) for r in rows]
 
     def log(self, category, line):
         self.db.execute("INSERT INTO history VALUES(?,?)", (category, line))
@@ -98,7 +144,7 @@ class Store:
         self.put(mode+"last_trade", body)
         self.put(mode+"profit", "Last trade USDT " + profit)
         self.log("trade_logs", f'{timestamp(e["at"])} {mode} {e["pair"]} {e["status"]} profit={profit}')
-        self.enqueue(0, body, e["at"], key)
+        self.alert("trade","INFO",mode,0,body,e["at"],key)
         if mode == "Normal":
             self.put("pending", e if profit == "Pending" and e.get("changes") else None)
 
@@ -148,13 +194,13 @@ class Store:
             count = counts.get(key, 0)
             if kind == "ok":
                 if count >= 21:
-                    self.enqueue(3, key+" Recovery", at)
+                    self.alert("recovery","INFO",mode,3,key+" Recovery",at)
                 counts.pop(key, None)
             else:
                 counts[key] = count = count+1
                 self.log("error_logs", prefix+e["key"]+f" failure {count}")
                 if count % 21 == 0:
-                    self.enqueue(1 if e.get("critical") else 3, f"{key} failures={count}", at)
+                    self.alert("error","ERROR" if e.get("critical") else "WARNING",mode,1 if e.get("critical") else 3,f"{key} failures={count}",at)
             self.put("errors", counts)
         elif kind == "config":
             self.put(mode+"config", e["text"])
@@ -162,4 +208,4 @@ class Store:
             if kind == "service" and mode == "Normal":
                 self.put("frame", [0, {}])
             self.log("logs", prefix+e["text"])
-            self.enqueue(2 if kind == "service" else 4, mode+" "+e["text"], at)
+            self.alert(kind,"INFO",mode,2 if kind == "service" else 4,mode+" "+e["text"],at)

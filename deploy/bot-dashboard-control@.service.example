@@ -1,0 +1,30 @@
+# F02 template only; copy into root-owned systemd directory during F09.
+[Unit]
+Description=One restricted dashboard lifecycle operation
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/metis-bot
+ExecStart=/opt/metis-bot/.venv/bin/python -EsB -m worker_broker
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+RuntimeMaxSec=160
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+# Only existing control state/locks/journal preflight; never account credentials.
+ReadWritePaths=/etc/metis-bot /var/lib/metis-bot /run/bot-arbitrage /etc/bot-dashboard-workers /var/lib/bot-dashboard-config /etc/bot-dashboard-notifications /var/lib/bot-dashboard-maintenance
+InaccessiblePaths=-/etc/metis-bot/credentials -/etc/metis-bot/readonly.env -/etc/metis-telegram -/var/lib/metis-telegram -/var/lib/bot-dashboard -/var/lib/bot-release-vault
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
+LimitCORE=0

@@ -8,6 +8,7 @@ import socket
 import stat
 import threading
 import time
+import telemetry_writer as telemetry
 from pathlib import Path
 
 RUNTIME = Path("/run/metis-telegram")
@@ -34,6 +35,7 @@ def _forward():
 
 
 def emit(kind, **fields):
+    telemetry.engine_event(kind,fields.get("key"))
     if _mode:
         try:
             _pending.put_nowait(dict(kind=kind, mode=_mode, at=time.time(), **fields))
@@ -48,13 +50,17 @@ def health(venue, result):
 
 def observed(venue, read, *args, **kwargs):
     """Project the outcome of an existing read without changing its failure semantics."""
+    start=time.monotonic()
     try:
         value = read(*args, **kwargs)
-    except Exception:
+    except Exception as error:
+        if venue=="KuCoin":telemetry.note("KuCoin",False,(time.monotonic()-start)*1000,reason="rate_limited" if str(error) in ("KuCoin REST rate limited","KuCoin REST rate limit cooling down") else "read_failed")
         health(venue, "Read failed")
         raise
     if value is not None:
+        if venue=="KuCoin":telemetry.note("KuCoin",True,(time.monotonic()-start)*1000)
         health(venue, "Read succeeded")
+    elif venue=="KuCoin":telemetry.note("KuCoin",False,(time.monotonic()-start)*1000)
     return value
 
 

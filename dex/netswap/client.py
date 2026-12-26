@@ -1,6 +1,8 @@
 """Fixed-route source-derived quoting, with optional runtime pins."""
 
 from dataclasses import dataclass
+import telemetry_writer as telemetry
+import time as telemetry_time
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -243,18 +245,24 @@ class NetSwap:
 
     def quote(self, frame=None):
         if self.invalid or not self.settings.enabled or self.liquid is False:
+            telemetry.note("RPC",False,reason="quote_failed",source="quote_cycle")
             raise RpcError("Worker disabled or zero liquidity")
         if not self.validated:
             self.validate()
+        started=telemetry_time.monotonic()
         try:
             result = self._route_quote(frame)
         except RpcError as error:
+            telemetry.note("RPC",False,(telemetry_time.monotonic()-started)*1000,source="quote_cycle",reason="rate_limited" if str(error).endswith("HTTP 429") else "quote_failed")
             self.disconnected = isinstance(error, TransportError)
             if self.cached and self.clock() < self.cached.expires and self.cached.amount == native_units(self.settings.amount):
                 return self.cached
             raise
         self.disconnected = False
         self.cached = result
+        duration=(telemetry_time.monotonic()-started)*1000
+        telemetry.net_rpc_success(result,duration)
+        telemetry.net_quote(result,duration)
         return result
 
     observe_market = quote

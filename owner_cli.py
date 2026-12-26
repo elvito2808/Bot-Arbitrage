@@ -142,10 +142,23 @@ def select_mode():
                 raise SetupError("Safe stop unverified. Mode unchanged.")
         require_stopped()
         with service_ownership(STATE):
-            cli.check_transition(previous)
-            disarm()
-            cli.edit(cli.CONFIG, "mode", target, mode_change=True)
+            commit_stopped_mode(previous, target)
         print(target, "selected. Explicit Start required.")
+
+
+def commit_stopped_mode(previous, target):
+    """Caller has verified stopped state and holds operator/service ownership."""
+    cli.check_transition(previous)
+    disarm()
+    cli.edit(cli.CONFIG, "mode", target, mode_change=True)
+
+
+def prepare_dry_run():
+    """Shared offline preflight; caller holds operator and service ownership."""
+    if cli.config(cli.CONFIG)[0].mode != "Dry-Run":
+        raise SetupError("Select Dry-Run from the local CLI.")
+    cli.check_transition("Dry-Run")
+    read_balances(BOT/"balances.json")
 
 
 def action(command):
@@ -176,8 +189,7 @@ def action(command):
                 verify_rpc()
                 collect(BOT/"credentials/profile", trading_profile, check_trading)
             else:
-                cli.check_transition(mode)
-                read_balances(BOT/"balances.json")
+                prepare_dry_run()
             companion()
             save(BOT/"approved-mode", mode, group=cli.CONFIG.stat().st_gid)
         print(telegram.control("start_bot", request=REQUEST))
@@ -237,14 +249,17 @@ def balances():
             candidate.unlink(missing_ok=True)
 
 
-def menu():
+def menu(*, diagnostics=None):
+    """Metis operator controls; the application entrypoint may supply diagnostics."""
     if os.geteuid():
         raise SystemExit("Use sudo metis-bot.")
+    extra = "11. Read-only DEX diagnostics\n" if diagnostics is not None else ""
     while True:
         try:
             choice = input("\nBOT-ARBITRAGE\n1. Select Mode\n2. Start\n3. Stop\n4. Restart\n5. Status\n"
                            "6. Configuration (NetSwap and profit)\n7. Balances\n8. Logs\n"
-                           "9. Telegram Settings\n10. Update Normal credentials\n0. Exit\n> ").strip()
+                           "9. Telegram Settings\n10. Update Normal credentials\n"
+                           f"{extra}0. Exit\n> ").strip()
             if choice == "0":
                 return
             if choice == "1":
@@ -264,6 +279,8 @@ def menu():
                         companion(replace=True)
             elif choice == "10":
                 credentials()
+            elif choice == "11" and diagnostics is not None:
+                diagnostics()
         except EOFError:
             return
         except KeyboardInterrupt:

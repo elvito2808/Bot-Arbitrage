@@ -179,7 +179,8 @@ class VPSRegression(unittest.TestCase):
         log.parent.mkdir(parents=True)
         for back in ("", "0"):
             output = StringIO()
-            with patch.object(cli, "CONFIG", path), patch.object(cli, "STATE", self.root), patch(
+            with patch.object(metis_cli, "INSTALLED_MARKER", self.root / "installed"), \
+                    patch.object(cli, "CONFIG", path), patch.object(cli, "STATE", self.root), patch(
                     "builtins.input", side_effect=["5", "5", back, "8", "0", "0"]), patch(
                     "dex.netswap.cli.subprocess.run") as tail, patch("dex.netswap.cli.edit") as edit, redirect_stdout(output):
                 metis_cli.menu()

@@ -1,4 +1,6 @@
-# FINAL-SETUP-001 r1 · Owner installation and operation
+# FINAL-SETUP-001 r1 · Historical CLI-only installation and operation
+
+**Existing F09/F10 dashboard VPS:** do not run this legacy installer. Use [the current deployment runbook](OWNER-UPDATE.md) instead.
 
 Use this guide for the integrated installer. It supersedes the earlier manual unit,
 credential, journal and boot instructions for managed installations. The current PR
@@ -24,7 +26,7 @@ Never put access tokens in clone URLs. Keep the checkout separate from /opt/meti
 ```sh
 sudo apt-get update
 sudo apt-get install -y git ca-certificates
-git clone --single-branch --branch feature/telegram-notifications https://github.com/elvito2808/Bot-Arbitrage.git metis-reviewed
+git clone --single-branch --branch main https://github.com/elvito2808/Bot-Arbitrage.git metis-reviewed
 cd metis-reviewed
 git rev-parse HEAD
 read -r -p 'Verified PR head from the delivery report: ' reviewed

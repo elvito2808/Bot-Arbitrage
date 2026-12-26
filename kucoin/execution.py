@@ -6,6 +6,7 @@ import re
 from uuid import uuid4
 
 import notify_events as notify
+import telemetry_writer as telemetry
 from arbitrage import _fresh, _money
 from balance_manager import Requirement, Resource
 from execution_model import Actual, FeeValue, Plan, PreparedAction, ZERO
@@ -79,6 +80,7 @@ class KuCoinExecution:
         book = notify.observed("KuCoin", client.snapshot, self.symbol)
         meta = client.symbol(self.symbol)
         quote, limit, gross, fee_bound, kcs = bounded_side(book, meta, side, net, policy, replace(client.settings, fee=rate), client.clock)
+        if fixed: telemetry.cex_quote(side,net,quote,book)
         buy = side == "buy"
         if fixed:
             fee_bound = rounded(gross * rate, meta.quote_step)

@@ -120,7 +120,9 @@ class MissionTest(unittest.TestCase):
         market.assert_not_called()
 
     def test_operator_exit_and_removed_switch_rejected(self):
-        with patch("builtins.input", side_effect=["5", "4", "0", "0"]), patch(
+        with patch.object(metis_cli, "INSTALLED_MARKER", self.root / "installed"), \
+                patch.multiple(cli, CONFIG=self.config, STATE=self.root), \
+                patch("builtins.input", side_effect=["5", "4", "0", "0"]), patch(
                 "dex.netswap.cli.subprocess.run") as control:
             metis_cli.menu()
         control.assert_any_call(["systemctl", "show", "-p", "ActiveState", "--value", cli.UNIT],
