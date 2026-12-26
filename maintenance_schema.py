@@ -4,7 +4,7 @@ import json
 import re
 from telemetry_schema import HEX32,HEX64,finite,integer
 
-BRANCH="feature/web-admin-dashboard"
+BRANCH="main"
 REPOSITORY="https://github.com/elvito2808/Bot-Arbitrage"
 SHA=re.compile(r"[a-f0-9]{40}")
 ACTIONS=("check","test","backup","recover","activate","rollback")

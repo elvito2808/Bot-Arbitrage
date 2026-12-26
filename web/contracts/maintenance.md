@@ -15,7 +15,7 @@ F09 actual deployment and F08 security acceptance.
 ## Actions
 
 - Check: owner-local fixed Git ls-remote for the reviewed repository and
-  feature/web-admin-dashboard branch, no browser URL/token/path, no git pull.
+  main branch, no browser URL/token/path, no git pull.
   Catalog shows last successful SHA/time and a link to repository changes.
   The remote must be readable from the owner host; no credentials are supplied
   by the dashboard. Unavailable remote fails closed; old check is labelled.

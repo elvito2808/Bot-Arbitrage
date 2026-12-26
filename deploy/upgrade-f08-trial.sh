@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Historical F08 migration only. F11+ uses deploy/update-main.sh.
 # Run only from the reviewed checkout at the exact approved SHA.
 set -euo pipefail
 umask 022

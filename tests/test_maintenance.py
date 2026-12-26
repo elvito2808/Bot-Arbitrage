@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 from maintenance_schema import empty,revision,STEPS,BRANCH
 from maintenance_queue import Queue
 from maintenance_vault import Vault
-from release_manager import Releases,fingerprint,upstream,BUILD_CHECK
+from release_manager import Releases,fingerprint,upstream,BUILD_CHECK,LEGACY_F08
 from maintenance_admin import Admin
 from tools.prepare_release import unpack
 SHA_A="a"*40
@@ -117,11 +117,22 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 with installed_guard():self.fail("active service must block")
             self.assertEqual(run.call_args.args[0][-1],"metis-bot.service")
+    def test_main_release_and_only_pinned_legacy_f08(self):
+        self.assertEqual(BRANCH, "main")
+        from tools.prepare_release import BRANCH as builder_branch
+        self.assertEqual(builder_branch, BRANCH)
+        p=fixture_slot(self.release_root,LEGACY_F08)
+        (p/"release.json").write_text(json.dumps({"sha":LEGACY_F08,"branch":"feature/web-admin-dashboard"}))
+        fingerprint(p,os.geteuid())
+        p=self.release_root/"versions"/SHA_A
+        (p/"release.json").write_text(json.dumps({"sha":SHA_A,"branch":"feature/web-admin-dashboard"}))
+        with self.assertRaises(ValueError):fingerprint(p,os.geteuid())
+
     def test_upstream_only_exact_repository_branch(self):
         run=Mock(return_value=SHA_A+"\trefs/heads/"+BRANCH)
         self.assertEqual(upstream(run),SHA_A)
         self.assertIn("https://github.com/elvito2808/Bot-Arbitrage.git",run.call_args.args[0])
-        run.return_value=SHA_A+" refs/heads/main"
+        run.return_value=SHA_A+" refs/heads/feature/web-admin-dashboard"
         with self.assertRaises(ValueError):upstream(run)
 
 

@@ -13,6 +13,9 @@ from maintenance_vault import digest,fsync_dir
 from control_protocol import UNITS
 
 ROOT=Path("/opt/bot-arbitrage-releases")
+# The sole previously deployed F08 release is eligible for a code rollback
+# after the F11 main migration. Do not accept arbitrary old-branch manifests.
+LEGACY_F08="b8617b8eb630084e3888a71baf66b2894f7f028a"
 MAX_FILES=250000
 MAX_BYTES=16*1024**3
 UNITS_IDLE=(*UNITS.values(),"metis-resume.service","metis-telegram.service","metis-telegram.socket",
@@ -80,7 +83,10 @@ def fingerprint(path,owner):
     required=("bot/.venv/bin/python","web/.venv/bin/python","web/.web-venv/bin/python","web/tools/run_offline_tests.py","web/web/tests/run_offline.py","web/web/frontend/dist/index.html","web/web/frontend/package-lock.json","bot/metis_service.py","web/worker_broker.py","release.json")
     if any(v not in items for v in required):raise ValueError("Incomplete prepared release")
     manifest=json.loads((path/"release.json").read_text())
-    if manifest!={"sha":path.name,"branch":BRANCH}:raise ValueError("Release identity mismatch")
+    expected={"sha":path.name,"branch":BRANCH}
+    legacy={"sha":LEGACY_F08,"branch":"feature/web-admin-dashboard"}
+    if manifest!=expected and not (path.name==LEGACY_F08 and manifest==legacy):
+        raise ValueError("Release identity mismatch")
     # Runtime engine code must be identical to the tested checkout.
     for key,value in items.items():
         if not key.startswith("bot/") or value[0]!="file":continue

@@ -7,7 +7,7 @@ type Catalog={active:string|null;previous:string|null;upstream:string|null;check
 type Status={catalog:Catalog;revision:string};
 type Props={request:<T>(path:string,init?:RequestInit)=>Promise<T>;csrf:string;expire:()=>void};
 const repo="https://github.com/elvito2808/Bot-Arbitrage";
-const branch="feature/web-admin-dashboard";
+const branch="main";
 const names:Record<Operation,string>={check:"Check repository",test:"Test prepared release",backup:"Create private backup",recover:"Recover into isolated directory",activate:"Activate tested version",rollback:"Rollback code"};
 const dt=(n:number|null|undefined)=>n==null?"—":new Date(n*1000).toLocaleString();
 const short=(sha:string|null|undefined)=>sha?sha.slice(0,12):"—";

@@ -12,7 +12,7 @@ import stat
 import subprocess
 import tarfile
 
-BRANCH="feature/web-admin-dashboard"
+BRANCH="main"
 REPOSITORY="https://github.com/elvito2808/Bot-Arbitrage"
 SHA=re.compile("[a-f0-9]{40}")
 def run(args,cwd):
