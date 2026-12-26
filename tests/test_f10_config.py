@@ -24,6 +24,14 @@ class PublicProxyTests(unittest.TestCase):
             self.assertIn(network, nft)
             self.assertIn(f"set_real_ip_from {network};", files["nginx.conf"])
 
+    def test_origin_key_fits_nginx_map_hash(self):
+        files = config.render(RANGES, KEY)
+        # 64 ASCII bytes plus nginx hash entry metadata exceed a 64-byte bucket.
+        self.assertIn("http {\n    # The origin map", files["nginx.conf"])
+        self.assertIn("    map_hash_bucket_size 128;", files["nginx.conf"])
+        self.assertEqual(len(KEY), 64)
+        self.assertEqual(files["origin.map"], f'"{KEY}" 1;\n')
+
     def test_authentication_and_tls(self):
         files = config.render(RANGES, KEY)
         nginx = files["nginx.conf"]

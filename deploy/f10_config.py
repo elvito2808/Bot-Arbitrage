@@ -35,6 +35,8 @@ pid /run/bot-dashboard-public/nginx.pid;
 error_log stderr crit;
 events {{ worker_connections 128; }}
 http {{
+    # The origin map contains a 64-character hex key; 64-byte buckets cannot fit it.
+    map_hash_bucket_size 128;
     access_log off;
     server_tokens off;
     client_body_temp_path /run/bot-dashboard-public/client;
