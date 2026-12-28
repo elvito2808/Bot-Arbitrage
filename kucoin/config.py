@@ -4,6 +4,14 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 SYMBOLS = {"METIS-USDT": Decimal("50")}
+# Public pricing support is deliberately wider than the existing live order
+# allowlist and legacy default subscription until the coordinator is integrated.
+PUBLIC_ONLY = {"ORBS-USDT": Decimal("10000")}
+
+
+def public_symbol(name):
+    return isinstance(name, str) and (name in SYMBOLS or name in PUBLIC_ONLY)
+
 TOPIC = "/spotMarket/level2Depth50:"
 API_HOST = "api.kucoin.com"
 WS_HOST = "ws-api-spot.kucoin.com"
