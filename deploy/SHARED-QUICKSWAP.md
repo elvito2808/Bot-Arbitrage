@@ -33,7 +33,7 @@ without waiting. Change the maximum age in General > Shared execution
    funds block the hypothetical fill; they do not reset the shared ledger.
 4. Save General > Shared NetSwap / QuickSwap service. This is opt-in and does
    not start or arm the service, and legacy mode remains unchanged until
-   selection. Explicitly Start in Dry-Run. Both worker status rows represent
+   selection. After configuration and paper allocation, use the local owner CLI `sudo metis-bot` > 2 Start in Dry-Run to bind the new approval fingerprint. After future settings changes, use the local CLI to approve the changed plan again. Both worker status rows represent
    the same group service; each route's Enabled setting remains independent.
    Panel Start/Restart is Dry-Run only. Safe Stop on either row requests a
    cooperative stop of **both** trading workers and clears group boot intent
@@ -45,7 +45,7 @@ without waiting. Change the maximum age in General > Shared execution
    market readiness. Dry-Run never receives private keys, uses a signing port
    or executes real trades.
 
-## Normal is not qualified by QS06
+## Keep Normal disarmed during QS07
 
 The earlier independent offline review is recorded in
 [QS06_REVIEW.md](../project/evidence/quickswap/QS06_REVIEW.md); the owner's
@@ -71,7 +71,7 @@ order reconciliation) remain mandatory. Real provider behavior and
 operational permission boundaries have not been tested.
 
 Keep the installed hard Dry-Run drop-in and credential isolation intact
-pending separately reviewed trial/final VPS procedures. No web/Telegram
+throughout the QS07 trial, pending separately reviewed final VPS procedures. No web/Telegram
 credentials or Normal arming is supported. Optional public-only observation
 on an authorized network-accessible checkout:
 `python -B -m tools.check_qs06_public --metis-amount 50`.

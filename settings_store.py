@@ -308,7 +308,7 @@ class SettingsStore:
             if scope==QUICKSWAP and selected(self.peer_dir/"general.json",owner=self.owner):
                 from dex.quickswap.config import PAIR
                 if make_pair(scope,candidate)!=PAIR or candidate["base_symbol"]!="ORBS" or candidate["quote_symbol"]!="USDC.e":
-                    raise ValueError("Shared QuickSwap requires the fixed qualified market")
+                    raise ValueError("Shared QuickSwap requires the fixed owner-approved market")
             guard=self.net_guard(self._load(NETSWAP)[0]["mode"]) if scope in (GENERAL,QUICKSWAP) and selected(self.peer_dir/"general.json",owner=self.owner) else nullcontext()
             with guard:
                 self._archive(scope,current)

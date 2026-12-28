@@ -104,7 +104,7 @@ def configure_credentials():
         if input("Save shared local credentials without arming Normal? [y/N] ").lower()!="y":return
         if not target.is_file():save(target,json.dumps(data))
         save(BOT/"credentials"/"polygon-key",key)
-        print("Saved. QS06 qualification and explicit Normal Start still required.")
+        print("Saved. Normal requires a separately approved final setup and explicit local Normal Start.")
 
 
 def history():
