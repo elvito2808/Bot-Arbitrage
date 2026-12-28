@@ -29,6 +29,13 @@ class TelegramTest(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        from notification_schema import DEFAULT
+        policy=patch("telegram_store.load_policy",return_value=DEFAULT)
+        policy.start();self.addCleanup(policy.stop)
+        for target,value in (("shared_control.GENERAL_PATH",self.root/"absent-peer-config"/"general.json"),
+                             ("notify_events.GROUP_REQUEST",self.root/"group-request"),
+                             ("notify_events.RUNTIME",self.root/"notify-runtime")):
+            fixture=patch(target,value);fixture.start();self.addCleanup(fixture.stop)
         lock = self.root/"lifecycle.lock"
         lock.touch(mode=0o600)
         guard = patch.object(tg, "lifecycle_lock",

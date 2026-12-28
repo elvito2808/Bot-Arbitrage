@@ -21,6 +21,10 @@ def fixture_data(root):
     for k in ("netswap","kucoin","paper"):
         with sqlite3.connect(root/"var/lib/metis-bot"/(k+".sqlite3")) as db:
             db.execute("CREATE TABLE fixture(id INTEGER PRIMARY KEY, value TEXT)");db.execute("INSERT INTO fixture VALUES(1,'original')")
+            if k=="paper":
+                db.execute("CREATE TABLE paper_inventory(id INTEGER PRIMARY KEY, balances TEXT)")
+                db.execute("INSERT INTO paper_inventory VALUES(1,?)",(json.dumps({"NetSwap":{"METIS":"1"},"KuCoin":{"USDT":"1"}}),))
+        (root/"var/lib/metis-bot"/(k+".sqlite3")).chmod(0o600)
     (root/"var/lib/metis-bot/running").write_text("old boot intent")
 def fixture_slot(root,v):
     p=root/"versions"/v
@@ -39,7 +43,7 @@ class MaintenanceTests(unittest.TestCase):
         self.release_root=self.root/"releases";self.release_root.mkdir();fixture_slot(self.release_root,SHA_A);fixture_slot(self.release_root,SHA_B)
         self.queue=Queue(self.catalog,os.geteuid(),lambda:NOW)
         self.vault=Vault(self.vault_dir,self.data,os.geteuid(),lambda:NOW)
-        self.run=Mock();self.releases=Releases(self.release_root,os.geteuid(),lambda:NOW,self.run,lambda:nullcontext(),lambda:None)
+        self.run=Mock();self.releases=Releases(self.release_root,os.geteuid(),lambda:NOW,self.run,lambda:nullcontext(),lambda:None,state=self.data/"var/lib/metis-bot")
         self.admin=Admin(self.queue,self.vault,self.releases,lambda:nullcontext(),lambda:SHA_A,lambda:NOW)
     def request(self,op,v=None):
         return self.queue.dispatch(dict(action="maintenance_request",expected=revision(self.queue.read()),operation=op,target=v))

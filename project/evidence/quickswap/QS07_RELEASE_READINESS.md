@@ -1,6 +1,8 @@
 # QS07 — reviewed release readiness and VPS Dry-Run handoff
 
-Date: 2026-12-29 (owner session). **Offline gates PASS; VPS trial not yet executed.**
+Date: 2026-12-29 (owner session). **Historical initial local gates PASS; owner subsequently reported a failed VPS core gate.**
+See [QS07 gate correction](QS07_GATE_CORRECTION.md) before attempting a new
+release; the original candidate must not be reused.
 Owner explicitly approved the QS07 correction, PR merge to main, and preparation
 of the Dry-Run update. This is not authorization for real trades, credential
 changes, Normal, a direct remote deployment by the agent, or deletion of old slots.

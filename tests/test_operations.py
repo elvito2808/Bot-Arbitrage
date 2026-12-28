@@ -30,6 +30,8 @@ def worker_runner(*argv):
 class OperationsTests(unittest.TestCase):
     def setUp(self):
         d=tempfile.TemporaryDirectory();self.addCleanup(d.cleanup);self.root=Path(d.name)
+        fixture=patch("telegram_store.load_policy",return_value=DEFAULT)
+        fixture.start();self.addCleanup(fixture.stop)
     def test_policy_and_mailbox_are_fixed_revision_checked_and_rate_limited(self):
         op=setup_ops(self.root);state=op.status()
         self.assertTrue(state["can_test"])
@@ -112,7 +114,8 @@ class OperationsTests(unittest.TestCase):
     def test_system_allowlist_and_safe_error_projection(self):
         def read(w,_):
             return dict(worker_id=w,schema_version=1,events=[dict(id="d"*32,at=NOW-1,code="quote_failed",block=None)])
-        data=snapshot(clock=lambda:NOW,runner=worker_runner,read=read)
+        with patch("system_monitor.journal",return_value=None),patch("system_monitor.disk",return_value=None):
+            data=snapshot(clock=lambda:NOW,runner=worker_runner,read=read)
         self.assertEqual(len(data["services"]),len(SERVICES))
         self.assertEqual(len(data["errors"]),4);self.assertTrue(data["clock_sync"])
         self.assertEqual(data["services"][0]["memory_bytes"],1000000)

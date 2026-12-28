@@ -55,13 +55,18 @@ class FakeSystem:
 
 class BrokerTests(unittest.TestCase):
     def setUp(self):
+        # No installed RPC slot or backup endpoint belongs to this fixture.
+        for fixture in (patch("telemetry_reader.slot",return_value="primary"),
+                        patch("telemetry_reader.backup",side_effect=FileNotFoundError)):
+            fixture.start();self.addCleanup(fixture.stop)
         self.system=FakeSystem()
         self.netswap=Mock()
         self.netswap.mode.return_value="Dry-Run"
         self.netswap.approved.return_value="Dry-Run"
         self.netswap.intent.return_value=False
         self.broker=wb.Broker(system=self.system,netswap=self.netswap,locks=lambda _:nullcontext(),
-                              clock=lambda:100,monotonic=lambda:50)
+                              clock=lambda:100,monotonic=lambda:50,shared=lambda:False,
+                              metadata=lambda _: (None,None))
 
     def act(self, worker, action):
         before=self.broker.status(worker)
