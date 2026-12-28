@@ -21,13 +21,14 @@ from .receipt import finalized
 class QuickSwapExecution:
     name = "QuickSwap"
 
-    def __init__(self,dex,wallet,settings,writer,load_key,valuation,token_evidence,may_sign,may_send,*,clock=monotonic):
+    def __init__(self,dex,wallet,settings,writer,load_key,valuation,token_evidence,may_sign,may_send,*,clock=monotonic,token_current=None):
         if (dex.pair!=PAIR or not isinstance(settings,Settings) or settings.quote_validity!=dex.validity
                 or not all(callable(v) for v in (load_key,valuation,token_evidence,may_sign,may_send))):
             raise ValueError("QuickSwap requires explicit fixed-pair execution evidence")
         self.dex,self.wallet,self.settings=dex,address(wallet),settings
         self.writer,self.load_key,self.valuation,self.token_evidence=writer,load_key,valuation,token_evidence
         self.may_sign,self.may_send,self.clock=may_sign,may_send,clock
+        self.token_current=token_evidence if token_current is None else token_current
         self.base=Resource(self.name,self.wallet,"POLYGON-137","ORBS")
         self.stable=Resource(self.name,self.wallet,"POLYGON-137","USDC.e")
         self.native=Resource(self.name,self.wallet,"POLYGON-137","POL")
@@ -58,9 +59,13 @@ class QuickSwapExecution:
         stable=Decimal(limit)/10**PAIR.quote_decimals
         gas=Decimal(maximum)/10**18
         expires=min(self.clock()+q.expires-self.dex.clock(),valuation.expires)
+        def mark_current():
+            try:return self.valuation(self.native,q)==valuation
+            except Exception:return False
+
         def current():
             self.dex._check(q)
-            return (self.token_evidence(q,self.wallet) is True and self.clock()<expires and self.dex.clock()<q.timestamp+s.deadline
+            return (self.token_evidence(q,self.wallet) is True and mark_current() and self.clock()<expires and self.dex.clock()<q.timestamp+s.deadline
                     and quantity(self.dex.rpc("eth_chainId"))==CHAIN_ID
                     and quantity(self.dex.rpc("eth_getTransactionCount",self.wallet,"pending"))==tx["nonce"]
                     and self.clock()<expires)
@@ -86,8 +91,8 @@ class QuickSwapExecution:
             def send():
                 if self.may_send() is not True or not current():
                     raise RpcError("QuickSwap shared submission disabled")
-                returned=self.writer.submit(raw,before_send=lambda: self.may_send() is True and
-                    self.clock()<expires and self.dex.clock()<q.timestamp+s.deadline)
+                returned=self.writer.submit(raw,before_send=lambda: self.token_current(q,self.wallet) is True and
+                    mark_current() and self.may_send() is True and self.clock()<expires and self.dex.clock()<q.timestamp+s.deadline)
                 if returned!=identity:
                     raise RpcError("QuickSwap submission outcome unknown")
             return PreparedAction(identity,proof,send)

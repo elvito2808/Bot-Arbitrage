@@ -16,7 +16,7 @@ import websocket
 
 from network_read import ReadRequests, dial
 
-from .config import API_HOST, SYMBOLS, WS_HOST, public_symbol
+from .config import API_HOST, EXECUTION_SYMBOLS, WS_HOST, public_symbol
 
 
 class Unavailable(RuntimeError):
@@ -50,14 +50,21 @@ class Credentials:
                 "KC-API-PASSPHRASE": signature(self.passphrase)}
 
 
+class Quotas:
+    """Shared local cooldown/pacing for public IP and private account pools."""
+    def __init__(self):
+        self.blocked = {"public": 0.0, "private": 0.0}
+        self.next = {"public": 0.0, "private": 0.0}
+        self.lock = Lock()
+
+
 class ClassicRest:
-    def __init__(self, settings, credentials=None, *, clock=monotonic, wall=time, connection=HTTPSConnection, wait=sleep):
+    def __init__(self, settings, credentials=None, *, clock=monotonic, wall=time, connection=HTTPSConnection, wait=sleep, quotas=None):
         self.settings, self.credentials = settings, credentials
         self.clock, self.wall, self.connection = clock, wall, connection
         self.wait = wait
-        self._blocked = {"public": 0.0, "private": 0.0}
-        self._next = {"public": 0.0, "private": 0.0}
-        self._lock = Lock()
+        self.quotas = Quotas() if quotas is None else quotas
+        self._blocked, self._next, self._lock = self.quotas.blocked, self.quotas.next, self.quotas.lock
         self._read_requests = ReadRequests(capacity=4)
 
     def request(self, route, symbol=None):
@@ -71,7 +78,7 @@ class ClassicRest:
             "fees": ("GET", "/api/v1/trade-fees", {"symbols": symbol}),
         }
         if (route not in endpoints or (route in {"symbol", "depth"} and not public_symbol(symbol))
-                or (route == "fees" and symbol not in SYMBOLS)):
+                or (route == "fees" and symbol not in EXECUTION_SYMBOLS)):
             raise Unavailable("unsupported Classic Spot read")
         method, path, query = endpoints[route]
         target = path + ("?" + urlencode(query) if query else "")
@@ -112,8 +119,15 @@ class ClassicRest:
         try:
             conn = self.connection(API_HOST, timeout=timeout)
             conn._create_connection = lambda addr, timeout, source: dial(*addr, timeout, self.settings.ipv4)
-            if before_send is not None and before_send() is not True:
-                raise Unavailable("Normal stopped or order deadline elapsed")
+            if before_send is not None:
+                # Connect before the final authorization so DNS/TLS latency
+                # cannot consume the permit before the POST is transmitted.
+                conn.connect()
+                if before_send() is not True:
+                    raise Unavailable("Normal stopped or order deadline elapsed")
+                with self._lock:
+                    if self.clock() < self._blocked[pool]:
+                        raise Unavailable("KuCoin REST rate limit cooling down")
             if body is None:
                 conn.request(method, target, headers=headers)
             else:

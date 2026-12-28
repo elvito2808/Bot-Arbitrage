@@ -130,16 +130,23 @@ class QuickSwap:
             raise RpcError("wrong chain")
         return self._block("latest")
 
-    def validate(self, block):
-        """Check the selected deployment relationships and read its ordered reserves."""
-        p = self.pair
-        first, second = sorted((p.base, p.quote))
-        targets = (ROUTER, FACTORY, p.pool, p.base, p.quote)
+    def code_hashes(self, block):
+        """Hash the actual RPC runtime code of the five reviewed contracts."""
+        targets = (ROUTER, FACTORY, self.pair.pool, self.pair.base, self.pair.quote)
         codes = rpc_reads(self.rpc, (("eth_getCode", t, block) for t in targets))
+        hashes = {}
         for target, code in zip(targets, codes, strict=True):
             if (not isinstance(code, str) or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", code)
                     or not code[2:].strip("0")):
                 raise RpcError(f"missing code at {target}")
+            hashes[target] = bytes(Web3.keccak(hexstr=code)).hex()
+        return hashes
+
+    def validate(self, block):
+        """Check the selected deployment relationships and read its ordered reserves."""
+        p = self.pair
+        first, second = sorted((p.base, p.quote))
+        self.code_hashes(block)
         *identity, reserves = self._calls(block, (
             (ROUTER, "factory"), (FACTORY, "getPair", p.base, p.quote),
             (p.pool, "factory"), (p.pool, "token0"), (p.pool, "token1"),

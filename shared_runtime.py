@@ -43,6 +43,7 @@ class NormalSpec:
     active:object=lambda:True
     retry_interval:int=5
     read_budget:int=30
+    token_current:object=None
 
 
 def verify_account(manager, account_client, credentials, uid):
@@ -88,13 +89,14 @@ def bind_normal(coordinator, manager, account_client, credentials, specs, stop):
             if not sign():
                 raise RuntimeError("shared signing disarmed")
             return spec.key_loader()
-        order=ClassicOrderPort(account_client.settings,credentials,send,symbols={spec.request.symbol})
+        order=ClassicOrderPort(account_client.settings,credentials,send,symbols={spec.request.symbol},
+                               quotas=getattr(account_client.rest,"quotas",None))
         market=CachedKuCoinExecution(account_client,order,coordinator.journal.account,spec.request,manager.cache,
                                      fees=spec.fees,validity=manager.validity)
         if name=="ORBS/USDC.e":
             writer=PolygonWriter(spec.provider,send,spec.wallet)
             dex=QuickSwapExecution(spec.dex,spec.wallet,spec.settings,writer,key,spec.valuation,
-                                   spec.token_evidence,sign,send)
+                                   spec.token_evidence,sign,send,token_current=spec.token_current)
             attempts,retry,interval=spec.settings.max_attempts,spec.settings.retry,spec.settings.cycle_interval
         else:
             dex=NetSwapExecution(spec.dex,spec.wallet,MetisPort(spec.dex,send,spec.provider),key,None)

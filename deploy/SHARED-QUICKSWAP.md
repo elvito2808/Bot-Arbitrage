@@ -1,4 +1,4 @@
-# QS05 shared execution: staged operator workflow (not a deployment approval)
+# QS05–QS06 shared execution: staged operator workflow (not deployment approval)
 
 The existing `metis-bot.service` is the group supervisor. When explicitly
 selected, it runs independent NetSwap (m.USDT and optional m.USDC) and QuickSwap
@@ -19,7 +19,9 @@ without waiting. Change the maximum age in General > Shared execution
    Do not force stop a pending transaction or replace any journal.
 2. In Configuration > QuickSwap (or local owner CLI > Shared QuickSwap
    settings), preserve the fixed pair and volume. Explicitly set minimum
-   profit, maximum POL fee and reserve, and review gas, slippage, receipt,
+   profit, maximum POL fee and reserve. QS06 owner-approved inputs are
+   `0.2 USDT`, `0.5 POL`, and `5 POL`, respectively; save while stopped,
+   not via automatic defaults. Review gas, slippage, receipt,
    retry, balance and liquidity timings. The paper POL valuation must be an
    explicitly chosen hypothetical assumption, separate from a real valuation.
    Zero fee cap or profit threshold means **not configured**, not a safe default.
@@ -42,20 +44,50 @@ without waiting. Change the maximum age in General > Shared execution
    market readiness. Dry-Run never receives private keys, uses a signing port
    or executes real trades.
 
-## Normal is not qualified by QS05
+## Normal is not qualified by QS06
 
-Do not arm Normal until QS06 verifies live public RPC, fixed contract/token
-behaviour, ORBS account-specific fee/debit and market increments/constraints,
-production risk settings and an independent fresh bounded/exact POL valuation.
-The local owner must separately approve Normal; no web/Telegram credentials or
-mode arming is supported. The root-owned protected qualification record is a
-fail-closed boundary, not a certificate issued by this implementation.
-The local CLI may initialize a **new** Polygon journal under the existing host
-fence and enter a Polygon key in the existing systemd credential directory,
-using the existing authenticated KuCoin UID. Never copy secrets or evidence
-files to Git, chat or the web panel. Missing, stale, changed or conflicting
-qualification prevents admission. A reviewed mechanism to provide/refresh
-the valuation and qualification is still a QS06 operational action.
+The offline gates and independent advisory review are recorded in
+[QS06_REVIEW.md](../project/evidence/quickswap/QS06_REVIEW.md).
+Actual production RPC, market depth, token/proxy behavior and account fee
+policy remain unverified. Keep the installed hard Dry-Run drop-in and
+credential isolation intact pending separately reviewed QS07 procedures.
+No web/Telegram credentials or mode arming is supported.
+
+Run the new public-only preflight on an authorized network-accessible
+checkout: `python -B -m tools.check_qs06_public --metis-amount 50 --pol-cap 0.5`.
+Use the actual configured NetSwap amount for each route. It returns public
+observations only and never creates qualification or orders. Establish
+independent token/proxy review and account-specific fee/debit/rounding/tax/
+discount policy before locally provisioning schema 2
+`/etc/metis-bot/shared-qualification.json` (root-owned, protected service
+group read, no world access). Required fields: schema=2, review (immutable
+review revision), account, wallet, chain, base, quote, pool, router,
+token_valid_until, fee (rate, currency, observed_at, expires_at,
+ceiling_rounding, tax_free, discount_accounted), pol_source
+(`kucoin:POL-USDT:public-asks`) and code_hashes (five fixed contract
+addresses to independently reviewed runtime keccak hashes). Timestamps
+are Unix seconds; do not generate example approval flags or hashes as live
+evidence. The approval hash includes this static record. Changing it
+requires renewed explicit owner approval.
+
+The actual service periodically verifies the ORBS fee rate using the same
+verified account (read-only, no inferred fee currency); separately refreshes
+a public POL/USDT ask-depth mark for the configured cap every 15 seconds,
+with age <=15 seconds. The latter is a bounded observed cost reference
+from a distinct market on the same exchange, not executed FX or exact
+realized USD PnL. Missing or stale evidence denies new QuickSwap actions.
+A frozen original FOK may only be sent within its original fee evidence
+expiry (<=60 seconds authenticated observation); measure real finality and
+review holds before Normal. There is no POL order.
+
+When backup Polygon RPC is selected, the installed shared supervisor user
+`metis-bot` must be able to read the protected root-owned Polygon backup
+record while the independent peer retains its own access. Review a narrowly
+scoped read ACL and actual UID permission check in QS07 (including after a
+local atomic file replacement); otherwise use the primary slot or refuse
+start. Never grant world access, entire peer credentials, or change other
+groups. Also review systemd deterministic readiness failure/restart policy
+before permitting Normal. No installation action is authorized here.
 
 The original fixed NetSwap/KuCoin journals are kept, with the additional fixed
 `/var/lib/metis-bot/quickswap.sqlite3`. Normal initialization adds the shared
@@ -64,12 +96,15 @@ be reconciled before selection. These files and their sidecars are included
 in the existing private backup tree and database integrity checks. An open
 unknown or incomplete trade holds the entire common account's new financial
 admission; the peer remains free to observe prices. Recovery reads only
-original identities; no manual release or replay is provided. If the
-qualification or account is not usable, fail closed and seek exact recovery.
+original identities; no manual release or replay is provided. Expired market evidence may permit recovery-only startup only with the
+original accounts, preserved static review and exact approval. Missing or
+changed review or account requires locally reviewed manual recovery. No
+automatic restart hedge or new financial admission in recovery-only mode.
 
 Once a shared paper ledger or shared account binding exists, the normal
 settings UI will not switch back to the legacy worker (which is not compatible
 with this history). Any downgrade or recovery requires independently reviewed
 backup/restore and journal continuity, not switching a flag or recreating a
-database. No VPS installation, activation, real quote qualification, trading
-or rollback has been performed as part of QS05.
+database. A sealed incompatible release cannot be switched in after integrated
+history. No VPS installation, activation, real quote qualification, trading
+or rollback has been performed as part of QS05–QS06.

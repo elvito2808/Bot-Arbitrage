@@ -15,6 +15,8 @@ from control_protocol import unique_object
 
 GENERAL_PATH=Path("/etc/bot-dashboard-workers/general.json")
 STATE=Path("/var/lib/metis-bot")
+# Reviewed releases declaring this version preserve the integrated ledger.
+SHARED_HISTORY_VERSION=1
 
 
 def read_config(path,*,owner=0,private=False):
@@ -130,6 +132,13 @@ def approval_fingerprint(config_dir,mode,peer_dir=None,*,owner=0):
             values[worker+"-backup"]=read_config(directory/(worker+".rpc-backup.json"),owner=owner,private=True)
     if mode=="Dry-Run":
         values["paper"]=read_config(Path(config_dir)/"shared-balances.json",private=True,owner=owner)
+    elif mode=="Normal":
+        # Bind the complete static reviewed record. The separately refreshed
+        # fee/POL observations live in memory and do not mutate this document.
+        review=read_config(Path(config_dir)/"shared-qualification.json",private=True,owner=owner)
+        if not isinstance(review,dict) or review.get("schema")!=2:
+            raise ValueError("Reviewed schema 2 qualification required")
+        values["qualification"]=review
     return hashlib.sha256(json.dumps(values,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
 
 

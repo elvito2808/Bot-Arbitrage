@@ -207,17 +207,111 @@ class InstalledSharedTests(TestCase):
             self.assertEqual(run.call_args.args[2].mode,"Dry-Run")
 
     def test_reviewed_evidence_stale_identity_and_rate(self):
-        now=time();path=self.bot/"shared-qualification.json"
-        data=dict(schema=1,review="a"*40,account="1",wallet=WALLET,chain=CHAIN_ID,base=PAIR.base,
+        from shared_qualification import CONTRACTS,POL_SOURCE
+        from execution_model import FeeValue
+        now=time();mono=monotonic();path=self.bot/"shared-qualification.json"
+        hashes={a:"a"*64 for a in CONTRACTS}
+        data=dict(schema=2,review="a"*40,account="1",wallet=WALLET,chain=CHAIN_ID,base=PAIR.base,
             quote=PAIR.quote,pool=PAIR.pool,router=ROUTER,token_valid_until=now+100,
             fee=dict(rate="0.001",currency="USDT",observed_at=now-1,expires_at=now+60,
                      ceiling_rounding=True,tax_free=True,discount_accounted=True),
-            pol=dict(rate="0.5",quality="bounded",source="synthetic",observed_at=now-1,expires_at=now+10))
+            pol_source=POL_SOURCE,code_hashes=hashes)
         self.write(path,data)
-        q=Qualification(path,"1",WALLET,owner=os.geteuid())
+        mark=Mock(return_value=FeeValue("POL",D(".5"),POL_SOURCE,mono-1,mono+10,"bounded",True))
+        observed=Mock(return_value=(D(".001"),mono-1,mono+10))
+        code=Mock(return_value=hashes)
+        args=dict(owner=os.geteuid(),market_mark=mark,actual_rate=observed,code_hashes=code)
+        q=Qualification(path,"1",WALLET,**args)
         self.assertTrue(q.ready())
         self.assertEqual(q.fee("ORBS-USDT","buy").rate,D(".001"))
-        self.assertFalse(q.token(None,"0x"+"02"*20))
-        self.write(path,data|{"pol":data["pol"]|{"expires_at":now-0.1}})
+        self.assertFalse(q.token(Mock(block=1),"0x"+"02"*20))
+        self.assertTrue(q.token(Mock(block=1),WALLET))
+        code.return_value={}
+        self.assertFalse(q.token(Mock(block=1),WALLET))
+        code.return_value=hashes
+        observed.return_value=(D(".002"),mono-1,mono+10)
         self.assertFalse(q.ready())
-        with self.assertRaises(ValueError):Qualification(path,"2",WALLET,owner=os.geteuid())
+        observed.return_value=(D(".001"),mono-1,mono+10)
+        mark.return_value=FeeValue("POL",D(".5"),POL_SOURCE,mono-10,mono-1,"bounded",True)
+        self.assertFalse(q.ready())
+        with self.assertRaises(ValueError):Qualification(path,"2",WALLET,**args)
+        # A reviewed record changed between restarts also invalidates approval.
+        (self.bot/"approved-mode").write_text("Normal")
+        self.write(self.bot/"shared-approved.json",approval_fingerprint(self.bot,"Normal",self.peer,owner=os.geteuid()))
+        self.assertTrue(approved(self.bot,"Normal",self.peer,owner=os.geteuid()))
+        self.write(path,data|{"review":"b"*40})
+        self.assertFalse(approved(self.bot,"Normal",self.peer,owner=os.geteuid()))
+        self.assertFalse(q.ready())
+        # Static expired identity may be parsed for reconciliation, never arming.
+        self.write(path,data|{"token_valid_until":now-1})
+        self.assertFalse(Qualification(path,"1",WALLET,**args).ready())
+
+    def test_owner_risk_parameters_exact_conversion(self):
+        from shared_service import quick_settings
+        from peer_configuration import runtime
+        self.write(self.peer/(QUICKSWAP+".json"),default_profile(QUICKSWAP)|{
+            "qs_profit_threshold":"0.2","qs_fee_cap":"0.5","qs_reserve":"5"})
+        g,q,s,_=load_plan(self.bot/"service.json",self.settings,peer_dir=self.peer,config_owner=os.geteuid())
+        self.assertEqual((s.fee_cap,s.reserve,D(q["qs_profit_threshold"])),(5*10**17,5*10**18,D(".2")))
+
+    def test_legacy_start_and_release_downgrade_refuse_shared_paper(self):
+        import metis_service
+        from release_manager import require_history_compatible
+        p=self.state/"paper.sqlite3"
+        PaperLedger(p,INVENTORY);p.chmod(0o600)
+        slot=self.root/"candidate"
+        for part in ("bot","web"):(slot/part).mkdir(parents=True)
+        with self.assertRaises(PermissionError):require_history_compatible(slot,self.state)
+        for part in ("bot","web"):(slot/part/"shared_control.py").write_text("SHARED_HISTORY_VERSION=1")
+        require_history_compatible(slot,self.state)
+        with patch.dict(os.environ,{"METIS_MANAGED":"1"}),patch("shared_control.selected",return_value=False):
+            with self.assertRaises(Exception):metis_service.serve(self.bot/"service.json",self.state,Event())
+        self.assertTrue(paper_bound(self.state))
+
+    def test_managed_normal_pending_recovery_without_fresh_qualification(self):
+        # Exercise the actual managed branch with synthetic identities, no
+        # real credentials/provider or signer; existing journal read is mocked.
+        from contextlib import ExitStack
+        from kucoin.transport import Credentials
+        from shared_qualification import CONTRACTS,POL_SOURCE
+        now=time()
+        self.write(self.bot/"service.json",{"mode":"Normal"})
+        settings=config(self.bot/"service.json")[0]
+        self.write(self.bot/"shared-qualification.json",dict(schema=2,review="a"*40,account="1",
+            wallet=WALLET,chain=CHAIN_ID,base=PAIR.base,quote=PAIR.quote,pool=PAIR.pool,router=ROUTER,
+            token_valid_until=now-1,fee=dict(rate="0.001",currency="USDT",observed_at=now-100,
+                expires_at=now-1,ceiling_rounding=True,tax_free=True,discount_accounted=True),
+            pol_source=POL_SOURCE,code_hashes={a:"a"*64 for a in CONTRACTS}))
+        (self.bot/"approved-mode").write_text("Normal")
+        self.write(self.bot/"shared-approved.json",approval_fingerprint(self.bot,"Normal",self.peer,owner=os.geteuid()))
+        creds=self.root/"credentials";creds.mkdir()
+        (creds/"account_profile").write_text("{}")
+        (creds/"account_polygon-key").write_text("fixture-only")
+        journal=Mock(account="1",families=("netswap","quickswap","kucoin"))
+        journal.inspect.return_value={k:"complete_resolved" for k in journal.families}
+        journal.open.return_value=[{"worker":"ORBS/USDC.e","resources":json.dumps([
+            {"venue":"QUICKSWAP","account":WALLET},{"venue":"KUCOIN","account":"1"}])}]
+        metis=Mock();polygon=Mock()
+        from shared_service import quick_settings
+        g,q,qs,_=load_plan(self.bot/"service.json",settings,peer_dir=self.peer,config_owner=os.geteuid())
+        def bind(coordinator,*args):
+            self.assertFalse(coordinator.admit_new())
+            self.assertIs(coordinator.journal,journal)
+            return ()
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ,{"METIS_MANAGED":"1","CREDENTIALS_DIRECTORY":str(creds)}))
+            for name,kwargs in (
+                ("shared_service.verify_peer_stopped",{}),("shared_service.check_history",{"return_value":{}}),
+                ("shared_service.build_dexes",{"return_value":[("METIS",metis,settings,True),("ORBS/USDC.e",polygon,qs,True)]}),
+                ("shared_service.account",{"return_value":(WALLET,"1",Credentials("fixture-key","fixture-secret","fixture-pass"),"fixture")}),
+                ("eth_account.Account.from_key",{"return_value":Mock(address=WALLET)}),
+                ("shared_service.verify_account",{}),("shared_service.SharedJournal",{"return_value":journal}),
+                ("shared_qualification.PublicPOL.refresh",{"return_value":False}),
+                ("shared_qualification.ObservedRate.refresh",{"return_value":False}),
+                ("shared_service._provider",{"return_value":Mock()}),
+                ("shared_service.bind_normal",{"side_effect":bind}),
+                ("shared_projection.Projection",{}),("shared_service.running",{}),
+                ("shared_service.run_workers",{"return_value":"recovery-only"})):
+                stack.enter_context(patch(name,**kwargs))
+            self.assertEqual(serve(self.bot/"service.json",self.state,settings,Event(),lambda:True,
+                                   peer_dir=self.peer,config_owner=os.geteuid()),"recovery-only")

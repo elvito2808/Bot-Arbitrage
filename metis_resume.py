@@ -14,6 +14,12 @@ def resume():
         mode = cli.config(cli.CONFIG)[0].mode
         if mode not in ("Dry-Run", "Normal") or (BOT/"approved-mode").read_text().strip() != mode:
             return False
+        from shared_control import selected, approved, paper_bound, journal_binding
+        if selected():
+            if not approved(BOT,mode):
+                return False
+        elif paper_bound(STATE) or journal_binding(STATE)[0] is not None:
+            return False
         state = cli.service_state()
         if state == "active":
             return True

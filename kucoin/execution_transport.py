@@ -6,7 +6,7 @@ from time import monotonic, time
 from urllib.parse import urlencode
 
 from .client import number
-from .config import SYMBOLS, public_symbol
+from .config import SYMBOLS, EXECUTION_SYMBOLS
 from .transport import ClassicRest, Credentials, Unavailable
 
 
@@ -15,7 +15,7 @@ class ClassicOrderPort:
         if not isinstance(credentials, Credentials) or credentials.version != "3":
             raise ValueError("verified Classic Spot v3 order credentials required")
         self.symbols = frozenset(SYMBOLS if symbols is None else symbols)
-        if not self.symbols or any(not public_symbol(s) for s in self.symbols):
+        if not self.symbols or not self.symbols <= EXECUTION_SYMBOLS:
             raise ValueError("invalid explicit Classic order symbols")
         self.rest = ClassicRest(settings, credentials, clock=clock, wall=wall, **transport)
         self.authorize, self.clock, self.wall = authorize, clock, wall

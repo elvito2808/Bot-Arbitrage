@@ -36,7 +36,7 @@ from shared_journal import SharedJournal
 from shared_workers import paper_inventory
 from main_bot import run_workers
 from network_read import read_budget
-from shared_qualification import Qualification
+from shared_qualification import Qualification, PublicPOL, ObservedRate
 from service_setup import account, running
 import notify_events as notify
 import telemetry_writer as telemetry
@@ -198,6 +198,7 @@ def serve(settings_path,state,settings,stop,ownership,*,peer_dir=None,config_own
     dexes=build_dexes(settings,quick,qs)
     draining=Event()
     coordinator=None
+    extra_threads=()
     def unchanged():
         try:
             now=load_plan(settings_path,settings,peer_dir=peer_dir,config_owner=config_owner)[3]
@@ -230,18 +231,37 @@ def serve(settings_path,state,settings,stop,ownership,*,peer_dir=None,config_own
         wallet,uid,credentials,metis_key=account(json.loads((directory/"account_profile").read_text()))
         polygon_key=(directory/"account_polygon-key").read_text().strip()
         polygon_wallet=Account.from_key(polygon_key).address.lower()
-        qualification=Qualification(config_dir/"shared-qualification.json",uid,polygon_wallet,owner=config_owner)
-        if not qualification.ready():raise ReadinessError("QS06 reviewed Normal qualification required")
-        fee=qualification.fee("ORBS-USDT","buy").rate
-        manager,req=create_manager(state,settings,general,versions,dexes,fee)
-        client=KuCoin(manager.client.settings,ClassicRest(manager.client.settings,credentials))
+        # Parse the protected, identity-bound review first. An expired
+        # review can still support read-only reconciliation of original IDs.
+        market_settings=replace(settings.kucoin,freshness=general["kucoin_validity"],interval=15)
+        public=KuCoin(market_settings)
+        client=KuCoin(market_settings,ClassicRest(market_settings,credentials,quotas=public.rest.quotas))
+        pol_settings=replace(market_settings,freshness=15)
+        pol_client=KuCoin(pol_settings,ClassicRest(pol_settings,quotas=public.rest.quotas))
+        mark=PublicPOL(pol_client,D(qs.fee_cap)/10**18)
+        rate=ObservedRate(client,uid)
+        polygon_dex=next(dex for name,dex,_,_ in dexes if name=="ORBS/USDC.e")
+        qualification=Qualification(config_dir/"shared-qualification.json",uid,polygon_wallet,owner=config_owner,
+                                    market_mark=mark.get,actual_rate=rate.get,code_hashes=polygon_dex.code_hashes)
+        manager,req=create_manager(state,settings,general,versions,dexes,qualification.rate)
+        manager.client=public
         verify_account(manager,client,credentials,uid)
-        # Read-only verification precedes the additive marker/journal migration.
         observed=SharedJournal(paths,uid,ownership,read_only=True)
         _require_original_accounts(observed,wallet,polygon_wallet,uid)
+        pending=bool(observed.open())
+        # Read-only checks may fail for a previously accepted plan. Do not
+        # stop exact-identity recovery or authorize a new action in that case.
+        with read_budget(30,stop):
+            mark.refresh()
+            rate.refresh()
+            qualified=qualification.ready()
+        if not qualified and not pending:
+            raise ReadinessError("QS06 reviewed Normal qualification required")
         journal=SharedJournal(paths,uid,ownership)
         coordinator=SharedCoordinator(journal,ownership,read_mode)
-        coordinator.admit_new=lambda:not draining.is_set()
+        coordinator.admit_new=lambda:qualified and not draining.is_set()
+        extra_threads=(Thread(target=mark.run,args=(stop,),daemon=True),
+                       Thread(target=rate.run,args=(stop,),daemon=True))
         def active():return unchanged()
         specs=[]
         for name,dex,policy,enabled in dexes:
@@ -253,7 +273,8 @@ def serve(settings_path,state,settings,stop,ownership,*,peer_dir=None,config_own
                 Policy(req[name].amount,D(quick["qs_profit_threshold"]) if polygon else policy.profit_threshold,
                        D(0) if polygon else policy.max_loss,0,policy.receipt_timeout),policy,
                 fees=qualification.fee if polygon else None,valuation=qualification.pol if polygon else None,
-                token_evidence=qualification.token if polygon else None,enabled=enabled,active=active,
+                token_evidence=qualification.token if polygon else None,
+                token_current=qualification.token_current if polygon else None,enabled=enabled,active=active,
                 retry_interval=settings.retry_interval,read_budget=quick["budget"] if polygon else 30))
         workers=bind_normal(coordinator,manager,client,credentials,specs,stop)
         telemetry.send("permissions","verified")
@@ -290,7 +311,7 @@ def serve(settings_path,state,settings,stop,ownership,*,peer_dir=None,config_own
         # all writer-capable threads and the producer have actually exited.
         return run_workers(workers,stop,
             auxiliaries=(Thread(target=manager.run,args=(stop,),daemon=True),
-                         Thread(target=auxiliary,daemon=True)),shutdown_timeout=None,
+                         Thread(target=auxiliary,daemon=True),*extra_threads),shutdown_timeout=None,
             on_worker_failure=lambda w,e:notify.emit("error",key="Execution worker unavailable",critical=True))
     finally:projection.close()
 

@@ -6,7 +6,8 @@ from decimal import Decimal
 SYMBOLS = {"METIS-USDT": Decimal("50")}
 # Public pricing support is deliberately wider than the existing live order
 # allowlist and legacy default subscription until the coordinator is integrated.
-PUBLIC_ONLY = {"ORBS-USDT": Decimal("10000")}
+PUBLIC_ONLY = {"ORBS-USDT": Decimal("10000"), "POL-USDT": Decimal("0.5")}
+EXECUTION_SYMBOLS = frozenset(SYMBOLS) | {"ORBS-USDT"}
 
 
 def public_symbol(name):

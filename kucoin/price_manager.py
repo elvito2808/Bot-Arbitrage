@@ -20,7 +20,7 @@ from time import monotonic, time
 
 from network_read import read_budget
 
-from .client import FeePolicy, KuCoin, bounded_side, number
+from .client import FeePolicy, KuCoin, amount_for_fee, bounded_side, number, rounded
 from .config import Settings, public_symbol
 from .transport import Unavailable
 
@@ -118,7 +118,7 @@ class Side:
         return {key: str(value) for key, value in asdict(self).items()}
 
     @classmethod
-    def parse(cls, row, request, side):
+    def parse(cls, row, request, side, base_step, quote_step):
         if not isinstance(row, dict) or set(row) != set(cls.__dataclass_fields__):
             raise ValueError("invalid side frame")
         positive = {"size", "gross", "net_total", "price", "limit", "bound"}
@@ -142,6 +142,25 @@ class Side:
                 raise ValueError("invalid USDT fee")
             elif policy.currency == "KCS" and values["fee"] * policy.kcs_price != values["fee_usdt"]:
                 raise ValueError("invalid KCS fee")
+            # Recompute every derived debit, not merely the price total. A
+            # syntactically valid corrupt cache must not lower a reservation.
+            expected_size, base_fee = amount_for_fee(side, request.amount, base_step, request.fee, policy)
+            gross, bound = values["gross"], values["bound"]
+            fee_bound = kcs_debit = Decimal(0)
+            if policy.currency == "quote":
+                fee = rounded(gross * request.fee, quote_step)
+                fee_bound = rounded(bound * request.fee, quote_step)
+                if side == "sell" and request.fee:
+                    fee_bound += quote_step
+            elif policy.currency == "KCS":
+                fee = rounded(gross * request.fee / policy.kcs_price, policy.increment)
+                kcs_debit = rounded(max(bound, gross) * request.fee / policy.kcs_price, policy.increment)
+                fee_bound = kcs_debit * policy.kcs_price
+            else:
+                fee = base_fee
+            if (size != expected_size or values["fee"] != fee or values["fee_bound"] != fee_bound
+                    or values["kcs_debit"] != kcs_debit or side == "sell" and bound < fee_bound):
+                raise ValueError("invalid derived fee economics")
             if (values["bound"] != size * values["limit"]
                     or values["net_total"] != values["gross"] + (
                         values["fee_usdt"] if side == "buy" else -values["fee_usdt"])
@@ -245,7 +264,8 @@ class Cache:
                     and pub_mono <= mono < min(exp_mono, pub_mono + validity)):
                 return None
             increments = {k: number(row[k]) for k in ("base_step","quote_step","price_step")}
-            buy, sell = Side.parse(row["buy"],request,"buy"), Side.parse(row["sell"],request,"sell")
+            buy, sell = (Side.parse(row[side], request, side, increments["base_step"], increments["quote_step"])
+                         for side in ("buy", "sell"))
             with localcontext() as ctx:
                 ctx.prec = 100
                 if any(s.size % increments["base_step"] or s.limit % increments["price_step"] for s in (buy,sell)):

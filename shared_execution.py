@@ -105,7 +105,8 @@ class SharedCoordinator:
     def may_sign(self, name):
         scope = self._phase.get()
         return bool(scope and scope[0] == name and scope[2] == "sign" and self.clock() < scope[3]
-                    and self._armed(self._routes[name]) and self.journal.trade(name)["id"] == scope[1])
+                    and self._armed(self._routes[name]) and self.journal.trade(name)["id"] == scope[1]
+                    and self._guard(scope[5]))
 
     def may_send(self, name):
         scope = self._phase.get()
@@ -114,7 +115,14 @@ class SharedCoordinator:
         try:
             return (self._armed(self._routes[name]) and self.journal.trade(name)["id"] == scope[1]
                     and any(a["identity"] == scope[4] and a["actual"] is None
-                            for a in self.journal.actions(scope[1])) and self.clock() < scope[3])
+                            for a in self.journal.actions(scope[1])) and self._guard(scope[5]) and self.clock() < scope[3])
+        except Exception:
+            return False
+
+    @staticmethod
+    def _guard(check):
+        try:
+            return check() is True
         except Exception:
             return False
 
@@ -245,32 +253,38 @@ class SharedCoordinator:
                     self._live[identity] = _Live(route, first, second, completion, budget, floors)
                 finally:
                     self.balances.cancel(identity, route.name)
-                return self._send_dex(route, identity, first, position, min(expiry,position.expires), 0)
+                return self._send_dex(route, identity, first, position, min(expiry,position.expires), 0, second)
         except Exception:
             # A committed intent stays open regardless of what the transport returned.
             return "BLOCKED"
         finally:
             self._gate.release()
 
-    def _send_dex(self, route, identity, plan, position, expiry, seq):
-        if not self._armed(route) or self.clock() >= expiry or not plan.current():
+    def _send_dex(self, route, identity, plan, position, expiry, seq, market_plan):
+        live = self._live[identity]
+        def eligible():
+            # Only local market/fee evidence at the irreversible boundary.
+            # A DEX retry may use a new quote, but never a widened hedge.
+            return (self._valid(market_plan, route, "fok")
+                    and route.market.completion_current(live.completion.proof) is True)
+        if not self._armed(route) or self.clock() >= expiry or not plan.current() or not self._guard(eligible):
             return "PAUSED"
-        token = self._phase.set((route.name, identity, "sign", expiry, None))
+        token = self._phase.set((route.name, identity, "sign", expiry, None, eligible))
         try:
             action = plan.prepare()
         finally:
             self._phase.reset(token)
         if not isinstance(action, PreparedAction):
             return "BLOCKED"
-        if not self._armed(route) or self.clock() >= expiry or not plan.current():
+        if not self._armed(route) or self.clock() >= expiry or not plan.current() or not self._guard(eligible):
             return "PAUSED"
-        return self._send(route, identity, seq, route.dex.name, "swap", action, position, expiry)
+        return self._send(route, identity, seq, route.dex.name, "swap", action, position, expiry, eligible)
 
-    def _send(self, route, identity, seq, venue, operation, action, position, expiry):
-        if not self._armed(route) or self.clock() >= expiry:
+    def _send(self, route, identity, seq, venue, operation, action, position, expiry, eligible):
+        if not self._armed(route) or not self._guard(eligible) or self.clock() >= expiry:
             return "PAUSED"
         self.journal.intent(identity, seq, venue, action.identity, operation, action.proof, position.record())
-        token = self._phase.set((route.name, identity, "send", expiry, action.identity))
+        token = self._phase.set((route.name, identity, "send", expiry, action.identity, eligible))
         try:
             if not self.may_send(route.name):
                 return "UNKNOWN"
@@ -361,13 +375,20 @@ class SharedCoordinator:
                     # Original FOK, not a newly priced/widened order. Quote expiry
                     # limits new opportunities, not completion of a proved first leg.
                     checker = getattr(route.market, "completion_current", None)
-                    if checker and checker(live.completion.proof) is not True:
+                    def eligible():
+                        return checker is not None and checker(live.completion.proof) is True
+                    if not self._guard(eligible):
                         return self._finish(route, trade, "INCOMPLETE", actuals, actions)
                     position = self._remaining(trade,route,live,live.second.requirements,actuals)
-                    if position is None:
+                    if position is None or not self._guard(eligible):
                         return self._finish(route, trade, "INCOMPLETE", actuals, actions)
-                    return self._send(route,trade["id"],len(actions),route.market.name,"fok",
-                                      live.completion,position,position.expires)
+                    expiry = live.completion.proof.get("fee_expiry")
+                    expiry = min(position.expires, expiry) if expiry is not None else position.expires
+                    outcome = self._send(route,trade["id"],len(actions),route.market.name,"fok",
+                                         live.completion,position,expiry,eligible)
+                    if outcome == "PAUSED":
+                        return self._finish(route, trade, "INCOMPLETE", actuals, actions)
+                    return outcome
                 if any(a.status!="failed" or a.net for a in swaps):
                     return self._finish(route,trade,"INCOMPLETE",actuals,actions)
                 # No exposure: at most one re-admission of the original direction.
@@ -409,7 +430,7 @@ class SharedCoordinator:
                     position = self._remaining(trade,route,live,retry.requirements+live.second.requirements,actuals)
                     if position is None:
                         raise ValueError("retry exceeds reservation")
-                    outcome = self._send_dex(route,trade["id"],retry,position,min(retry.expires,fresh.expires,position.expires),1)
+                    outcome = self._send_dex(route,trade["id"],retry,position,min(retry.expires,fresh.expires,position.expires),1,fresh)
                     if outcome == "PAUSED":
                         return self._finish(route,trade,"FAILED",actuals,actions)
                     return outcome

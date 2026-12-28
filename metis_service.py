@@ -36,10 +36,12 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
     settings, retry = config(settings_path)
     managed = bool(os.getenv("METIS_MANAGED"))
     if managed:
-        from shared_control import selected
+        from shared_control import selected, paper_bound, journal_binding
         if selected():
             from shared_service import serve as serve_shared
             return serve_shared(settings_path,state,settings,stop,ownership)
+        if paper_bound(state) or journal_binding(state)[0] is not None:
+            raise ReadinessError("Shared history cannot be opened in legacy mode")
         from service_setup import account, running
         if settings_path.with_name("approved-mode").read_text().strip() != settings.mode:
             raise ReadinessError("Explicit CLI Start required for this mode")
@@ -52,6 +54,10 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
             # Syntactic recipient for simulated calldata only. No account reads or signer.
             os.environ["METIS_ACCOUNT_ADDRESS"] = "0x" + "0" * 40
         running(state, True)
+    if not managed:
+        from shared_control import paper_bound, journal_binding
+        if paper_bound(state) or journal_binding(state)[0] is not None:
+            raise ReadinessError("Shared history requires the managed coordinator")
     notify.configure(settings)
     if settings.mode == "Normal":
         if ownership() is not True:

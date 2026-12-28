@@ -93,6 +93,16 @@ class PriceTests(unittest.TestCase):
         with self.assertRaises(FrozenInstanceError):
             o.buy.gross = 1
 
+    def test_cache_rejects_mutated_derived_fee_and_debit(self):
+        self.manager.refresh()
+        raw=json.loads(self.path.read_text())
+        for field in ("fee_bound","fee","kcs_debit"):
+            body=json.loads(json.dumps(raw))
+            body["frames"][self.orbs.key]["buy"][field]="0" if field!="kcs_debit" else "1"
+            self.path.write_text(json.dumps(body))
+            self.assertIsNone(self.cache.read(self.orbs))
+            self.assertIsNotNone(self.cache.read(self.metis))
+
     def test_cache_read_no_client_and_request_key(self):
         self.assertIsNone(self.cache.read(self.orbs))
         self.manager.refresh()

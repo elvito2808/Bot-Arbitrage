@@ -157,6 +157,47 @@ class SharedTests(TestCase):
         market.port.lookup.return_value=row
         market.port.fills.return_value=([fill] if filled else [],True)
 
+    def test_expired_review_after_slow_balance_never_submits_fok(self):
+        def short_fee(symbol,side):
+            return AccountFees("1",symbol,side,FeePolicy("quote"),D(".001"),
+                               self.clock()-1,1800000002,True,True,True,True)
+        self.qmarket.fees=short_fee
+        self.assertEqual(self.start_q(),"PENDING")
+        self.success()
+        rows=self.qmarket.available.return_value
+        def delayed():
+            self.clock.now+=3
+            return rows
+        self.qmarket.available.side_effect=delayed
+        self.assertEqual(self.coordinator.advance(self.qroute),"INCOMPLETE")
+        self.qmarket.port.submit.assert_not_called()
+        self.assertTrue(self.journal.open())
+
+    def test_revoked_market_fee_during_sign_never_sends_dex(self):
+        from dataclasses import replace
+        p=self.qs.plan("buy",D(10000))
+        def prepare():
+            action=p.prepare()
+            self.qmarket.fees=lambda *_:None
+            return action
+        result=self.coordinator.start(self.qroute,"buy",replace(p,prepare=prepare),
+                                      self.qmarket.plan("sell",D(10000)))
+        self.assertEqual(result,"PAUSED")
+        self.writer.submit.assert_not_called()
+        self.assertEqual(self.coordinator.advance(self.qroute),"ABORTED")
+
+    def test_revocation_after_intent_denies_transport_and_holds_identity(self):
+        self.assertEqual(self.start_q(),"PENDING")
+        self.success()
+        def submit(payload):
+            self.qmarket.fees=lambda *_:None
+            self.assertFalse(self.coordinator.may_send(self.qroute.name))
+            raise Unavailable("fixture revoked before write")
+        self.qmarket.port.submit.side_effect=submit
+        self.assertEqual(self.coordinator.advance(self.qroute),"UNKNOWN")
+        self.assertEqual(len(self.journal.actions(self.journal.trade(self.qroute.name)["id"])),2)
+        self.assertTrue(self.journal.open())
+
     def test_quickswap_complete_then_metis_admitted(self):
         self.assertEqual(self.start_q(),"PENDING")
         self.assertEqual(len(self.signed),1)
