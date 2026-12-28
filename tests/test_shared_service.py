@@ -235,11 +235,15 @@ class InstalledSharedTests(TestCase):
         mark.return_value=FeeValue("POL",D(".5"),POL_SOURCE,mono-10,mono-1,"bounded",True)
         self.assertFalse(q.ready())
         with self.assertRaises(ValueError):Qualification(path,"2",WALLET,**args)
-        # A reviewed record changed between restarts also invalidates approval.
+        # Owner identity, rather than a historical external certificate, binds approval.
+        identity={"account":"1","metis_wallet":WALLET,"polygon_wallet":WALLET}
+        self.write(self.bot/"shared-normal-identity.json",identity)
         (self.bot/"approved-mode").write_text("Normal")
         self.write(self.bot/"shared-approved.json",approval_fingerprint(self.bot,"Normal",self.peer,owner=os.geteuid()))
         self.assertTrue(approved(self.bot,"Normal",self.peer,owner=os.geteuid()))
         self.write(path,data|{"review":"b"*40})
+        self.assertTrue(approved(self.bot,"Normal",self.peer,owner=os.geteuid()))
+        self.write(self.bot/"shared-normal-identity.json",identity|{"account":"2"})
         self.assertFalse(approved(self.bot,"Normal",self.peer,owner=os.geteuid()))
         self.assertFalse(q.ready())
         # Static expired identity may be parsed for reconciliation, never arming.
@@ -273,15 +277,9 @@ class InstalledSharedTests(TestCase):
         # real credentials/provider or signer; existing journal read is mocked.
         from contextlib import ExitStack
         from kucoin.transport import Credentials
-        from shared_qualification import CONTRACTS,POL_SOURCE
-        now=time()
         self.write(self.bot/"service.json",{"mode":"Normal"})
         settings=config(self.bot/"service.json")[0]
-        self.write(self.bot/"shared-qualification.json",dict(schema=2,review="a"*40,account="1",
-            wallet=WALLET,chain=CHAIN_ID,base=PAIR.base,quote=PAIR.quote,pool=PAIR.pool,router=ROUTER,
-            token_valid_until=now-1,fee=dict(rate="0.001",currency="USDT",observed_at=now-100,
-                expires_at=now-1,ceiling_rounding=True,tax_free=True,discount_accounted=True),
-            pol_source=POL_SOURCE,code_hashes={a:"a"*64 for a in CONTRACTS}))
+        self.write(self.bot/"shared-normal-identity.json",{"account":"1","metis_wallet":WALLET,"polygon_wallet":WALLET})
         (self.bot/"approved-mode").write_text("Normal")
         self.write(self.bot/"shared-approved.json",approval_fingerprint(self.bot,"Normal",self.peer,owner=os.geteuid()))
         creds=self.root/"credentials";creds.mkdir()
@@ -295,8 +293,13 @@ class InstalledSharedTests(TestCase):
         from shared_service import quick_settings
         g,q,qs,_=load_plan(self.bot/"service.json",settings,peer_dir=self.peer,config_owner=os.geteuid())
         def bind(coordinator,*args):
-            self.assertFalse(coordinator.admit_new())
+            self.assertEqual(coordinator.admit_new(),not bool(journal.open.return_value))
             self.assertIs(coordinator.journal,journal)
+            specs=args[3]
+            self.assertEqual(len(specs),2)
+            self.assertTrue(specs[1].owner_fixed)
+            self.assertTrue(all(spec.request.fee==D(".001") and spec.fees is None for spec in specs))
+            self.assertIsNone(specs[1].valuation)
             return ()
         with ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ,{"METIS_MANAGED":"1","CREDENTIALS_DIRECTORY":str(creds)}))
@@ -306,8 +309,8 @@ class InstalledSharedTests(TestCase):
                 ("shared_service.account",{"return_value":(WALLET,"1",Credentials("fixture-key","fixture-secret","fixture-pass"),"fixture")}),
                 ("eth_account.Account.from_key",{"return_value":Mock(address=WALLET)}),
                 ("shared_service.verify_account",{}),("shared_service.SharedJournal",{"return_value":journal}),
-                ("shared_qualification.PublicPOL.refresh",{"return_value":False}),
-                ("shared_qualification.ObservedRate.refresh",{"return_value":False}),
+                ("shared_qualification.PublicPOL.refresh",{"side_effect":AssertionError("POL mark not required")}),
+                ("shared_qualification.ObservedRate.refresh",{"side_effect":AssertionError("fee proof not required")}),
                 ("shared_service._provider",{"return_value":Mock()}),
                 ("shared_service.bind_normal",{"side_effect":bind}),
                 ("shared_projection.Projection",{}),("shared_service.running",{}),
@@ -315,3 +318,12 @@ class InstalledSharedTests(TestCase):
                 stack.enter_context(patch(name,**kwargs))
             self.assertEqual(serve(self.bot/"service.json",self.state,settings,Event(),lambda:True,
                                    peer_dir=self.peer,config_owner=os.geteuid()),"recovery-only")
+            journal.open.return_value=[]
+            self.assertEqual(serve(self.bot/"service.json",self.state,settings,Event(),lambda:True,
+                                   peer_dir=self.peer,config_owner=os.geteuid()),"recovery-only")
+            # An approval for a different wallet cannot bind the same credentials.
+            self.write(self.bot/"shared-normal-identity.json",{"account":"1","metis_wallet":WALLET,"polygon_wallet":"0x"+"02"*20})
+            self.write(self.bot/"shared-approved.json",approval_fingerprint(self.bot,"Normal",self.peer,owner=os.geteuid()))
+            with self.assertRaises(Exception):
+                serve(self.bot/"service.json",self.state,settings,Event(),lambda:True,
+                      peer_dir=self.peer,config_owner=os.geteuid())

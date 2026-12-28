@@ -157,6 +157,96 @@ class SharedTests(TestCase):
         market.port.lookup.return_value=row
         market.port.fills.return_value=([fill] if filled else [],True)
 
+    def fixed_policy(self):
+        # Exercise the actual fixed adapter constructors, with no external
+        # fee certificate or POL/USDT mark supplied.
+        self.qs=QuickSwapExecution(self.dex,WALLET,self.settings,self.writer,lambda:FIXTURE_KEY,
+             None,lambda q,w:True,lambda:self.coordinator.may_sign("ORBS/USDC.e"),
+             lambda:self.coordinator.may_send("ORBS/USDC.e"),clock=self.clock,owner_fixed=True)
+        old=self.qmarket
+        self.qmarket=CachedKuCoinExecution(self.client,old.port,"1",self.requests[1],self.cache,owner_fixed=True)
+        self.qmarket.available=old.available
+        from dataclasses import replace
+        self.qroute=replace(self.qroute,dex=self.qs,market=self.qmarket)
+        self.coordinator._routes[self.qroute.name]=self.qroute
+
+    def test_owner_fixed_both_directions_exact_volume_cost_and_frozen_fok(self):
+        from owner_pricing import QUICKSWAP_NETWORK_USDT as cost
+        from dex.quickswap.paper import paper_leg
+        self.fixed_policy()
+        for side in ("buy","sell"):
+            plan=self.qs.plan(side,D(10000))
+            paper=paper_leg(self.dex,self.settings,None,self.dex.quote(),side,clock=self.clock,owner_fixed=True)
+            self.assertEqual(paper.observed_cost,cost)
+            self.assertEqual(paper.bounded_cost,cost)
+            self.assertEqual(plan.cash_floor,(-paper.limit if side=="buy" else paper.limit)-cost)
+            self.assertEqual(plan.net,D(10000))
+            self.assertEqual(dict(paper.asset_costs)["POL"],D(self.settings.fee_cap)/10**18)
+            market=self.qmarket.plan(side,D(10000))
+            proof=market.prepare().proof
+            self.assertTrue(proof["owner_fixed"])
+            self.assertEqual(proof["rate"],"0.001")
+            self.assertEqual(proof["fee_currency"],"USDT")
+        self.assertEqual(self.start_q(),"PENDING")
+        trade=self.journal.trade(self.qroute.name)
+        proof=json.loads(self.journal.actions(trade["id"])[0]["intent"])
+        self.assertEqual(proof["owner_cost"],str(cost))
+        self.assertIsNone(proof["valuation"])
+        self.clock.now+=61
+        self.rpc.head["timestamp"]=hex(self.clock())
+        self.success()
+        self.assertEqual(self.coordinator.advance(self.qroute),"PENDING")
+        self.market_settlement(self.qmarket)
+        self.assertEqual(self.coordinator.advance(self.qroute),"COMPLETE")
+        with sqlite3.connect(self.paths["kucoin"]) as db:
+            realized,raw=db.execute("SELECT realized,disposition FROM arb_trades WHERE id=?",(trade["id"],)).fetchone()
+        disposition=json.loads(raw)
+        self.assertIsNone(realized)
+        self.assertEqual(disposition["pnl_quality"],"owner-estimated")
+        actuals=[Actual.read(a) for a in disposition["observed"]]
+        self.assertEqual(actuals[0].fees,(("POL",D(9000000)/10**18),))
+        self.assertEqual(D(disposition["estimated_pnl"]),actuals[0].cash+actuals[1].cash-cost)
+
+    def test_owner_fixed_two_reverted_attempts_charge_fixed_cost_twice(self):
+        self.fixed_policy()
+        self.assertEqual(self.start_q(),"PENDING")
+        trade=self.journal.trade(self.qroute.name)
+        self.result.return_value=Settlement(False,0,0,9_000_000)
+        self.assertEqual(self.coordinator.advance(self.qroute),"RETRY_WAIT")
+        self.clock.now+=5
+        self.rpc.head["timestamp"]=hex(self.clock())
+        self.rpc.reads["eth_getTransactionCount"]="0x2"
+        self.rpc.reads["pending"]="0x2"
+        self.assertTrue(self.manager.refresh())
+        self.assertEqual(self.coordinator.advance(self.qroute),"PENDING")
+        self.assertEqual(self.coordinator.advance(self.qroute),"FAILED")
+        self.qmarket.port.submit.assert_not_called()
+        with sqlite3.connect(self.paths["kucoin"]) as db:
+            realized,raw=db.execute("SELECT realized,disposition FROM arb_trades WHERE id=?",(trade["id"],)).fetchone()
+        self.assertIsNone(realized)
+        self.assertEqual(D(json.loads(raw)["estimated_pnl"]),D("-0.008942"))
+
+    def test_owner_fixed_retry_denied_if_prior_cost_consumes_margin(self):
+        from dataclasses import replace
+        self.fixed_policy()
+        first=self.qs.plan("buy",D(10000))
+        second=self.qmarket.plan("sell",D(10000))
+        threshold=first.cash_floor+second.cash_floor-D(".002")
+        self.assertGreater(threshold,0)
+        self.qroute=replace(self.qroute,policy=replace(self.qroute.policy,threshold=threshold))
+        self.coordinator._routes[self.qroute.name]=self.qroute
+        self.assertEqual(self.coordinator.start(self.qroute,"buy",first,second),"PENDING")
+        self.result.return_value=Settlement(False,0,0,9_000_000)
+        self.assertEqual(self.coordinator.advance(self.qroute),"RETRY_WAIT")
+        self.clock.now+=5
+        self.rpc.head["timestamp"]=hex(self.clock())
+        self.rpc.reads["eth_getTransactionCount"]="0x2"
+        self.rpc.reads["pending"]="0x2"
+        self.assertTrue(self.manager.refresh())
+        self.assertEqual(self.coordinator.advance(self.qroute),"FAILED")
+        self.assertEqual(len(self.signed),1)
+        self.qmarket.port.submit.assert_not_called()
+
     def test_expired_review_after_slow_balance_never_submits_fok(self):
         def short_fee(symbol,side):
             return AccountFees("1",symbol,side,FeePolicy("quote"),D(".001"),

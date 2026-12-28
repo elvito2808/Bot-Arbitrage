@@ -9,22 +9,26 @@ from .client import FeePolicy, rounded
 from .execution import AccountFees, KuCoinExecution
 from .price_manager import Request
 from .transport import Unavailable
+from owner_pricing import KUCOIN_SPOT_FEE
 
 
 class CachedKuCoinExecution(KuCoinExecution):
-    def __init__(self, client, port, account, request, cache, *, fees=None, validity=15):
+    def __init__(self, client, port, account, request, cache, *, fees=None, validity=15, owner_fixed=False):
         if not isinstance(request, Request) or type(validity) is not int or validity <= 0:
             raise ValueError("invalid cached market request")
-        super().__init__(client, port, account, request.symbol, fees, allow_orbs=True)
+        if type(owner_fixed) is not bool or owner_fixed and fees is not None:
+            raise ValueError("fixed owner policy is exclusive")
+        super().__init__(client, port, account, request.symbol, fees, allow_orbs=True,owner_fixed=owner_fixed)
+        self.owner_fixed=owner_fixed
         self.request, self.cache, self.validity = request, cache, validity
 
     def _fee(self, side):
         request = self.request
         policy = request.buy_policy if side=="buy" else request.sell_policy
-        fixed = self.fees is None and self.symbol == "METIS-USDT"
+        fixed = self.fees is None and (self.symbol == "METIS-USDT" or self.owner_fixed)
         if fixed:
-            if policy != FeePolicy("quote") or request.fee != Decimal("0.001"):
-                raise Unavailable("legacy METIS fee policy mismatch")
+            if policy != FeePolicy("quote") or request.fee != KUCOIN_SPOT_FEE:
+                raise Unavailable("owner-fixed USDT fee policy mismatch")
             return policy, request.fee, None, float("inf"), True
         evidence = self.fees(self.symbol,side)
         if (not isinstance(evidence,AccountFees) or (evidence.account,evidence.symbol,evidence.side)!=(
@@ -58,7 +62,7 @@ class CachedKuCoinExecution(KuCoinExecution):
         quote = frame.buy if side=="buy" else frame.sell
         buy = side=="buy"
         gross,fee_bound = quote.bound,quote.fee_bound
-        if fixed:
+        if fixed and self.symbol=="METIS-USDT":
             fee_bound = rounded(gross*rate,frame.quote_step)
         if not buy and gross < fee_bound:
             raise Unavailable("invalid cached FOK floor")

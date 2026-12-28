@@ -5,6 +5,7 @@ from eth_abi import decode
 
 from config import address
 from execution_model import FeeValue
+from owner_pricing import QUICKSWAP_NETWORK_USDT
 from .client import SWAP, calldata
 from .config import CHAIN_ID, PAIR, ROUTER
 
@@ -39,9 +40,15 @@ def validate_proof(identity, proof):
                 or calldata(method, amount, limit, path, recipient, deadline) != tx["data"]
                 or proof["limit"] != limit or proof["amount"] != amount):
             raise ValueError
-        valuation = FeeValue.read(proof["valuation"])
-        if valuation.asset != "POL":
-            raise ValueError
+        # Legacy independently valued claims remain exactly recoverable.
+        if "owner_cost" in proof:
+            if proof["owner_cost"] != str(QUICKSWAP_NETWORK_USDT) or proof["valuation"] is not None:
+                raise ValueError
+            valuation = None
+        else:
+            valuation = FeeValue.read(proof["valuation"])
+            if valuation.asset != "POL":
+                raise ValueError
         return tx, wallet, valuation
     except Exception:
         raise ValueError("invalid QuickSwap signed swap proof") from None

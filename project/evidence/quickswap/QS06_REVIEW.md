@@ -1,5 +1,7 @@
 # QS06 — independent advisory review, corrections and isolated gates
 
+> Historical review. Owner decisions of 2026-12-29 and superseding implementation are recorded in [QS06_OWNER_POLICY.md](QS06_OWNER_POLICY.md). External qualification requirements below no longer apply to the managed owner-fixed plan.
+
 Date: 2026-12-28 (owner session). **Offline correction and verification:
 PASS. Live qualification: BLOCKED. Normal approval: NOT GRANTED.** QS07
 release/activation is a separate owner decision. No live order, wallet

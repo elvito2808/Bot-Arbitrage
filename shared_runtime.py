@@ -44,6 +44,7 @@ class NormalSpec:
     retry_interval:int=5
     read_budget:int=30
     token_current:object=None
+    owner_fixed:bool=False
 
 
 def verify_account(manager, account_client, credentials, uid):
@@ -92,11 +93,11 @@ def bind_normal(coordinator, manager, account_client, credentials, specs, stop):
         order=ClassicOrderPort(account_client.settings,credentials,send,symbols={spec.request.symbol},
                                quotas=getattr(account_client.rest,"quotas",None))
         market=CachedKuCoinExecution(account_client,order,coordinator.journal.account,spec.request,manager.cache,
-                                     fees=spec.fees,validity=manager.validity)
+                                     fees=spec.fees,validity=manager.validity,owner_fixed=spec.owner_fixed)
         if name=="ORBS/USDC.e":
             writer=PolygonWriter(spec.provider,send,spec.wallet)
             dex=QuickSwapExecution(spec.dex,spec.wallet,spec.settings,writer,key,spec.valuation,
-                                   spec.token_evidence,sign,send,token_current=spec.token_current)
+                                   spec.token_evidence,sign,send,token_current=spec.token_current,owner_fixed=spec.owner_fixed)
             attempts,retry,interval=spec.settings.max_attempts,spec.settings.retry,spec.settings.cycle_interval
         else:
             dex=NetSwapExecution(spec.dex,spec.wallet,MetisPort(spec.dex,send,spec.provider),key,None)
@@ -149,6 +150,7 @@ class PaperSpec:
     enabled:object=lambda:True
     retry_interval:int=5
     read_budget:int=30
+    owner_fixed:bool=False
 
 
 def bind_dry_run(manager, specs, path, initial):
@@ -165,10 +167,12 @@ def bind_dry_run(manager, specs, path, initial):
                 or spec.request.key not in {r.key for r in manager.requests}):
             raise ValueError("paper route has no matching price request")
         if spec.name=="ORBS/USDC.e":
-            if not callable(spec.valuation):
-                raise ValueError("explicit paper POL valuation required")
+            if not spec.owner_fixed and not callable(spec.valuation):
+                raise ValueError("explicit paper cost policy required")
             def leg(q,side,spec=spec):
-                return polygon_paper_leg(spec.dex,spec.settings,spec.valuation(q),q,side,clock=manager.cache.clock)
+                value=None if spec.owner_fixed else spec.valuation(q)
+                return polygon_paper_leg(spec.dex,spec.settings,value,q,side,clock=manager.cache.clock,
+                                         owner_fixed=spec.owner_fixed)
             interval=spec.settings.cycle_interval
         else:
             if (spec.settings!=spec.dex.settings or spec.request.amount!=spec.settings.amount or

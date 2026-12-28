@@ -176,6 +176,14 @@ def prepare_dry_run():
 
 def approve(mode):
     if shared_selected():
+        if mode=="Normal":
+            # Local root-only operation under stopped service ownership.
+            # Bind identity, not secret material, to the existing start marker.
+            from eth_account import Account
+            wallet,uid,_,_=account(json.loads((BOT/"credentials/profile").read_text()))
+            polygon=Account.from_key((BOT/"credentials/polygon-key").read_text().strip()).address.lower()
+            identity={"account":uid,"metis_wallet":wallet.lower(),"polygon_wallet":polygon}
+            save(BOT/"shared-normal-identity.json",json.dumps(identity),group=cli.CONFIG.stat().st_gid)
         save(BOT/"shared-approved.json",json.dumps(approval_fingerprint(BOT,mode)),group=cli.CONFIG.stat().st_gid)
     save(BOT/"approved-mode",mode,group=cli.CONFIG.stat().st_gid)
 
@@ -207,7 +215,7 @@ def action(command):
             if mode == "Normal":
                 if shared_selected():
                     try:normal_preflight(BOT,STATE)
-                    except Exception:raise SetupError("Shared Normal not ready. Use Shared QuickSwap settings and reviewed QS06 qualification.") from None
+                    except Exception:raise SetupError("Shared Normal not ready. Use Shared QuickSwap settings and the protected local journals.") from None
                 else:
                     verify_rpc()
                     collect(BOT/"credentials/profile", trading_profile, check_trading)

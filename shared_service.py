@@ -8,7 +8,7 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from threading import Event, Thread
-from time import time, monotonic
+from time import time
 import json
 import os
 import sqlite3
@@ -16,7 +16,7 @@ from contextlib import closing
 
 from control_protocol import NETSWAP, QUICKSWAP
 from peer_configuration import profile, runtime, make_pair, GENERAL
-from shared_control import selected, read_config, journal_binding, verify_peer_stopped, approved
+from shared_control import selected, read_config, journal_binding, verify_peer_stopped, approved, normal_identity
 from settings_store import shared_identity
 from dex.netswap import NetSwap, Deployment
 from dex.netswap.config import M_USDT, M_USDC, metis_endpoint
@@ -29,14 +29,13 @@ from rpc import ReadOnlyRpc
 from kucoin.client import KuCoin, FeePolicy
 from kucoin.transport import ClassicRest
 from kucoin.price_manager import Cache, Manager, Request
-from execution_model import FeeValue, Policy
+from execution_model import Policy
 from shared_runtime import NormalSpec, PaperSpec, bind_normal, bind_dry_run, verify_account
 from shared_execution import SharedCoordinator
 from shared_journal import SharedJournal
 from shared_workers import paper_inventory
 from main_bot import run_workers
-from network_read import read_budget
-from shared_qualification import Qualification, PublicPOL, ObservedRate
+from owner_pricing import KUCOIN_SPOT_FEE
 from service_setup import account, running
 import notify_events as notify
 import telemetry_writer as telemetry
@@ -152,7 +151,7 @@ def create_manager(state,settings,general,versions,dexes,fee):
         polygon=name=="ORBS/USDC.e"
         requests[name]=Request("ORBS-USDT" if polygon else "METIS-USDT",D(10000) if polygon else policy.amount,
             versions[QUICKSWAP if polygon else NETSWAP]+("-usdc" if name.endswith("m.USDC") else ""),
-            quote,quote,fee if polygon else D(".001"),market_settings.slippage)
+            quote,quote,fee if polygon else KUCOIN_SPOT_FEE,market_settings.slippage)
     manager=Manager(Cache(state/"shared-kucoin-prices.json"),requests.values(),interval=15,
                     validity=general["kucoin_validity"],client=KuCoin(market_settings))
     return manager,requests
@@ -198,7 +197,6 @@ def serve(settings_path,state,settings,stop,ownership,*,peer_dir=None,config_own
     dexes=build_dexes(settings,quick,qs)
     draining=Event()
     coordinator=None
-    extra_threads=()
     def unchanged():
         try:
             now=load_plan(settings_path,settings,peer_dir=peer_dir,config_owner=config_owner)[3]
@@ -207,61 +205,44 @@ def serve(settings_path,state,settings,stop,ownership,*,peer_dir=None,config_own
     def read_mode():
         return settings.mode if not stop.is_set() and unchanged() else None
     if settings.mode=="Dry-Run":
-        rate=D(quick["qs_paper_pol_rate"])
-        if rate<=0:raise ReadinessError("Configure the hypothetical paper POL valuation")
         initial=read_config(config_dir/"shared-balances.json",private=True,owner=config_owner)
         initial=migrate_paper(state/"paper.sqlite3",initial,ownership)
-        manager,req=create_manager(state,settings,general,versions,dexes,D(".001"))
-        def mark(q):
-            now=monotonic()
-            # Paper assumption explicitly separate from reviewed live POL evidence.
-            return FeeValue("POL",rate,"owner-paper-assumption",now,now+qs.quote_validity,"bounded",True)
+        manager,req=create_manager(state,settings,general,versions,dexes,KUCOIN_SPOT_FEE)
         specs=[PaperSpec(name,dex,req[name],policy,
                 D(quick["qs_profit_threshold"]) if name=="ORBS/USDC.e" else policy.profit_threshold,
-                mark if name=="ORBS/USDC.e" else None,lambda enabled=enabled:enabled and not draining.is_set() and unchanged(),
+                None,lambda enabled=enabled:enabled and not draining.is_set() and unchanged(),
                 retry_interval=qs.retry if name=="ORBS/USDC.e" else settings.retry_interval,
-                read_budget=quick["budget"] if name=="ORBS/USDC.e" else 30)
+                read_budget=quick["budget"] if name=="ORBS/USDC.e" else 30,
+                owner_fixed=name=="ORBS/USDC.e")
                 for name,dex,policy,enabled in dexes]
         workers=bind_dry_run(manager,specs,state/"paper.sqlite3",initial)
     else:
-        # Private keys only from systemd credentials. Never from browser or
-        # logs; a separately reviewed qualification is required before use.
+        # Private keys only from systemd credentials; explicit local approval
+        # binds both wallet identities and the authenticated shared account.
         from eth_account import Account
         directory=Path(os.environ["CREDENTIALS_DIRECTORY"])
         wallet,uid,credentials,metis_key=account(json.loads((directory/"account_profile").read_text()))
         polygon_key=(directory/"account_polygon-key").read_text().strip()
         polygon_wallet=Account.from_key(polygon_key).address.lower()
-        # Parse the protected, identity-bound review first. An expired
-        # review can still support read-only reconciliation of original IDs.
+        expected={"account":uid,"metis_wallet":wallet.lower(),"polygon_wallet":polygon_wallet}
+        if normal_identity(config_dir,owner=config_owner)!=expected:
+            raise ReadinessError("Shared Normal approval does not match loaded identities")
         market_settings=replace(settings.kucoin,freshness=general["kucoin_validity"],interval=15)
         public=KuCoin(market_settings)
         client=KuCoin(market_settings,ClassicRest(market_settings,credentials,quotas=public.rest.quotas))
-        pol_settings=replace(market_settings,freshness=15)
-        pol_client=KuCoin(pol_settings,ClassicRest(pol_settings,quotas=public.rest.quotas))
-        mark=PublicPOL(pol_client,D(qs.fee_cap)/10**18)
-        rate=ObservedRate(client,uid)
-        polygon_dex=next(dex for name,dex,_,_ in dexes if name=="ORBS/USDC.e")
-        qualification=Qualification(config_dir/"shared-qualification.json",uid,polygon_wallet,owner=config_owner,
-                                    market_mark=mark.get,actual_rate=rate.get,code_hashes=polygon_dex.code_hashes)
-        manager,req=create_manager(state,settings,general,versions,dexes,qualification.rate)
+        manager,req=create_manager(state,settings,general,versions,dexes,KUCOIN_SPOT_FEE)
         manager.client=public
         verify_account(manager,client,credentials,uid)
         observed=SharedJournal(paths,uid,ownership,read_only=True)
         _require_original_accounts(observed,wallet,polygon_wallet,uid)
         pending=bool(observed.open())
-        # Read-only checks may fail for a previously accepted plan. Do not
-        # stop exact-identity recovery or authorize a new action in that case.
-        with read_budget(30,stop):
-            mark.refresh()
-            rate.refresh()
-            qualified=qualification.ready()
-        if not qualified and not pending:
-            raise ReadinessError("QS06 reviewed Normal qualification required")
         journal=SharedJournal(paths,uid,ownership)
         coordinator=SharedCoordinator(journal,ownership,read_mode)
-        coordinator.admit_new=lambda:qualified and not draining.is_set()
-        extra_threads=(Thread(target=mark.run,args=(stop,),daemon=True),
-                       Thread(target=rate.run,args=(stop,),daemon=True))
+        # Reboot with pending history is recovery-only until explicit restart;
+        # never reconstruct a lost in-memory hedge or retry authorization.
+        coordinator.admit_new=lambda:not pending and not draining.is_set()
+        def token_policy(q,w):
+            return w.lower()==polygon_wallet and q.amount==PAIR.amount and unchanged()
         def active():return unchanged()
         specs=[]
         for name,dex,policy,enabled in dexes:
@@ -272,9 +253,10 @@ def serve(settings_path,state,settings,stop,ownership,*,peer_dir=None,config_own
                 (lambda:polygon_key) if polygon else (lambda:metis_key),req[name],
                 Policy(req[name].amount,D(quick["qs_profit_threshold"]) if polygon else policy.profit_threshold,
                        D(0) if polygon else policy.max_loss,0,policy.receipt_timeout),policy,
-                fees=qualification.fee if polygon else None,valuation=qualification.pol if polygon else None,
-                token_evidence=qualification.token if polygon else None,
-                token_current=qualification.token_current if polygon else None,enabled=enabled,active=active,
+                fees=None,valuation=None,
+                token_evidence=token_policy if polygon else None,
+                token_current=token_policy if polygon else None,enabled=enabled,active=active,
+                owner_fixed=polygon,
                 retry_interval=settings.retry_interval,read_budget=quick["budget"] if polygon else 30))
         workers=bind_normal(coordinator,manager,client,credentials,specs,stop)
         telemetry.send("permissions","verified")
@@ -311,7 +293,7 @@ def serve(settings_path,state,settings,stop,ownership,*,peer_dir=None,config_own
         # all writer-capable threads and the producer have actually exited.
         return run_workers(workers,stop,
             auxiliaries=(Thread(target=manager.run,args=(stop,),daemon=True),
-                         Thread(target=auxiliary,daemon=True),*extra_threads),shutdown_timeout=None,
+                         Thread(target=auxiliary,daemon=True)),shutdown_timeout=None,
             on_worker_failure=lambda w,e:notify.emit("error",key="Execution worker unavailable",critical=True))
     finally:projection.close()
 

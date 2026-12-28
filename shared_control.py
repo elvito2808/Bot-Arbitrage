@@ -78,8 +78,8 @@ def dry_preflight(config_dir,state):
     stopped_history(state)
     from decimal import Decimal
     quick=effective(QUICKSWAP,read_profile(QUICKSWAP,GENERAL_PATH.parent),read_profile(GENERAL,GENERAL_PATH.parent))
-    if any(Decimal(quick[k])<=0 for k in ("qs_profit_threshold","qs_fee_cap","qs_paper_pol_rate")):
-        raise ValueError("Explicit shared paper profit, fee cap and POL mark required")
+    if any(Decimal(quick[k])<=0 for k in ("qs_profit_threshold","qs_fee_cap")):
+        raise ValueError("Explicit shared paper profit and POL fee cap required")
     from shared_workers import paper_inventory
     return paper_inventory(read_config(Path(config_dir)/"shared-balances.json",private=True))
 
@@ -98,28 +98,42 @@ def verify_peer_stopped():
 
 
 def normal_preflight(config_dir,state):
-    """The CLI never approves a shared Normal start without local QS06 evidence.
+    """Require the original local credentials and journal before owner approval.
 
-    Full qualification, account identity and original-wallet checks are made
-    by the actual service under the fence. Pending history is not erased.
+    Actual authenticated identity and original-wallet checks remain mandatory;
+    owner-approved fee/token assumptions need no separate certificate.
     """
     verify_peer_stopped()
     directory=Path(config_dir)
-    required=(directory/"shared-qualification.json",directory/"credentials"/"profile",
+    required=(directory/"credentials"/"profile",
               directory/"credentials"/"polygon-key",Path(state)/"quickswap.sqlite3")
     if any(not p.is_file() for p in required):
-        raise ValueError("Shared Normal unavailable: reviewed qualification, private profile and journal required")
+        raise ValueError("Shared Normal unavailable: private profiles and journal required")
     uid,pending=journal_binding(state)
     if pending and uid is None:
         raise ValueError("Reconcile legacy Normal history before migration")
     if uid is not None and not selected():
         raise ValueError("Integrated journal requires the shared service")
 
+def normal_identity(config_dir, *, owner=0):
+    """Protected identity binding written only during explicit local Normal approval."""
+    import re
+    value=read_config(Path(config_dir)/"shared-normal-identity.json",private=True,owner=owner)
+    if (not isinstance(value,dict) or set(value)!={"account","metis_wallet","polygon_wallet"}
+            or not isinstance(value["account"],str) or not re.fullmatch(r"[1-9][0-9]*",value["account"])
+            or any(not isinstance(value[k],str) or not re.fullmatch(r"0x[a-f0-9]{40}",value[k])
+                   or int(value[k],16)==0 for k in ("metis_wallet","polygon_wallet"))):
+        raise ValueError("Invalid shared Normal identity binding")
+    return value
+
+
 def approval_fingerprint(config_dir,mode,peer_dir=None,*,owner=0):
     """Bind explicit group start approval to the exact non-secret plan."""
     import hashlib
     directory=Path(peer_dir) if peer_dir is not None else GENERAL_PATH.parent
-    values={"mode":mode,"net":read_config(Path(config_dir)/"service.json",private=True,owner=owner)}
+    from owner_pricing import record
+    values={"mode":mode,"net":read_config(Path(config_dir)/"service.json",private=True,owner=owner),
+            "owner_pricing":record()}
     for scope in (GENERAL,QUICKSWAP):
         values[scope]=read_profile(scope,directory,owner=owner)
     for worker in ("metis_netswap",QUICKSWAP):
@@ -133,12 +147,7 @@ def approval_fingerprint(config_dir,mode,peer_dir=None,*,owner=0):
     if mode=="Dry-Run":
         values["paper"]=read_config(Path(config_dir)/"shared-balances.json",private=True,owner=owner)
     elif mode=="Normal":
-        # Bind the complete static reviewed record. The separately refreshed
-        # fee/POL observations live in memory and do not mutate this document.
-        review=read_config(Path(config_dir)/"shared-qualification.json",private=True,owner=owner)
-        if not isinstance(review,dict) or review.get("schema")!=2:
-            raise ValueError("Reviewed schema 2 qualification required")
-        values["qualification"]=review
+        values["identity"]=normal_identity(config_dir,owner=owner)
     return hashlib.sha256(json.dumps(values,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
 
 

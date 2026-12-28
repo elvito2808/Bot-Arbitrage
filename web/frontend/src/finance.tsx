@@ -10,7 +10,7 @@ type Opp={route:string;side:string;at:number;expires_at:number;amount:string;thr
 type Finance={mode:Mode|null;state:string;server_time:number;observed:boolean;opportunities:Opp[];balance:Frame|null};
 type History={mode:Mode;available:boolean;frames:Frame[];page:number;more:boolean;stored_inventory:Row[]|null};
 type Leg={venue:string;operation:string;status:string;identity:string|null;order_id:string|null;net:string|null;cash:string|null;price:string|null;fee:{asset:string;amount:string}[]};
-type Trade={id:string;mode:Mode;route:string;side:string;state:string;started_at:number|null;settled_at:number|null;amount:string;pnl:string|null;actions:Leg[];balance_reset:boolean|null};
+type Trade={id:string;mode:Mode;route:string;side:string;state:string;started_at:number|null;settled_at:number|null;amount:string;pnl:string|null;estimated_pnl?:string;actions:Leg[];balance_reset:boolean|null};
 type Page={mode:Mode;records:Trade[];next:number|null};
 type Summary={mode:Mode;day:string;summary:{count:number;complete:number;active:number;pnl_known:number;pnl_unknown:number;pnl:string|null;daily_count:number;daily_pnl_known:number;daily_pnl_unknown:number;daily_pnl:string|null;undated:number}};
 type Health={venue:string;status:string;at:number};
@@ -100,12 +100,12 @@ function PnlCard({result,mode}:{result:Summary|null;mode:Mode}){
  <div className="live-prices"><div><small>Recorded P&L sum</small><strong>{value(s?.pnl)}</strong><small>{s?s.pnl_known+" valued · "+s.pnl_unknown+" unvalued terminal records":"Unavailable"}</small></div>
  <div><small>UTC day {result?.day??"—"}</small><strong>{value(s?.daily_pnl)}</strong><small>{s?s.daily_pnl_known+" valued · "+s.daily_pnl_unknown+" unvalued today":"Unavailable"}</small></div></div>
  <p className="muted">{s?s.count+" records · "+s.complete+" complete · "+s.active+" unresolved":"Journal unavailable"}{s&&s.undated>0?" · "+s.undated+" terminal records lack recorded dates":""}</p>
- <p className="muted">{mode==="Dry-Run"?"Sum of recorded engine estimates, not real account profit.":"Only recorded realized amounts are summed; missing values are excluded, not zero."}</p></div>;
+ <p className="muted">{mode==="Dry-Run"?"Sum of recorded engine estimates, not real account profit.":"Only recorded realized amounts are summed; owner estimates and missing values are excluded, not zero."}</p></div>;
 }
 function TradeTable({rows,compact=false}:{rows:Trade[];compact?:boolean}){
  return <div className="grid gap-2">{rows.map(t=><details key={t.id} className="finance-history trade-detail"><summary>
- <span><strong>{baseSymbol(t.route)}/{t.route}</strong><small>{direction(t)}</small></span><span>{t.mode}</span><span className={"live-state "+(t.state==="COMPLETE"?"success":t.state==="ACTIVE"?"stale":"failed")}>{t.mode==="Dry-Run"?"Hypothetical fill":t.state}</span><span className="finance-number">{value(t.pnl)}</span><small>{time(t.settled_at??t.started_at)}</small></summary>
- <dl className="details"><dt>Trade ID</dt><dd className="finance-number">{t.id}</dd><dt>Requested volume</dt><dd>{t.amount} {baseSymbol(t.route)}</dd><dt>Recorded start</dt><dd>{time(t.started_at)}</dd><dt>Recorded settlement</dt><dd>{time(t.settled_at)}</dd><dt>{t.mode==="Normal"?"Realized P&L":"Estimated paper P&L"}</dt><dd>{value(t.pnl)}</dd>{t.balance_reset&&<><dt>Paper balance reset</dt><dd>Recorded before hypothetical fill</dd></>}</dl>
+ <span><strong>{baseSymbol(t.route)}/{t.route}</strong><small>{direction(t)}</small></span><span>{t.mode}</span><span className={"live-state "+(t.state==="COMPLETE"?"success":t.state==="ACTIVE"?"stale":"failed")}>{t.mode==="Dry-Run"?"Hypothetical fill":t.state}</span><span className="finance-number">{value(t.pnl??t.estimated_pnl)}{t.estimated_pnl!==undefined&&<small>Estimated · fixed gas</small>}</span><small>{time(t.settled_at??t.started_at)}</small></summary>
+ <dl className="details"><dt>Trade ID</dt><dd className="finance-number">{t.id}</dd><dt>Requested volume</dt><dd>{t.amount} {baseSymbol(t.route)}</dd><dt>Recorded start</dt><dd>{time(t.started_at)}</dd><dt>Recorded settlement</dt><dd>{time(t.settled_at)}</dd><dt>{t.mode==="Normal"?"Realized P&L":"Estimated paper P&L"}</dt><dd>{value(t.pnl)}</dd>{t.estimated_pnl!==undefined&&<><dt>Owner estimate (fixed gas)</dt><dd>{value(t.estimated_pnl)}</dd></>}{t.balance_reset&&<><dt>Paper balance reset</dt><dd>Recorded before hypothetical fill</dd></>}</dl>
  {!t.actions.length&&<p className="muted">No durable action recorded.</p>}
  {t.actions.map((a,i)=><div className="quote-card" key={i}><div className="live-heading"><h3>{a.venue} · {a.operation}</h3><span className="live-state">{a.status}</span></div>
  <dl className="details"><dt>{a.status==="hypothetical"?"Hypothetical volume":"Observed net volume"}</dt><dd>{format(a.net)} {baseSymbol(t.route)}</dd><dt>{a.status==="hypothetical"?"Hypothetical gross cash":"Recorded signed cash"}</dt><dd>{format(a.cash)} {a.venue!=="KuCoin"?t.route:"USDT"}</dd><dt>Observed price ({a.venue!=="KuCoin"?t.route:"USDT"}/{baseSymbol(t.route)})</dt><dd>{format(a.price)}</dd><dt>Fees (asset units)</dt><dd>{a.fee.map(f=>f.amount+" "+f.asset).join(" · ")||"Not recorded"}</dd><dt>{a.venue!=="KuCoin"?"Transaction hash (durable intent)":"Client order ID"}</dt><dd className="finance-number">{format(a.identity)}</dd>{a.venue==="KuCoin"&&<><dt>Exchange order ID</dt><dd className="finance-number">{format(a.order_id)}</dd></>}</dl></div>)}
@@ -116,8 +116,8 @@ function csvCell(value:unknown){
  return '"'+s.replaceAll('"','""')+'"';
 }
 function exportCSV(rows:Trade[],mode:Mode){
- const csv=["id,mode,route,direction,state,started_utc,settled_utc,base_asset,volume_base,pnl_usdt,balance_reset,actions_json",
- ...rows.map(t=>[t.id,t.mode,t.route,t.side,t.state,t.started_at===null?"":new Date(t.started_at*1000).toISOString(),t.settled_at===null?"":new Date(t.settled_at*1000).toISOString(),baseSymbol(t.route),t.amount,t.pnl,t.balance_reset,JSON.stringify(t.actions)].map(csvCell).join(","))].join("\r\n");
+ const csv=["id,mode,route,direction,state,started_utc,settled_utc,base_asset,volume_base,pnl_usdt,estimated_pnl_usdt,balance_reset,actions_json",
+ ...rows.map(t=>[t.id,t.mode,t.route,t.side,t.state,t.started_at===null?"":new Date(t.started_at*1000).toISOString(),t.settled_at===null?"":new Date(t.settled_at*1000).toISOString(),baseSymbol(t.route),t.amount,t.pnl,t.estimated_pnl,t.balance_reset,JSON.stringify(t.actions)].map(csvCell).join(","))].join("\r\n");
  const url=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8"}));
  const a=document.createElement("a");a.href=url;a.download=mode==="Normal"?"normal-trades.csv":"dry-run-trades.csv";a.click();window.setTimeout(()=>URL.revokeObjectURL(url),1000);
 }

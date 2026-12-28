@@ -92,7 +92,11 @@ def fee_rows(rows):
 
 
 def trade(row,mode):
-    row_shape(row,"id mode route side state started_at settled_at amount pnl actions balance_reset")
+    base="id mode route side state started_at settled_at amount pnl actions balance_reset"
+    row_shape(row,base+" estimated_pnl" if isinstance(row,dict) and "estimated_pnl" in row else base)
+    if "estimated_pnl" in row:
+        if mode!="Normal" or row["route"]!="USDC.e" or row["state"] not in ("COMPLETE","FAILED") or row["pnl"] is not None:raise ValueError()
+        signed(row["estimated_pnl"])
     if row["mode"]!=mode or row["route"] not in ROUTES or row["side"] not in SIDES or row["state"] not in STATES:raise ValueError()
     if mode=="Dry-Run" and type(row["balance_reset"]) is not bool or mode=="Normal" and row["balance_reset"] is not None:raise ValueError()
     identity=row["id"]

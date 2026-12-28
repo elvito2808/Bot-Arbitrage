@@ -40,16 +40,14 @@ GENERAL_DEFAULT = PEER_TIMING_DEFAULT | SHARED_DEFAULT
 GENERAL_FIELDS = (*PEER_TIMING_FIELDS,
     field("shared_execution","Shared NetSwap / QuickSwap service","boolean",group="Shared execution"),
     field("kucoin_validity","Shared KuCoin price validity","integer","s",minimum=1,maximum=60,group="Shared execution"))
-# Zero means not configured for the risk values. Never guess a live POL mark
-# or an ORBS fee policy. The paper rate is explicitly hypothetical.
-QUICK_DEFAULT = dict(qs_profit_threshold="0",qs_fee_cap="0",qs_reserve="0",qs_paper_pol_rate="0",
+# Zero means not configured for risk values; fixed USDT cost is owner policy.
+QUICK_DEFAULT = dict(qs_profit_threshold="0",qs_fee_cap="0",qs_reserve="0",
     qs_balance_interval=1800,qs_liquidity_interval=300,qs_deadline=30,qs_receipt_timeout=30,
     qs_slippage_bps=1,qs_gas_multiplier=2,qs_max_attempts=2)
 QUICK_FIELDS = (
     field("qs_profit_threshold","Minimum profit (0 = not configured)","decimal","USDT",group="Shared execution"),
     field("qs_fee_cap","Maximum fee (0 = not configured)","decimal","POL",group="Shared execution"),
     field("qs_reserve","Protected native reserve","decimal","POL",group="Shared execution"),
-    field("qs_paper_pol_rate","Hypothetical POL valuation (0 = not configured)","decimal","USDT/POL",group="Dry-Run"),
     *tuple(field(k,l,"integer","s",minimum=1,maximum=86400,group="Shared timing") for k,l in
            (("qs_balance_interval","Balance refresh"),("qs_liquidity_interval","Liquidity refresh"),
             ("qs_deadline","Swap deadline"),("qs_receipt_timeout","DEX receipt timeout"))),
@@ -60,6 +58,10 @@ QUICK_FIELDS = (
 def upgrade_public(scope,values):
     """Only legacy saved shapes are upgraded; new writes require the full schema."""
     if not isinstance(values,dict):return values
+    # QS05/QS06 prior saved profiles had an obsolete paper valuation field.
+    # Do not interpret it as a new setting or rewrite the file on read.
+    if scope==QUICKSWAP and set(values)=={f["key"] for f in fields(scope)}|{"qs_paper_pol_rate"}:
+        values={k:v for k,v in values.items() if k!="qs_paper_pol_rate"}
     extra=SHARED_DEFAULT if scope==GENERAL else QUICK_DEFAULT if scope==QUICKSWAP else {}
     if extra and set(values)=={f["key"] for f in fields(scope)}-set(extra):
         return values | extra
@@ -161,7 +163,7 @@ def validate(scope, values):
             num,den=value.as_integer_ratio()
             if num*10**18%den or num*10**18//den>=2**256:
                 raise ValueError("Invalid POL precision")
-        if Decimal(out["qs_profit_threshold"])>=10**12 or Decimal(out["qs_paper_pol_rate"])>=10**12:
+        if Decimal(out["qs_profit_threshold"])>=10**12:
             raise ValueError("Invalid QuickSwap policy")
     if scope == NETSWAP:
         if not Decimal(out["kucoin_slippage"]) < 1:

@@ -151,8 +151,13 @@ def normal_row(db,r):
                 if item["order_id"] is not None and item["order_id"]!=order["order_id"]:raise ValueError()
                 item["order_id"]=order["order_id"]
         actions.append(item)
-    return trade(dict(id=identity,mode="Normal",route=route,side=side,state=r["state"],started_at=r["started_at"],
-                      settled_at=r["settled_at"],amount=amount,pnl=None if r["realized"] is None else money(r["realized"]),actions=actions,balance_reset=None),"Normal")
+    record=dict(id=identity,mode="Normal",route=route,side=side,state=r["state"],started_at=r["started_at"],
+                settled_at=r["settled_at"],amount=amount,pnl=None if r["realized"] is None else money(r["realized"]),actions=actions,balance_reset=None)
+    if r["disposition"] is not None:
+        disposition=json_value(r["disposition"])
+        if isinstance(disposition,dict) and disposition.get("pnl_quality")=="owner-estimated":
+            record["estimated_pnl"]=money(disposition["estimated_pnl"])
+    return trade(record,"Normal")
 
 
 class History:
@@ -215,7 +220,8 @@ class History:
                 if state!="all":conditions.append("t.state=?");params.append(state)
                 if since:conditions.append(f"date({start},'unixepoch')>=?");params.append(since)
                 if until:conditions.append(f"date({start},'unixepoch')<=?");params.append(until)
-                columns=f"t.rowid AS cursor,t.id,t.worker,t.side,t.policy,t.state,t.realized,{start} AS started_at,{settled} AS settled_at"
+                disposition="t.disposition" if any(r["name"]=="disposition" for r in db.execute("PRAGMA table_info(arb_trades)")) else "NULL"
+                columns=f"t.rowid AS cursor,t.id,t.worker,t.side,t.policy,t.state,t.realized,{start} AS started_at,{settled} AS settled_at,{disposition} AS disposition"
             sql=f"SELECT {columns} FROM {table_name}{join}"+(" WHERE "+" AND ".join(conditions) if conditions else "")+" ORDER BY t.rowid DESC LIMIT ?"
             rows=db.execute(sql,(*params,TRADE_PAGE+1)).fetchall()
             records=[paper_row(r) if mode=="Dry-Run" else normal_row(db,r) for r in rows[:TRADE_PAGE]]

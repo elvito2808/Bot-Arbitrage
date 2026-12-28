@@ -15,6 +15,7 @@ from execution_journal import execution_ownership
 from execution_model import Actual, Plan, Policy, PreparedAction, ZERO
 from settlement import Observation, Position
 from shared_journal import ROUTES
+from owner_pricing import QUICKSWAP_NETWORK_USDT
 
 
 def costs(requirements):
@@ -418,7 +419,9 @@ class SharedCoordinator:
                             or getattr(route.market, "completion_current", lambda proof: False)(live.completion.proof) is not True):
                         raise ValueError("retry no longer supports frozen FOK")
                     prior = actuals[0]
-                    if prior.valuation is None and prior.fees:
+                    if route.dex.name=="QuickSwap" and json.loads(actions[0]["intent"]).get("owner_cost")==str(QUICKSWAP_NETWORK_USDT):
+                        cost = QUICKSWAP_NETWORK_USDT
+                    elif prior.valuation is None and prior.fees:
                         fee_rate = getattr(route.market, "native_fee_bound", None)
                         if fee_rate is None:
                             raise ValueError("retry fee valuation unavailable")
@@ -464,6 +467,17 @@ class SharedCoordinator:
                         realized = None
         disposition = {"outcome":state,"observed":[a.record() for a in actuals],
                        "pnl_quality":"exact" if realized is not None else "unknown"}
+        # The owner fixes the USD cost per Polygon attempt, not the actual
+        # on-chain POL fee. Never label this estimate as realized USD profit.
+        if route.dex.name=="QuickSwap" and state in ("COMPLETE","FAILED") and realized is None:
+            swaps = [(a,row) for a,row in zip(actuals,actions) if row["venue"]=="QuickSwap"]
+            market = [a for a,row in zip(actuals,actions) if row["venue"]=="KuCoin"]
+            if (swaps and len(actuals)==len(actions)==len(swaps)+len(market)
+                    and all(json.loads(row["intent"]).get("owner_cost")==str(QUICKSWAP_NETWORK_USDT)
+                            and a.valuation is None and a.realized is None for a,row in swaps)
+                    and all(a.realized is not None for a in market)):
+                estimate = sum(a.cash-QUICKSWAP_NETWORK_USDT for a,row in swaps)+sum(a.realized for a in market)
+                disposition.update(pnl_quality="owner-estimated", estimated_pnl=str(estimate))
         self.journal.finish(identity,state,realized,disposition)
         try:self.on_finish(trade,state,realized)
         except Exception:pass

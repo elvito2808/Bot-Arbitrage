@@ -117,7 +117,8 @@ def shared_identity(worker, *, net_path=NET_PATH, peer_dir=PEER_DIR, owner=0):
     net=public_net(read_public(net_path,owner=owner))
     general=profile(GENERAL,peer_dir,owner=owner)
     quick=effective(QUICKSWAP,profile(QUICKSWAP,peer_dir,owner=owner),general)
-    return digest(dict(scope=worker,schema=2,net=net,quick=quick,general=general))
+    from owner_pricing import record
+    return digest(dict(scope=worker,schema=3,net=net,quick=quick,general=general,owner_pricing=record()))
 
 
 def lifecycle_metadata(worker, *, net_path=NET_PATH, peer_dir=PEER_DIR, owner=0):
