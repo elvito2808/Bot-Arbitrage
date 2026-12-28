@@ -36,7 +36,7 @@ class Requirement:
     protected: Decimal
 
 
-def startup_admitted(inspect):
+def startup_admitted(inspect, *, families=("netswap", "kucoin")):
     """Require complete, resolved evidence from all existing journal families.
 
     The injected inspector supplies a global decision. Any unknown scope blocks
@@ -44,7 +44,7 @@ def startup_admitted(inspect):
     """
     try:
         evidence = inspect()
-        return (isinstance(evidence, dict) and set(evidence) == {"netswap", "kucoin"}
+        return (isinstance(evidence, dict) and set(evidence) == set(families)
                 and all(status == "complete_resolved" for status in evidence.values()))
     except Exception:
         return False
@@ -61,8 +61,8 @@ class _Hold:
 class BalanceManager:
     """Atomic in-memory holds. Callers must enforce single process ownership."""
 
-    def __init__(self, inspect=None, *, clock=monotonic):
-        self._admitted = startup_admitted(inspect) if inspect is not None else False
+    def __init__(self, inspect=None, *, clock=monotonic, families=("netswap", "kucoin")):
+        self._admitted = startup_admitted(inspect, families=families) if inspect is not None else False
         self._clock = clock
         self._lock = Lock()
         self._ticket = None

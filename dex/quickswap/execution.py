@@ -174,6 +174,9 @@ class Journal:
         # mode=rw prevents silent recreation of a missing journal.
         db = sqlite3.connect(self.path.resolve().as_uri() + "?mode=rw", uri=True, timeout=1)
         db.execute("PRAGMA synchronous=FULL")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='quickswap_integrated'").fetchone():
+            db.close()
+            raise RpcError("QuickSwap integrated journal requires the shared coordinator")
         return db
 
     @staticmethod

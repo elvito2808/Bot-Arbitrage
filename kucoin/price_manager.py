@@ -164,6 +164,9 @@ class Frame:
     revision: str
     exchange_ms: int
     source: str
+    base_step: Decimal
+    quote_step: Decimal
+    price_step: Decimal
     received: float
     published: float
     expires: float
@@ -173,7 +176,8 @@ class Frame:
     sell: Side
 
     def wire(self):
-        return asdict(self) | {"amount": str(self.amount), "buy": self.buy.wire(), "sell": self.sell.wire()}
+        return asdict(self) | {"amount": str(self.amount), "buy": self.buy.wire(), "sell": self.sell.wire(),
+                               "base_step":str(self.base_step),"quote_step":str(self.quote_step),"price_step":str(self.price_step)}
 
 
 class Cache:
@@ -187,7 +191,7 @@ class Cache:
         parent = self.path.parent.stat()
         if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
             raise OSError("price cache parent is not owner controlled")
-        body = json.dumps({"version": 1, "boot": self.boot, "frames": {k: v.wire() for k, v in frames.items()}},
+        body = json.dumps({"version": 2, "boot": self.boot, "frames": {k: v.wire() for k, v in frames.items()}},
                           separators=(",", ":"), allow_nan=False).encode()
         if len(body) > MAX_CACHE:
             raise ValueError("price cache beyond size bound")
@@ -219,7 +223,7 @@ class Cache:
             if len(raw) > MAX_CACHE:
                 return None
             body = json.loads(raw)
-            if type(body["version"]) is not int or body["version"] != 1 or body["boot"] != self.boot:
+            if type(body["version"]) is not int or body["version"] != 2 or body["boot"] != self.boot:
                 return None
             row = body["frames"][request.key]
             if (set(row) != set(Frame.__dataclass_fields__)
@@ -240,9 +244,13 @@ class Cache:
                     and row["exchange_ms"] / 1000 <= published + 1
                     and pub_mono <= mono < min(exp_mono, pub_mono + validity)):
                 return None
-            return Frame(**(row | {"amount": request.amount,
-                                  "buy": Side.parse(row["buy"], request, "buy"),
-                                  "sell": Side.parse(row["sell"], request, "sell")}))
+            increments = {k: number(row[k]) for k in ("base_step","quote_step","price_step")}
+            buy, sell = Side.parse(row["buy"],request,"buy"), Side.parse(row["sell"],request,"sell")
+            with localcontext() as ctx:
+                ctx.prec = 100
+                if any(s.size % increments["base_step"] or s.limit % increments["price_step"] for s in (buy,sell)):
+                    return None
+            return Frame(**(row | increments | {"amount": request.amount, "buy": buy, "sell": sell}))
         except (OSError, KeyError, TypeError, ValueError, ArithmeticError, Unavailable, AttributeError):
             return None
 
@@ -284,7 +292,8 @@ class Manager:
                     continue
                 published_mono = self.cache.clock()
                 frames[request.key] = Frame(symbol, request.amount, request.revision, book.exchange_ms,
-                                            book.source, received, now, expires, published_mono,
+                                            book.source, metadata.base_step, metadata.quote_step, metadata.price_step,
+                                            received, now, expires, published_mono,
                                             published_mono + expires - now,
                                             Side.from_quote(buy), Side.from_quote(sell))
             except (Unavailable, ValueError, ArithmeticError):

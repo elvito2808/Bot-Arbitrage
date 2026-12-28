@@ -66,6 +66,8 @@ class Orders:
         self.path, self.client, self.port, self.authorize = path, client, port, authorize
         self.logger, self.trades = logger, trades
         with closing(sqlite3.connect(path)) as db, db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='arb_shared_account'").fetchone():
+                raise Unavailable("shared KuCoin journal requires the execution coordinator")
             db.execute("""CREATE TABLE IF NOT EXISTS kucoin_orders (
                 client_oid TEXT PRIMARY KEY, intent TEXT NOT NULL, state TEXT NOT NULL,
                 order_id TEXT UNIQUE, outcome TEXT)""")
@@ -74,6 +76,8 @@ class Orders:
 
     def pending(self):
         with closing(sqlite3.connect(self.path)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='arb_shared_account'").fetchone():
+                raise Unavailable("shared KuCoin journal requires the execution coordinator")
             return db.execute(
                 "SELECT client_oid, intent, state, order_id FROM kucoin_orders "
                 "WHERE state IN ('UNKNOWN', 'ANOMALOUS')"

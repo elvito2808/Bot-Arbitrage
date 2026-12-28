@@ -61,9 +61,9 @@ def _reload(worker, path, logger, *, initial=False):
 
 
 def _join(threads, timeout):
-    deadline = monotonic() + timeout
+    deadline = None if timeout is None else monotonic() + timeout
     for thread in threads:
-        thread.join(max(0, deadline - monotonic()))
+        thread.join(None if deadline is None else max(0, deadline - monotonic()))
     return all(not thread.is_alive() for thread in threads)
 
 

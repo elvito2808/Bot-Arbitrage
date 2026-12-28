@@ -6,7 +6,7 @@ from enum import StrEnum
 from math import isfinite
 from typing import Mapping
 
-STABLES = frozenset({"USDC", "USDT", "m.USDT", "m.USDC"})
+STABLES = frozenset({"USDC", "USDT", "m.USDT", "m.USDC", "USDC.e"})
 ZERO = Decimal(0)
 
 

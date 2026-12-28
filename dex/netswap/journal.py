@@ -16,9 +16,20 @@ class NetSwapJournal(ExecutionJournal):
         "kucoin": {"client_oid", "intent", "state", "order_id", "outcome"},
     }
 
+    def __init__(self, paths, *, read_only=False):
+        if not read_only and "quickswap" not in self.LEGACY:
+            super().__init__(paths,read_only=True)
+            with self._connect(self.path) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='arb_shared_account'").fetchone():
+                    raise RuntimeError("shared coordinator owns the execution journal")
+        super().__init__(paths,read_only=read_only)
+
     def _inspect_venue(self, db, name, table):
         if name == "netswap":
             return self._inspect_metis()
+        if (name == "kucoin" and "quickswap" not in self.LEGACY
+                and db.execute("SELECT 1 FROM sqlite_master WHERE name='arb_shared_account'").fetchone()):
+            return "shared_coordinator_required"
         return super()._inspect_venue(db, name, table)
 
     def _inspect_metis(self):

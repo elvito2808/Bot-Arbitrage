@@ -36,10 +36,10 @@ class AccountFees:
 class KuCoinExecution:
     name = "KuCoin"
 
-    def __init__(self, client, port, account, symbol, fees, *, rate_reader=None):
+    def __init__(self, client, port, account, symbol, fees, *, rate_reader=None, allow_orbs=False):
         self.rate_reader = rate_reader
         if (not isinstance(account, str) or not re.fullmatch(r"[1-9][0-9]*", account)
-                or symbol not in SYMBOLS):
+                or (symbol not in SYMBOLS and not (allow_orbs is True and symbol == "ORBS-USDT" and callable(fees)))):
             raise ValueError("verified canonical KuCoin UID and symbol required")
         self.client, self.port, self.account, self.symbol, self.fees = client, port, account, symbol, fees
         self.base = self._resource(symbol.split("-")[0])
