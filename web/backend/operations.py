@@ -54,7 +54,7 @@ def validate(message,d):
         if x is not None:
             shape(x,"total free available")
             if not all(integer(y) for y in x.values()) or not x["available"]<=x["free"]<=x["total"]:raise ValueError()
-    shape(d["databases"],"paper normal")
+    if set(d["databases"]) not in ({"paper","normal"},{"paper","normal","quickswap"}):raise ValueError()
     for x in d["databases"].values():
         if x is not None:
             shape(x,"bytes modified_at")

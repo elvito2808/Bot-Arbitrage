@@ -131,7 +131,8 @@ def install(root=Path("/")):
     for name, target in files.items():
         write(target, (SOURCE/"deploy"/name).read_bytes(), 0o755 if name == "metis-bot" else 0o644)
     run("systemd-tmpfiles", "--create", str(files["metis-bot.conf"]))
-    run("runuser", "-u", "metis-bot", "--", str(python), "-EsB", str(app/"service_setup.py"),
+    run("runuser", "-u", "metis-bot", "--", str(python), "-EsB",
+        str(app/("service_setup.py" if fresh else "shared_service.py")),
         "initialize" if fresh else "verify")
     run("systemctl", "daemon-reload")
     run("systemd-analyze", "verify", *UNITS)

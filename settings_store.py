@@ -4,7 +4,7 @@ No raw path or secret is accepted. Existing NetSwap JSON is the source of
 truth. Peer files are non-secret, independently consumed on explicit start.
 Previous validated values are durably archived before atomic replacement.
 """
-from contextlib import contextmanager, ExitStack
+from contextlib import nullcontext, contextmanager, ExitStack
 from decimal import Decimal
 import hashlib
 import json
@@ -14,10 +14,12 @@ import stat
 from tempfile import NamedTemporaryFile
 import time
 
-from configuration_schema import (GENERAL, NETSWAP, PEERS, SCOPES, HEX,
+from configuration_schema import (GENERAL, NETSWAP, PEERS, SCOPES, HEX, upgrade_public,
                                   fields, effective, validate)
 from peer_configuration import PEER_DIR, profile, read_public, make_pair
 from lifecycle_lock import LOCK_DIR
+from control_protocol import QUICKSWAP, UNITS
+from shared_control import paper_bound, selected, stopped_history, journal_binding
 
 NET_PATH = Path("/etc/metis-bot/service.json")
 HISTORY = Path("/var/lib/bot-dashboard-config")
@@ -110,6 +112,14 @@ def fixed_info(scope):
     return validate_fixed(scope,dict(chain_id=c.CHAIN_ID,router=c.ROUTER,factory=c.FACTORY,**extra))
 
 
+def shared_identity(worker, *, net_path=NET_PATH, peer_dir=PEER_DIR, owner=0):
+    if worker not in (NETSWAP,QUICKSWAP):raise ValueError("Invalid shared worker")
+    net=public_net(read_public(net_path,owner=owner))
+    general=profile(GENERAL,peer_dir,owner=owner)
+    quick=effective(QUICKSWAP,profile(QUICKSWAP,peer_dir,owner=owner),general)
+    return digest(dict(scope=worker,schema=2,net=net,quick=quick,general=general))
+
+
 def lifecycle_metadata(worker, *, net_path=NET_PATH, peer_dir=PEER_DIR, owner=0):
     """Bind lifecycle revision to resolved plan, not just systemd state.
 
@@ -127,7 +137,10 @@ def lifecycle_metadata(worker, *, net_path=NET_PATH, peer_dir=PEER_DIR, owner=0)
             markets=[values["base_symbol"]+"/"+values["quote_symbol"]]
         else:
             raise ValueError("Invalid worker")
-        return digest(dict(scope=worker,values=values,effective=resolved)), markets
+        revision=(shared_identity(worker,net_path=net_path,peer_dir=peer_dir,owner=owner)
+                  if worker in (NETSWAP,QUICKSWAP) and selected(peer_dir/"general.json",owner=owner)
+                  else digest(dict(scope=worker,values=values,effective=resolved)))
+        return revision, markets
     except Exception:
         return None,None
 
@@ -135,6 +148,8 @@ def lifecycle_metadata(worker, *, net_path=NET_PATH, peer_dir=PEER_DIR, owner=0)
 def applied_identity(worker):
     """Fingerprint of the effective settings the engine actually consumes."""
     try:
+        if worker in (NETSWAP,QUICKSWAP) and selected():
+            return shared_identity(worker)
         if worker==NETSWAP:
             values=public_net(read_public(NET_PATH,owner=0))
         else:
@@ -155,7 +170,10 @@ def netswap_guard(mode):
         try:
             owner_cli.require_stopped()
             if (STATE/"running").is_file(): raise PermissionError("Stop required")
-            cli.check_transition(mode)
+            if selected():
+                stopped_history()
+            else:
+                cli.check_transition(mode)
         except Exception:
             raise PermissionError("Stop or reconciliation required") from None
         yield
@@ -169,7 +187,10 @@ class SettingsStore:
         self.owner,self.net_guard,self.clock=owner,net_guard,clock
 
     def _workers(self,scope):
-        return PEERS if scope==GENERAL else (scope,)
+        if scope==GENERAL:return tuple(UNITS)
+        if scope in (NETSWAP,QUICKSWAP) and selected(self.peer_dir/"general.json",owner=self.owner):
+            return (NETSWAP,QUICKSWAP)
+        return (scope,)
 
     @contextmanager
     def _lock(self,scope):
@@ -229,8 +250,8 @@ class SettingsStore:
             raise ValueError("Invalid archived profile")
         if type(raw["saved_at"]) is not int or raw["saved_at"]<0:
             raise ValueError("Invalid archive date")
-        values=validate(scope,raw["values"])
-        if identifier(scope,values)!=version: raise ValueError("Archive content mismatch")
+        if identifier(scope,raw["values"])!=version:raise ValueError("Archive content mismatch")
+        values=validate(scope,upgrade_public(scope,raw["values"]))
         return values,raw["saved_at"]
 
     def _history(self,scope,page=0):
@@ -269,8 +290,28 @@ class SettingsStore:
                 durable_write(self.net_path,raw,mode=stat.S_IMODE(info.st_mode),gid=info.st_gid)
         else:
             if scope in PEERS: make_pair(scope,candidate)
-            self._archive(scope,current)
-            durable_write(self.peer_dir/(scope+".json"),candidate,mode=0o644)
+            if scope==GENERAL and candidate["shared_execution"]!=current["shared_execution"]:
+                # Real physical peer must be safely stopped before remapping it.
+                raw=self.broker.system.show(QUICKSWAP)
+                if (raw.get("ActiveState") not in ("inactive","failed") or raw.get("MainPID")!="0"
+                        or raw.get("UnitFileState")!="disabled"):
+                    raise PermissionError("Stop separate QuickSwap peer first")
+                if candidate["shared_execution"]:
+                    from dex.quickswap.config import PAIR
+                    quick=self._load(QUICKSWAP)[0]
+                    if make_pair(QUICKSWAP,quick)!=PAIR or quick["base_symbol"]!="ORBS" or quick["quote_symbol"]!="USDC.e":
+                        raise ValueError("Restore the fixed QuickSwap market first")
+                with self.net_guard(self._load(NETSWAP)[0]["mode"]):
+                    if not candidate["shared_execution"] and (journal_binding()[0] is not None or paper_bound()):
+                        raise PermissionError("Integrated history requires shared service")
+            if scope==QUICKSWAP and selected(self.peer_dir/"general.json",owner=self.owner):
+                from dex.quickswap.config import PAIR
+                if make_pair(scope,candidate)!=PAIR or candidate["base_symbol"]!="ORBS" or candidate["quote_symbol"]!="USDC.e":
+                    raise ValueError("Shared QuickSwap requires the fixed qualified market")
+            guard=self.net_guard(self._load(NETSWAP)[0]["mode"]) if scope in (GENERAL,QUICKSWAP) and selected(self.peer_dir/"general.json",owner=self.owner) else nullcontext()
+            with guard:
+                self._archive(scope,current)
+                durable_write(self.peer_dir/(scope+".json"),candidate,mode=0o644)
 
     def dispatch(self,message):
         if not isinstance(message,dict) or message.get("scope") not in SCOPES: raise ValueError("Invalid scope")

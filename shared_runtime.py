@@ -42,6 +42,7 @@ class NormalSpec:
     enabled:bool=True
     active:object=lambda:True
     retry_interval:int=5
+    read_budget:int=30
 
 
 def verify_account(manager, account_client, credentials, uid):
@@ -53,6 +54,15 @@ def verify_account(manager, account_client, credentials, uid):
     if (str(info["uid"])!=uid or "spot" not in
             {s.strip().lower() for s in info["permission"].split(",")}):
         raise ValueError("shared authenticated KuCoin UID or Spot permission mismatch")
+
+
+def metis_observe(dex):
+    """Retry connectivity and zero liquidity at each independent worker cycle."""
+    if getattr(dex,"disconnected",False) is True:
+        dex.connect()
+    if getattr(dex,"liquid",None) is False:
+        dex.liquidity()
+    return dex.quote()
 
 
 def bind_normal(coordinator, manager, account_client, credentials, specs, stop):
@@ -88,6 +98,7 @@ def bind_normal(coordinator, manager, account_client, credentials, specs, stop):
             attempts,retry,interval=spec.settings.max_attempts,spec.settings.retry,spec.settings.cycle_interval
         else:
             dex=NetSwapExecution(spec.dex,spec.wallet,MetisPort(spec.dex,send,spec.provider),key,None)
+            dex.observe=lambda frame=None,spec=spec:metis_observe(spec.dex)
             attempts,retry,interval=spec.settings.max_attempts,spec.retry_interval,spec.settings.interval
         route=Route(name,dex,market,spec.policy,attempts,retry,interval,spec.enabled,
                     lambda spec=spec: not stop.is_set() and spec.active() is True,
@@ -97,7 +108,9 @@ def bind_normal(coordinator, manager, account_client, credentials, specs, stop):
     # No orphan route may be silently left behind on restart.
     if any(row["worker"] not in {r.name for r in routes} for row in coordinator.journal.open()):
         raise RuntimeError("pending journal route missing from runtime")
-    return tuple(NormalWorker(r,coordinator) for r in routes)
+    workers=tuple(NormalWorker(r,coordinator) for r in routes)
+    for worker,spec in zip(workers,specs):worker.read_seconds=spec.read_budget
+    return workers
 
 
 def run_normal(paths,uid,manager,account_client,credentials,specs,read_mode,stop):
@@ -132,6 +145,8 @@ class PaperSpec:
     threshold:Decimal
     valuation:object=None
     enabled:object=lambda:True
+    retry_interval:int=5
+    read_budget:int=30
 
 
 def bind_dry_run(manager, specs, path, initial):
@@ -176,7 +191,11 @@ def bind_dry_run(manager, specs, path, initial):
                            notes=("owner 0.3% aggregate cost",),source_timestamp=q.block_hash,
                            bound_available=False,asset_costs=((stable,cost),))
             interval=spec.settings.interval
-        workers.append(PaperWorker(spec.name,spec.dex.quote,leg,spec.request,manager.cache,ledger,
+        observe=spec.dex.quote if spec.name=="ORBS/USDC.e" else lambda spec=spec:metis_observe(spec.dex)
+        worker=PaperWorker(spec.name,observe,leg,spec.request,manager.cache,ledger,
                                    spec.threshold,interval=interval,validity=manager.validity,
-                                   clock=manager.cache.clock,enabled=spec.enabled))
+                                   clock=manager.cache.clock,enabled=spec.enabled)
+        worker.retry=spec.retry_interval
+        worker.read_seconds=spec.read_budget
+        workers.append(worker)
     return tuple(workers)

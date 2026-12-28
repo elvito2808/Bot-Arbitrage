@@ -1,7 +1,7 @@
 """Public, typed F03 configuration contract. No engine, filesystem or secrets."""
 from decimal import Decimal
 import re
-from control_protocol import NETSWAP, UNITS
+from control_protocol import NETSWAP, QUICKSWAP, UNITS
 
 GENERAL = "general"
 SCOPES = (GENERAL, *UNITS)
@@ -25,7 +25,7 @@ def field(key, label, kind, unit="", *, minimum=None, maximum=None, choices=None
     return result
 
 
-GENERAL_FIELDS = (
+PEER_TIMING_FIELDS = (
     field("interval","Quote interval","integer","s",minimum=1,maximum=300),
     field("retry","Retry delay","integer","s",minimum=1,maximum=300),
     field("budget","Read budget","integer","s",minimum=1,maximum=300),
@@ -34,7 +34,37 @@ GENERAL_FIELDS = (
     field("ipv4","Prefer IPv4","boolean"),
     field("log_level","Log level","choice",choices=["INFO","DEBUG"]),
 )
-GENERAL_DEFAULT = dict(interval=5,retry=5,budget=15,validity=10,timeout=5,ipv4=True,log_level="INFO")
+PEER_TIMING_DEFAULT = dict(interval=5,retry=5,budget=15,validity=10,timeout=5,ipv4=True,log_level="INFO")
+SHARED_DEFAULT = dict(shared_execution=False,kucoin_validity=15)
+GENERAL_DEFAULT = PEER_TIMING_DEFAULT | SHARED_DEFAULT
+GENERAL_FIELDS = (*PEER_TIMING_FIELDS,
+    field("shared_execution","Shared NetSwap / QuickSwap service","boolean",group="Shared execution"),
+    field("kucoin_validity","Shared KuCoin price validity","integer","s",minimum=1,maximum=60,group="Shared execution"))
+# Zero means not configured for the risk values. Never guess a live POL mark
+# or an ORBS fee policy. The paper rate is explicitly hypothetical.
+QUICK_DEFAULT = dict(qs_profit_threshold="0",qs_fee_cap="0",qs_reserve="0",qs_paper_pol_rate="0",
+    qs_balance_interval=1800,qs_liquidity_interval=300,qs_deadline=30,qs_receipt_timeout=30,
+    qs_slippage_bps=1,qs_gas_multiplier=2,qs_max_attempts=2)
+QUICK_FIELDS = (
+    field("qs_profit_threshold","Minimum profit (0 = not configured)","decimal","USDT",group="Shared execution"),
+    field("qs_fee_cap","Maximum fee (0 = not configured)","decimal","POL",group="Shared execution"),
+    field("qs_reserve","Protected native reserve","decimal","POL",group="Shared execution"),
+    field("qs_paper_pol_rate","Hypothetical POL valuation (0 = not configured)","decimal","USDT/POL",group="Dry-Run"),
+    *tuple(field(k,l,"integer","s",minimum=1,maximum=86400,group="Shared timing") for k,l in
+           (("qs_balance_interval","Balance refresh"),("qs_liquidity_interval","Liquidity refresh"),
+            ("qs_deadline","Swap deadline"),("qs_receipt_timeout","DEX receipt timeout"))),
+    field("qs_slippage_bps","DEX slippage","integer","bps",minimum=0,maximum=9999,group="Shared execution"),
+    field("qs_gas_multiplier","Gas multiplier","integer",minimum=1,maximum=10,group="Shared execution"),
+    field("qs_max_attempts","DEX attempts","integer",minimum=1,maximum=2,group="Shared execution"),
+)
+def upgrade_public(scope,values):
+    """Only legacy saved shapes are upgraded; new writes require the full schema."""
+    if not isinstance(values,dict):return values
+    extra=SHARED_DEFAULT if scope==GENERAL else QUICK_DEFAULT if scope==QUICKSWAP else {}
+    if extra and set(values)=={f["key"] for f in fields(scope)}-set(extra):
+        return values | extra
+    return values
+
 NET_FIELDS = (
     field("mode","Execution mode","choice",choices=["Dry-Run","Normal"],editable=False,group="Execution"),
     field("enabled","m.USDT route enabled","boolean",group="m.USDT route"),
@@ -82,7 +112,8 @@ def fields(scope):
         field("base_decimals","Base decimals","integer",minimum=0,maximum=36,group="Market"),
         field("quote_decimals","Quote decimals","integer",minimum=0,maximum=36,group="Market"),
     )
-    return (*PAIR_FIELDS, *decimals, *(dict(f, inherit=True) for f in GENERAL_FIELDS))
+    return (*PAIR_FIELDS, *decimals, *(dict(f, inherit=True) for f in PEER_TIMING_FIELDS),
+            *(QUICK_FIELDS if scope==QUICKSWAP else ()))
 
 
 def validate(scope, values):
@@ -124,6 +155,14 @@ def validate(scope, values):
             atomic_amount(out["amount"],out["base_decimals"])
         elif Decimal(out["amount"]) >= 2**112:
             raise ValueError("Invalid amount")
+    if scope == QUICKSWAP:
+        for key in ("qs_fee_cap","qs_reserve"):
+            value=Decimal(out[key])
+            num,den=value.as_integer_ratio()
+            if num*10**18%den or num*10**18//den>=2**256:
+                raise ValueError("Invalid POL precision")
+        if Decimal(out["qs_profit_threshold"])>=10**12 or Decimal(out["qs_paper_pol_rate"])>=10**12:
+            raise ValueError("Invalid QuickSwap policy")
     if scope == NETSWAP:
         if not Decimal(out["kucoin_slippage"]) < 1:
             raise ValueError("Invalid KuCoin slippage")

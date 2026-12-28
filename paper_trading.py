@@ -133,7 +133,10 @@ class PaperLedger:
                        (observation, stamp.date().isoformat(), worker, str(pnl), json.dumps(detail, default=str)))
             db.execute("UPDATE paper_inventory SET balances = ? WHERE id = 1",
                        (json.dumps(inventory, default=str),))
-        if notify.enabled():
+        if notify.enabled() and "QuickSwap" in inventory:
+            notify.emit("shared_trade",identity=sha256(observation.encode()).hexdigest()[:32],
+                        pair=worker,status="COMPLETE",pnl=str(pnl))
+        elif notify.enabled():
             notify.emit("trade", identity=stamp.isoformat(), pair=worker, status="COMPLETE",
                         before=notify.paper(json.loads(initial if reset else raw)),
                         after=notify.paper(inventory), price=str(cex.gross / cex.target))

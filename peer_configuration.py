@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import stat
 
-from configuration_schema import GENERAL, GENERAL_DEFAULT, PEERS, atomic_amount, effective, validate
+from configuration_schema import GENERAL, GENERAL_DEFAULT, PEER_TIMING_DEFAULT, QUICK_DEFAULT, PEERS, atomic_amount, effective, validate, upgrade_public
 from control_protocol import unique_object
 
 PEER_DIR = Path("/etc/bot-dashboard-workers")
@@ -43,13 +43,14 @@ def default_profile(scope):
         from dex.ubeswap.config import PAIR as p
         return dict(enabled=True,base=p.base,quote=p.quote,pool=p.pool,
                     base_symbol=p.base_symbol,quote_symbol=p.quote_symbol,amount=format(p.amount,"f"),
-                    **dict.fromkeys(GENERAL_DEFAULT))
+                    **dict.fromkeys(PEER_TIMING_DEFAULT))
     else: raise ValueError("Invalid peer")
     with localcontext() as ctx:
         ctx.prec=80
         amount=format(Decimal(a).scaleb(-bd),"f")
     return dict(enabled=enabled,base=p.base,quote=p.quote,pool=p.pool,base_symbol=base,quote_symbol=quote,
-                amount=amount,base_decimals=bd,quote_decimals=qd,**dict.fromkeys(GENERAL_DEFAULT))
+                amount=amount,base_decimals=bd,quote_decimals=qd,**dict.fromkeys(PEER_TIMING_DEFAULT),
+                **(QUICK_DEFAULT if scope=="polygon_quickswap_v2" else {}))
 
 
 def profile(scope, directory=PEER_DIR, *, owner=0):
@@ -60,7 +61,7 @@ def profile(scope, directory=PEER_DIR, *, owner=0):
         raw=read_public(directory/(scope+".json"),owner=owner)
     except FileNotFoundError:
         raw=default_profile(scope)
-    return validate(scope,raw)
+    return validate(scope,upgrade_public(scope,raw))
 
 
 def runtime(worker, directory=PEER_DIR, *, owner=0):

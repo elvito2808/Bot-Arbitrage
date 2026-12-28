@@ -36,6 +36,10 @@ def serve(settings_path, state, stop, *, ownership=lambda: False):
     settings, retry = config(settings_path)
     managed = bool(os.getenv("METIS_MANAGED"))
     if managed:
+        from shared_control import selected
+        if selected():
+            from shared_service import serve as serve_shared
+            return serve_shared(settings_path,state,settings,stop,ownership)
         from service_setup import account, running
         if settings_path.with_name("approved-mode").read_text().strip() != settings.mode:
             raise ReadinessError("Explicit CLI Start required for this mode")

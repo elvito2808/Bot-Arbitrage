@@ -10,10 +10,12 @@ UNITS = {
     "celo_ubeswap_v2": "bot-peer@celo_ubeswap_v2.service",
 }
 NETSWAP = "metis_netswap"
+QUICKSWAP = "polygon_quickswap_v2"
+MANAGED = (NETSWAP, QUICKSWAP)
 ACTIONS = ("start", "stop", "restart", "enable_boot", "disable_boot", "select_dry_run")
 STATES = ("active", "inactive", "failed", "activating", "deactivating", "reloading", "unknown")
 REASONS = ("available", "unavailable", "not_installed", "transitioning", "normal_cli_required",
-           "mode_unknown", "boot_state_unknown", "broker_disconnected", "busy")
+           "mode_unknown", "boot_state_unknown", "broker_disconnected", "busy", "shared_service", "shared_conflict")
 RESULTS = ("success", "denied", "busy", "unverified", "unavailable")
 
 

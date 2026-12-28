@@ -4,6 +4,7 @@ Launched only by the reviewed systemd Unix socket template. The web process
 cannot call systemctl or access trading state; the broker admits just the
 dedicated dashboard UID and returns sanitized observations/outcomes.
 """
+from contextlib import contextmanager, ExitStack
 import hashlib
 import logging
 import os
@@ -15,7 +16,7 @@ import struct
 import subprocess
 import time
 
-from control_protocol import ACTIONS, NETSWAP, STATES, UNITS, packet, receive, unknown
+from control_protocol import ACTIONS, NETSWAP, QUICKSWAP, STATES, UNITS, packet, receive, unknown
 from lifecycle_lock import LOCK_DIR, lifecycle_lock
 
 LOG = logging.getLogger("bot-worker-broker")
@@ -129,13 +130,13 @@ class NetSwapControl:
             owner_cli.prepare_dry_run()
             # No interactive credential setup and no Telegram network request.
             # Existing companion is left alone. Its outage cannot veto Dry-Run.
-            save(BOT/"approved-mode", "Dry-Run", group=cli.CONFIG.stat().st_gid)
+            owner_cli.approve("Dry-Run")
         return telegram.control("start_bot", request=owner_cli.REQUEST) == "Started"
 
 
 class Broker:
     def __init__(self, *, system=None, netswap=None, locks=lifecycle_lock, clock=time.time,
-                 monotonic=time.monotonic, metadata=None):
+                 monotonic=time.monotonic, metadata=None, shared=None):
         self.system = system or Systemd()
         self.netswap = netswap or NetSwapControl()
         self.locks, self.clock, self.monotonic = locks, clock, monotonic
@@ -143,8 +144,42 @@ class Broker:
             from settings_store import lifecycle_metadata
             metadata = lifecycle_metadata
         self.metadata=metadata
+        if shared is None:
+            from shared_control import selected
+            shared=selected
+        self.shared=shared
+
+    def _shared(self):
+        return self.shared() is True
+
+    def _peer_stopped(self):
+        try:
+            row=self.system.show(QUICKSWAP)
+            return (row.get("LoadState")=="loaded" and row.get("ActiveState") in ("inactive","failed")
+                    and row.get("MainPID")=="0" and row.get("UnitFileState")=="disabled")
+        except Exception:return False
+
+    @contextmanager
+    def _lifecycle(self,worker):
+        # Both lock in a fixed order even when shared mode is presently off,
+        # so a concurrent configuration change cannot redirect a command.
+        with ExitStack() as stack:
+            for w in ((NETSWAP,QUICKSWAP) if worker in (NETSWAP,QUICKSWAP) else (worker,)):
+                stack.enter_context(self.locks(LOCK_DIR/(w+".lock")))
+            yield
 
     def _snapshot(self, worker):
+        try:
+            shared=worker in (NETSWAP,QUICKSWAP) and self._shared()
+        except Exception:return finish(unknown(worker,"shared_conflict"))
+        if shared and worker==QUICKSWAP:
+            if not self._peer_stopped():return finish(unknown(worker,"shared_conflict"))
+            group=self._snapshot(NETSWAP)
+            revision,markets=self.metadata(worker)
+            row={k:v for k,v in group.items() if k!="revision"}
+            row.update(id=worker,configuration_revision=revision,configured_markets=markets,
+                       reason="shared_service" if group["reason"]=="available" else group["reason"])
+            return finish(row)
         try:
             data = self.system.show(worker)
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -212,6 +247,12 @@ class Broker:
                 actions.append("disable_boot" if intent else "enable_boot")
         else:
             reason = "transitioning"
+        if shared and worker==NETSWAP:
+            if not self._peer_stopped():
+                actions=[a for a in actions if a=="stop"]
+                reason="shared_conflict"
+            elif reason=="available":
+                reason="shared_service"
         config_revision,markets=self.metadata(worker)
         return finish(dict(id=worker, state=state, mode=mode, observed_at=int(self.clock()),
                            pid=pid or None, uptime_seconds=uptime, reboot_intent=intent,
@@ -222,7 +263,7 @@ class Broker:
         if worker not in UNITS:
             raise ValueError("Unknown worker")
         try:
-            with self.locks(LOCK_DIR/(worker+".lock")):
+            with self._lifecycle(worker):
                 return self._snapshot(worker)
         except BlockingIOError:
             return finish(unknown(worker, "busy"))
@@ -259,17 +300,18 @@ class Broker:
     def _verified(self, worker, action, before, after):
         if after["state"]=="unknown":
             return False
+        managed=worker==NETSWAP or worker==QUICKSWAP and before["mode"] in ("Normal","Dry-Run")
         if action in ("start","restart"):
             return (after["state"] == "active" and after["invocation"] is not None
                     and after["invocation"] != before["invocation"]
                     and (after["mode"] == "Dry-Run" and after["reboot_intent"] is True
-                         if worker == NETSWAP else after["reboot_intent"] is before["reboot_intent"]))
+                         if managed else after["reboot_intent"] is before["reboot_intent"]))
         if action == "stop":
             if after["state"] not in ("inactive","failed") or after["pid"] is not None or after["reboot_intent"] is not False:
                 return False
             # A stop from active must report a clean exit, not a timed-out kill.
             if before["state"] == "active":
-                current = self.system.show(worker)
+                current = self.system.show(NETSWAP if managed else worker)
                 return (after["state"] == "inactive" and current["ActiveState"] == "inactive"
                         and current["MainPID"] == "0" and current["Result"] == "success")
             return True
@@ -286,12 +328,13 @@ class Broker:
         def outcome(result, status):
             return {"result": result, "worker": status}
         try:
-            with self.locks(LOCK_DIR/(worker+".lock")):
+            with self._lifecycle(worker):
                 before = self._snapshot(worker)
                 if expected != before["revision"] or action not in before["actions"]:
                     return outcome("denied", before)
                 try:
-                    called = (self.netswap.action(action,before) if worker==NETSWAP
+                    managed=worker==NETSWAP or worker==QUICKSWAP and before["mode"] in ("Normal","Dry-Run")
+                    called = (self.netswap.action(action,before) if managed
                               else self._peer_action(worker,action,before))
                     after = self._snapshot(worker)
                     verified = called and self._verified(worker,action,before,after)

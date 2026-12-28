@@ -60,7 +60,7 @@ class QuickSwapExecution:
         expires=min(self.clock()+q.expires-self.dex.clock(),valuation.expires)
         def current():
             self.dex._check(q)
-            return (self.clock()<expires and self.dex.clock()<q.timestamp+s.deadline
+            return (self.token_evidence(q,self.wallet) is True and self.clock()<expires and self.dex.clock()<q.timestamp+s.deadline
                     and quantity(self.dex.rpc("eth_chainId"))==CHAIN_ID
                     and quantity(self.dex.rpc("eth_getTransactionCount",self.wallet,"pending"))==tx["nonce"]
                     and self.clock()<expires)

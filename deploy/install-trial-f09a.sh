@@ -167,7 +167,7 @@ with q.lock():
 PY
 install -m 755 "$D/metis-bot" /usr/local/bin/metis-bot
 cd /opt/metis-bot
-runuser -u metis-bot -- .venv/bin/python -EsB service_setup.py verify
+runuser -u metis-bot -- .venv/bin/python -EsB shared_service.py verify
 say "Provisioning private dashboard login"
 if [[ ! -e /var/lib/bot-dashboard ]]; then
     install -d -m 700 -o bot-dashboard -g bot-dashboard /var/lib/bot-dashboard

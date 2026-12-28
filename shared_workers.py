@@ -1,5 +1,6 @@
 """Independent normal and paper cycles consuming only the shared price cache."""
 from decimal import Decimal
+from contextlib import nullcontext
 from time import monotonic
 
 from arbitrage import BalanceSnapshot, Evidence, Leg, ZERO, evaluate, _money
@@ -8,11 +9,21 @@ from kucoin.transport import Unavailable
 from rpc import RpcError
 
 
+def project(worker,method,*args):
+    """Best-effort sanitized observations never participate in admission."""
+    try:
+        observer=getattr(worker,"observer",None)
+        if observer is not None:getattr(observer,method)(*args)
+    except Exception:pass
+
+
 class NormalWorker:
     def __init__(self,route,coordinator,*,logger=None):
         self.route,self.coordinator,self.logger=route,coordinator,logger
         self.last=()
         self.stop_requested=lambda:False
+        self.read_seconds=None
+        self.stop_event=None
 
     def tick(self):
         route=self.route
@@ -22,8 +33,11 @@ class NormalWorker:
             return "DISABLED"
         observations=[]
         self.last=()
-        quote=route.dex.observe(None)
+        with read_budget(self.read_seconds,self.stop_event) if self.read_seconds else nullcontext():
+            quote=route.dex.observe(None)
         self.coordinator.observe_liquidity(route,quote)
+        if getattr(self,"observer",None) is not None:
+            project(self,"quote",route.name,quote,route.market.request,route.market.cache,route.market.validity)
         for side in ("buy","sell"):
             try:
                 # The DEX observation precedes cache access. No public exchange
@@ -33,12 +47,15 @@ class NormalWorker:
                 # independently observed prices; only a verified bounded plan
                 # may enter the coordinator.
                 observations.append((side,quote.buy_price if side=="buy" else quote.sell_price,market.display_price,None))
-                dex=route.dex.plan(side,route.policy.amount,quote=quote)
+                with read_budget(self.read_seconds,self.stop_event) if self.read_seconds else nullcontext():
+                    dex=route.dex.plan(side,route.policy.amount,quote=quote)
                 profit=dex.cash_floor+market.cash_floor
                 observations[-1]=(side,dex.display_price,market.display_price,profit)
+                project(self,"normal",route.name,side,route.policy,dex,market,profit,self.coordinator.clock)
                 if profit>route.policy.threshold:
                     outcome=self.coordinator.start(route,side,dex,market)
                     self.last=tuple(observations)
+                    project(self,"decision",route.name,side,outcome)
                     if outcome not in ("BUSY","BELOW_THRESHOLD","STALE","INSUFFICIENT","DISARMED"):
                         return outcome
                     if outcome=="BUSY":
@@ -51,18 +68,23 @@ class NormalWorker:
 
     def run(self,stop):
         self.stop_requested=stop.is_set
+        self.stop_event=stop
         while not stop.is_set():
             start=self.coordinator.clock()
+            delay=self.route.interval
             try:
-                self.tick()
+                outcome=self.tick()
+                project(self,"cycle",self.route.name,outcome)
             except (RuntimeError,OSError,ValueError,ArithmeticError,TypeError):
+                delay=self.route.retry
                 self.last=()
                 self.coordinator.observe_liquidity(self.route,None)
+                project(self,"cycle",self.route.name,"ERROR")
             # This refresh is centralized, nonblocking on concurrent financial
             # execution, and never a prerequisite for observing the other DEX.
             if not stop.is_set():
                 self.coordinator.refresh_observation(self.route)
-            stop.wait(max(0,self.route.interval-(self.coordinator.clock()-start)))
+            stop.wait(max(0,delay-(self.coordinator.clock()-start)))
 
 
 def paper_inventory(values):
@@ -105,11 +127,14 @@ class PaperWorker:
         self.request,self.cache,self.ledger,self.threshold=request,cache,ledger,threshold
         self.interval,self.validity,self.clock,self.enabled,self.logger=interval,validity,clock,enabled,logger
         self.last=()
+        self.read_seconds=interval
+        self.retry=interval
 
     def tick(self):
         if self.enabled() is not True:
             return "DISABLED"
         q=self.observe()
+        project(self,"quote",self.name,q,self.request,self.cache,self.validity)
         frame=self.cache.read(self.request,validity=self.validity)
         if frame is None:
             self.last=()
@@ -125,10 +150,12 @@ class PaperWorker:
             buy,sell=(dex,market) if side=="buy" else (market,dex)
             result=evaluate(buy,sell,snapshots,self.threshold,clock=self.clock)
             records.append((side,result))
+            project(self,"paper",self.name,side,buy,sell,result,self.threshold,self.clock)
             eligible=(result.bounded_profit if result.bounded_profit is not None else result.estimated_profit)
             if eligible is not None and eligible>self.threshold and result.funding=="sufficient":
                 outcome=self.ledger.trade(self.name,side,buy,sell,result,self.threshold,self.clock,
                                           admitted=self.enabled,allow_reset=False)
+                project(self,"decision",self.name,side,outcome)
                 if outcome=="filled_dry_run":
                     self.last=tuple(records)
                     return outcome
@@ -138,9 +165,13 @@ class PaperWorker:
     def run(self,stop):
         while not stop.is_set():
             start=self.clock()
+            delay=self.interval
             try:
-                with read_budget(self.interval,stop):
-                    self.tick()
+                with read_budget(self.read_seconds,stop):
+                    outcome=self.tick()
+                    project(self,"cycle",self.name,outcome)
             except (RuntimeError,OSError,ValueError,ArithmeticError,TypeError):
+                delay=self.retry
                 self.last=()
-            stop.wait(max(0,self.interval-(self.clock()-start)))
+                project(self,"cycle",self.name,"ERROR")
+            stop.wait(max(0,delay-(self.clock()-start)))

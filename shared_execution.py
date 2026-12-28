@@ -76,10 +76,13 @@ class SharedCoordinator:
         self.journal, self.ownership, self.read_mode, self.clock = journal, ownership, read_mode, clock
         self.balances = BalanceManager(journal.inspect, clock=clock, families=journal.families)
         self._gate = Lock()
+        self.admit_new = lambda: True
         self._phase = ContextVar("shared_action_phase", default=None)
         self._live = {}
         self._routes = {}
         self.last_available = {}
+        self.observed_at = {}
+        self.on_finish=lambda *args:None
         self._account_due = 0
         self._dex_due = {}
         self._liquidity_due = {}
@@ -128,13 +131,24 @@ class SharedCoordinator:
         """One shared-account observation per admission/dispatch; no Worker owns CEX balances."""
         start = self.clock()
         rows = route.dex.available() | route.market.available()
-        self.last_available = {r:v for r,v in self.last_available.items()
-                               if r.venue not in {"KUCOIN",route.dex.name.upper()}} | rows
         if any(r not in rows or not _money(rows[r]) or (r.venue == "KUCOIN" and r.account != self.journal.account)
                for r in resources):
             raise ValueError("authoritative shared balances incomplete")
+        self._forget_balances(route,account=True)
+        self.last_available.update(rows)
+        self.observed_at.update({resource:start for resource in rows})
         return Observation({r: Position(rows[r], ZERO, 0) for r in resources}, start,
                            min(start+10, expiry), "shared-venue-available", True).validate(resources, self.clock())
+
+    def _forget_balances(self,route,*,account=False,dex=True):
+        # NetSwap's two stable pools share native METIS, but each observes a
+        # different stable balance. Never discard or freshen the other pool.
+        dex_resources={route.dex.base,route.dex.stable}
+        if getattr(route.dex,"native",None) is not None:dex_resources.add(route.dex.native)
+        for resource in tuple(self.last_available):
+            if (account and resource.venue=="KUCOIN") or (dex and resource in dex_resources):
+                self.last_available.pop(resource,None)
+                self.observed_at.pop(resource,None)
 
     def refresh_observation(self,route):
         """Periodic shared account refresh, separate from opportunity scans."""
@@ -145,21 +159,25 @@ class SharedCoordinator:
                 return False
             now = self.clock()
             if now >= self._account_due:
-                self.last_available = {r:v for r,v in self.last_available.items() if r.venue!="KUCOIN"}
+                self._forget_balances(route,account=True,dex=False)
                 try:
                     values = route.market.available()
                     if any(r.venue!="KUCOIN" or r.account!=self.journal.account or not _money(v)
                            for r,v in values.items()):
                         raise ValueError("invalid shared balance observation")
                     self.last_available = self.last_available | values
+                    self.observed_at.update({r:now for r in values})
                     self._account_due = self.clock()+min(r.balance_interval for r in self._routes.values())
                 except Exception:
                     self._account_due = self.clock()+route.retry
             if now >= self._dex_due.get(route.name,0):
-                self.last_available = {r:v for r,v in self.last_available.items()
-                                       if r.venue!=route.dex.name.upper()}
+                self._forget_balances(route)
                 try:
-                    self.last_available = self.last_available | route.dex.available()
+                    values=route.dex.available()
+                    if any(r.venue!=route.dex.name.upper() or not _money(v) for r,v in values.items()):
+                        raise ValueError("invalid DEX balance observation")
+                    self.last_available.update(values)
+                    self.observed_at.update({r:now for r in values})
                     self._dex_due[route.name] = self.clock()+route.balance_interval
                 except Exception:
                     self._dex_due[route.name] = self.clock()+route.retry
@@ -185,7 +203,7 @@ class SharedCoordinator:
         try:
             with localcontext() as ctx:
                 ctx.prec = 100
-                if not self._armed(route):
+                if self.admit_new() is not True or not self._armed(route):
                     return "DISARMED"
                 if self.journal.open():
                     return "BUSY"
@@ -280,6 +298,7 @@ class SharedCoordinator:
             # A later admission must never reuse a stale pre-trade available balance.
             self.balances.invalidate(self._resources(trade))
             self.last_available = {}
+            self.observed_at.clear()
             self._account_due = 0
             self._dex_due[route.name] = 0
             return actual
@@ -425,6 +444,8 @@ class SharedCoordinator:
         disposition = {"outcome":state,"observed":[a.record() for a in actuals],
                        "pnl_quality":"exact" if realized is not None else "unknown"}
         self.journal.finish(identity,state,realized,disposition)
+        try:self.on_finish(trade,state,realized)
+        except Exception:pass
         if state!="INCOMPLETE":
             self.balances.invalidate(self._resources(trade))
             self.balances.settle(identity,route.name,"success" if state=="COMPLETE" else "failure",reconciled=True)
@@ -437,6 +458,7 @@ class SharedCoordinator:
                 self._dex_due[route.name]=self.clock()+route.balance_interval
             except Exception:
                 self.last_available={}
+                self.observed_at.clear()
                 self._account_due=0
                 self._dex_due[route.name]=0
         self._live.pop(identity,None)

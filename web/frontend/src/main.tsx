@@ -93,7 +93,7 @@ const actionLabels: Record<Action,string> = {
 };
 const reasonLabels: Record<string,string> = { available:"", unavailable:"State unavailable",
   not_installed:"Unit not installed", transitioning:"Service transitioning", normal_cli_required:"Normal start requires local CLI",
-  mode_unknown:"Mode not verified", boot_state_unknown:"Boot intent unknown", broker_disconnected:"Control channel unavailable", busy:"Another control is in progress" };
+  mode_unknown:"Mode not verified", boot_state_unknown:"Boot intent unknown", broker_disconnected:"Control channel unavailable", busy:"Another control is in progress", shared_service:"Shared NetSwap / QuickSwap service",shared_conflict:"Separate QuickSwap service must be stopped and boot disabled" };
 function uptime(seconds: number | null) {
   if(seconds === null) return "—"; const days=Math.floor(seconds/86400), h=Math.floor(seconds%86400/3600), m=Math.floor(seconds%3600/60);
   return [days ? days+"d" : "",h+"h",m+"m"].filter(Boolean).join(" ");
@@ -248,13 +248,13 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
           <FinanceDashboard request={request} expire={expire}/>
         </>}
         {active === "workers" && <Section title="Registered workers">
-          <div className="notice"><p>NetSwap uses cooperative Safe Stop and Dry-Run only for web Start/Restart. Other workers are read-only; active service status is not trading readiness.</p>
+          <div className="notice"><p>When shared execution is selected, NetSwap and QuickSwap share cooperative Safe Stop and service lifecycle. Their route switches remain independent. Web Start/Restart is Dry-Run only; MMFinance and Ubeswap remain read-only. Active service status is not trading readiness.</p>
             {!overview?.control_connected && <p>Control channel unavailable. No action can be sent.</p>}</div>
           {notice && <p className="notice" role="status">{notice}</p>}
           {operationBusy && <p role="status" className="notice">Waiting for verified service outcome. Do not repeat the operation.</p>}
           {confirmation && <div className="confirm-box" role="alertdialog" aria-label="Confirm worker operation">
             <h2>{actionLabels[confirmation.action]} {confirmation.worker.name}?</h2>
-            <p className="muted">{confirmation.action==="stop"?"This requests a safe stop and clears reboot intent. It does not force-kill the service.":confirmation.action==="select_dry_run"?"Requires stopped, reconciled NetSwap. This does not start the service.":"This changes only the selected worker. The observed state will be rechecked before execution."}</p>
+            <p className="muted">{confirmation.action==="stop"?"This requests a safe stop and clears reboot intent. For shared execution both trading workers stop together, after reconciliation. No force-kill.":confirmation.action==="select_dry_run"?"Requires stopped, reconciled trading history. This does not start the service.":"When shared execution is selected, this changes the common NetSwap / QuickSwap service. Otherwise only the selected worker is affected. The observed state will be rechecked before execution."}</p>
             <div className="worker-actions"><button className="secondary" onClick={()=>setConfirmation(null)}>Cancel</button><button className="primary" onClick={execute}>Confirm {actionLabels[confirmation.action]}</button></div>
           </div>}
           {overview ? <WorkersTable workers={overview.workers} controls busy={busy || operationBusy || !!confirmation}

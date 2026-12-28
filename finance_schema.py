@@ -4,16 +4,18 @@ import re
 from telemetry_schema import finite, integer, number, HEX32, HEX64, BLOCK_HASH
 
 MODES=("Dry-Run","Normal")
-ROUTES=("m.USDT","m.USDC")
+ROUTES=("m.USDT","m.USDC","USDC.e")
 SIDES=("buy","sell")
-ASSETS={"NetSwap":("METIS","m.USDT","m.USDC"),"KuCoin":("METIS","USDT","KCS")}
+ASSETS={"NetSwap":("METIS","m.USDT","m.USDC"),"QuickSwap":("ORBS","USDC.e","POL"),"KuCoin":("METIS","ORBS","USDT","KCS")}
+MAX_ASSETS=sum(map(len,ASSETS.values()))
+MAX_OPPORTUNITIES=len(ROUTES)*2
 DECISIONS=("below_threshold","candidate","funding_unknown","insufficient_funds",
            "preflight_blocked","admitted","filled_dry_run","expired","already_recorded",
            "insufficient_paper_funds","blocked","not_eligible","quote_unavailable","route_filled")
 FUNDING=("sufficient","insufficient","unknown")
 STATES=("ACTIVE","COMPLETE","FIRST_FAILED","ABORTED","FAILED","INCOMPLETE_FINAL","INCOMPLETE")
 TERMINAL=("COMPLETE","FIRST_FAILED","ABORTED","FAILED","INCOMPLETE_FINAL")
-FEE_ASSETS=("METIS","m.USDT","m.USDC","USDT","KCS")
+FEE_ASSETS=("METIS","m.USDT","m.USDC","USDT","KCS","ORBS","USDC.e","POL")
 ORDER_ID=re.compile(r"[A-Za-z0-9_-]{1,80}")
 MAX_BALANCE_HISTORY=24
 BALANCE_PAGE=4
@@ -47,13 +49,14 @@ def row_shape(row,keys):
 def market(route):
     if route in ("METIS","m.USDT","METIS/m.USDT"):return "m.USDT"
     if route in ("METIS/m.USDC","m.USDC"):return "m.USDC"
+    if route in ("ORBS/USDC.e","USDC.e"):return "USDC.e"
     raise ValueError("Invalid route")
 
 
 def balance_frame(row):
     row_shape(row,"id mode at expires_at rows")
     if not isinstance(row["id"],str) or not HEX32.fullmatch(row["id"]) or row["mode"] not in MODES or not finite(row["at"]) or not finite(row["expires_at"]) or not 0<row["expires_at"]-row["at"]<=86400:raise ValueError()
-    if not isinstance(row["rows"],list) or not 1<=len(row["rows"])<=6:raise ValueError()
+    if not isinstance(row["rows"],list) or not 1<=len(row["rows"])<=MAX_ASSETS:raise ValueError()
     seen=set()
     for r in row["rows"]:
         row_shape(r,"venue asset available held protected reserve_low")
@@ -62,7 +65,7 @@ def balance_frame(row):
         seen.add((v,a));number(r["available"])
         optional_money(r["held"]);optional_money(r["protected"])
         if r["held"] is not None and (v!="KuCoin" or row["mode"]!="Normal"):raise ValueError()
-        if r["protected"] is not None and (v,a)!=("NetSwap","METIS"):raise ValueError()
+        if r["protected"] is not None and (v,a) not in (("NetSwap","METIS"),("QuickSwap","POL")):raise ValueError()
         expected=None if r["protected"] is None else Decimal(r["available"])<Decimal(r["protected"])
         if r["reserve_low"] is not expected:raise ValueError()
     return row
@@ -100,14 +103,15 @@ def trade(row,mode):
     number(row["amount"]);optional_money(row["pnl"],negative=True)
     if Decimal(row["amount"])<=0 or (row["pnl"] is not None and row["state"] not in TERMINAL):raise ValueError()
     if not isinstance(row["actions"],list) or len(row["actions"])>5:raise ValueError()
+    dex="QuickSwap" if row["route"]=="USDC.e" else "NetSwap"
     for a in row["actions"]:
         row_shape(a,"venue operation status identity order_id net cash price fee")
-        if a["venue"] not in ASSETS or a["operation"] not in ("swap","fok","approve","paper_fill","unknown") or a["status"] not in ("success","failed","partial","unresolved","hypothetical"):raise ValueError()
+        if a["venue"] not in (dex,"KuCoin") or a["operation"] not in ("swap","fok","approve","paper_fill","unknown") or a["status"] not in ("success","failed","partial","unresolved","hypothetical"):raise ValueError()
         for k in ("net","price"):optional_money(a[k])
         optional_money(a["cash"],negative=True);fee_rows(a["fee"])
         if mode=="Dry-Run":
             if a["identity"] is not None or a["order_id"] is not None or a["status"]!="hypothetical":raise ValueError()
-        elif a["venue"]=="NetSwap":
+        elif a["venue"] in ("NetSwap","QuickSwap"):
             if not isinstance(a["identity"],str) or not BLOCK_HASH.fullmatch(a["identity"]) or a["order_id"] is not None:raise ValueError()
         else:
             if not isinstance(a["identity"],str) or not ORDER_ID.fullmatch(a["identity"]):raise ValueError()

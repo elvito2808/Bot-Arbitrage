@@ -416,7 +416,7 @@ def create_app(settings=None, *, clock=None, control=None):
 
     @app.get(API+"/finance/trades")
     def finance_trades(request:Request,mode:Literal["Dry-Run","Normal"],
-          route:Literal["all","m.USDT","m.USDC"]="all",
+          route:Literal["all","m.USDT","m.USDC","USDC.e"]="all",
           state:Literal["all","ACTIVE","COMPLETE","FIRST_FAILED","ABORTED","FAILED","INCOMPLETE_FINAL","INCOMPLETE"]="all",
           before:int|None=None,since:str|None=None,until:str|None=None):
         require_session(request)

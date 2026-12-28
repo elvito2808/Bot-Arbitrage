@@ -1,7 +1,7 @@
 from datetime import date
 from control_protocol import STATES as SERVICE_STATES
 from telemetry_schema import finite, integer, number
-from finance_schema import (MODES, ASSETS, TRADE_PAGE, BALANCE_PAGE, balance_frame, opportunity,
+from finance_schema import (MODES, ASSETS, TRADE_PAGE, BALANCE_PAGE, balance_frame, opportunity, MAX_OPPORTUNITIES, MAX_ASSETS,
                             trade, summary, row_shape)
 
 def validate(message,data):
@@ -12,7 +12,7 @@ def validate(message,data):
     if action=="finance_live":
         row_shape(data,"result mode state server_time observed opportunities balance")
         if data["mode"] not in (None,*MODES) or data["state"] not in SERVICE_STATES or not finite(data["server_time"]) or type(data["observed"]) is not bool:raise ValueError()
-        if not isinstance(data["opportunities"],list) or len(data["opportunities"])>4:raise ValueError()
+        if not isinstance(data["opportunities"],list) or len(data["opportunities"])>MAX_OPPORTUNITIES:raise ValueError()
         opportunities=[opportunity(o) for o in data["opportunities"]]
         now=data["server_time"]
         for o in opportunities:
@@ -30,7 +30,7 @@ def validate(message,data):
             if balance_frame(row)["mode"]!=mode:raise ValueError()
         if not data["available"] and data["frames"]:raise ValueError()
         if data["stored_inventory"] is not None:
-            if mode!="Dry-Run" or not isinstance(data["stored_inventory"],list) or not 1<=len(data["stored_inventory"])<=6:raise ValueError()
+            if mode!="Dry-Run" or not isinstance(data["stored_inventory"],list) or not 1<=len(data["stored_inventory"])<=MAX_ASSETS:raise ValueError()
             seen=set()
             for row in data["stored_inventory"]:
                 row_shape(row,"venue asset available held protected reserve_low")

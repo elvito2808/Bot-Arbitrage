@@ -1,5 +1,5 @@
 """Validate the complete broker projection before exposing it over HTTP."""
-from control_protocol import STATES, RESULTS, NETSWAP
+from control_protocol import STATES, RESULTS, NETSWAP, QUICKSWAP
 from telemetry_schema import health, event, finite, HEX64, HEX32, integer, EVENTS, QUOTE_KEYS, with_deviation
 
 def validate(message,data):
@@ -13,7 +13,7 @@ def validate(message,data):
         if set(data)!={"result","worker","available","page","more","events"} or type(data["available"]) is not bool or type(data["more"]) is not bool or data["page"]!=message["page"] or not isinstance(data["events"],list) or len(data["events"])>40:raise ValueError()
         return data|{"events":[event(e)|{"level":EVENTS[e["code"]][0],"message":EVENTS[e["code"]][1]} for e in data["events"]]}
     if set(data)!={"result","worker","server_time","state","mode","price_state","quotes","last_at","applied","health","slot","backup_available","selection_revision","can_select","revision","probe","permissions"}:raise ValueError()
-    if (data["permissions"] not in ("unknown","verified","failed") or worker!=NETSWAP and data["permissions"]!="unknown" or not finite(data["server_time"]) or data["state"] not in STATES or data["mode"] not in (None,"Normal","Dry-Run","Read-only")
+    if (data["permissions"] not in ("unknown","verified","failed") or (worker not in (NETSWAP,QUICKSWAP) or data["mode"]!="Normal") and data["permissions"]!="unknown" or not finite(data["server_time"]) or data["state"] not in STATES or data["mode"] not in (None,"Normal","Dry-Run","Read-only")
         or data["price_state"] not in ("unknown","fresh","expired","unavailable") or data["slot"] not in (None,"primary","backup")
         or any(type(data[k]) is not bool for k in ("backup_available","can_select"))
         or any(not isinstance(data[k],str) or not HEX64.fullmatch(data[k]) for k in ("revision","selection_revision"))

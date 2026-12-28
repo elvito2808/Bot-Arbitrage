@@ -144,7 +144,11 @@ def status(store, mode):
     active = unit.get("ActiveState") or "Unknown"
     invocation = unit.get("InvocationID")
     lines = [f"Last observed mode: {mode}", f"Trading service: {active} at {timestamp(now)}"]
-    for venue in ("Metis", "KuCoin"):
+    try:
+        from shared_control import selected
+        venues=("Metis","QuickSwap","KuCoin") if selected() else ("Metis","KuCoin")
+    except Exception:venues=("Metis","KuCoin")
+    for venue in venues:
         observation = store.get(mode + " health " + venue)
         if not observation:
             result = "Unknown (missing evidence)"

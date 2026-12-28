@@ -115,7 +115,7 @@ def verify_rpc():
         raise SetupError("Metis chain check failed. Check RPC connectivity.") from None
 
 
-def provision(config, state, *, fresh):
+def provision(config, state, *, fresh, verify_history=None):
     """Run only as metis-bot under both existing ownership locks."""
     from dex.netswap.execution import Journal
     from dex.netswap.normal import execution_history
@@ -127,7 +127,7 @@ def provision(config, state, *, fresh):
     settings(config / "service.json")
     read_balances(config / "balances.json")
     manifest = config / "journals.json"
-    with service_ownership(state), execution_ownership():
+    with service_ownership(state), execution_ownership() as held:
         if fresh:
             paths = json.loads(manifest.read_text())
             if any(state.iterdir()) or paths != {k: str(state / (k + ".sqlite3")) for k in NetSwapJournal.LEGACY}:
@@ -137,7 +137,11 @@ def provision(config, state, *, fresh):
             Journal(paths["netswap"])
             Orders(paths["kucoin"], None, None)
             NetSwapJournal(paths)
-        execution_history(manifest)
+        if verify_history is None:
+            execution_history(manifest)
+        else:
+            verify_history(config,state,held)
+
 
 
 if __name__ == "__main__":
