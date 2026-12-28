@@ -38,8 +38,11 @@ def deny_network():
 if __name__ == "__main__":
     deny_network()
     sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+    from tools.offline_paths import deny_installed_paths, verify
+    attempts=deny_installed_paths()
     suite=unittest.defaultTestLoader.discover(str(Path(__file__).parent), pattern="test_*.py")
     if not suite.countTestCases():
         raise SystemExit("No tests discovered")
     result=unittest.TextTestRunner(verbosity=2).run(suite)
-    raise SystemExit(0 if result.wasSuccessful() else 1)
+    isolated=verify(attempts)
+    raise SystemExit(0 if result.wasSuccessful() and isolated else 1)

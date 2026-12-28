@@ -22,6 +22,19 @@ F11 activated from main. The health endpoint still reports phase F08 by design o
 
 Owner approved preparing the reviewed main release and a Dry-Run trial on 2026-12-29. Read-only status showed the current pointer and active catalog still match F11; previous slot unchanged, both runtime aliases intact, upstream unknown and no pending/running maintenance. Service labels in the pasted output were partially garbled; do not infer precise states beyond the observed sequence. Recheck all installed guards and idle units at activation. No QS07 VPS release or shared ledger migration observed yet.
 
+## QS07 failed VPS test gate (2026-12-29)
+
+Owner supplied output for candidate `8fff8fa5bd81bf4a659dc003638128205c1453f9`:
+515 core tests, 15 failures, 12 errors; core gate failed, web, dependencies and
+frontend gates not run. Installed worker settings/RPC paths were denied by
+the existing test sandbox. The script reported `TEST GATE FAILED` before the
+activation prompt. No switch or post-failure runtime status was observed;
+the F11 pointer above remains the last verified runtime, not a fresh claim.
+Retain the failed slot and previous verified slots. The corrected trial
+candidate must pass the same server-side gates without relaxing permissions;
+see [QS07 gate correction](project/evidence/quickswap/QS07_GATE_CORRECTION.md).
+No Normal or real trade is authorized.
+
 ## Storage inventory (owner output)
 - Filesystem: 19G total, 9.5G used, 9.4G available.
 - Five release slots, each approximately 276M. Retain active e5ef9d895607b5c85e2aaff6bb13734f021d535c and previous b8617b8eb630084e3888a71baf66b2894f7f028a.

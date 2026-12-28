@@ -42,7 +42,8 @@ class OperationsAPI(unittest.TestCase):
     def test_monitor_validation_and_no_secret(self):
         self.login()
         def bad(*_):raise OSError()
-        self.control.operations.return_value=snapshot(runner=bad,read=bad)
+        with patch("system_monitor.journal",return_value=None),patch("system_monitor.disk",return_value=None):
+            self.control.operations.return_value=snapshot(runner=bad,read=bad)
         self.assertEqual(self.client.get("/api/v1/system").status_code,200)
         self.control.operations.return_value["services"][0]["raw"]="secret"
         r=self.client.get("/api/v1/system");self.assertEqual(r.status_code,503);self.assertNotIn("secret",r.text)

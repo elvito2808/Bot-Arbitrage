@@ -39,6 +39,10 @@ def netdata(w=NET):
 
 class ProjectionTests(unittest.TestCase):
     def setUp(self):
+        # No installed RPC slot or backup endpoint belongs to this fixture.
+        for fixture in (patch("telemetry_reader.slot",return_value="primary"),
+                        patch("telemetry_reader.backup",side_effect=FileNotFoundError)):
+            fixture.start();self.addCleanup(fixture.stop)
         self.broker=Mock()
         self.broker.clock.return_value=NOW
         self.broker.status.side_effect=status

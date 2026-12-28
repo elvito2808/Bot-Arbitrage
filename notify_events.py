@@ -12,6 +12,7 @@ import telemetry_writer as telemetry
 from pathlib import Path
 
 RUNTIME = Path("/run/metis-telegram")
+GROUP_REQUEST = Path("/run/bot-arbitrage/request")
 _pending = queue.Queue(1000)
 _mode = None
 _restart = False
@@ -92,7 +93,7 @@ def shutdown():
 
 
 def drain(stop, blocked=False):
-    for request in (Path("/run/bot-arbitrage/request"), RUNTIME / "request"):
+    for request in (GROUP_REQUEST, RUNTIME / "request"):
         if _request(request, stop, blocked):
             return True
     return False

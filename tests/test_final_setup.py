@@ -40,6 +40,10 @@ class SetupTests(unittest.TestCase):
         self.state = self.root/"var/lib/metis-bot"
         self.config = self.bot/"service.json"
         self.stack.enter_context(isolated_lock(self.root))
+        # Legacy fixture must not consult the installed shared-mode profile.
+        self.stack.enter_context(patch("shared_control.GENERAL_PATH",self.root/"absent-peer-config"/"general.json"))
+        self.stack.enter_context(patch.object(notify_events,"GROUP_REQUEST",self.root/"group-request"))
+        self.stack.enter_context(patch.object(notify_events,"RUNTIME",self.root/"notify-runtime"))
         self.stack.enter_context(patch.multiple(cli, CONFIG=self.config, STATE=self.state))
         self.stack.enter_context(patch.multiple(owner, BOT=self.bot, TELEGRAM=self.tg, STATE=self.state))
         self.stack.enter_context(patch.object(install, "users"))

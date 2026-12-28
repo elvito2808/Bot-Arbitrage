@@ -30,9 +30,15 @@ class ConfigTests(unittest.TestCase):
         self.net=self.root/"service.json"
         self.net.write_text('{"mode":"Dry-Run","usdc":{"enabled":true,"amount":"50","profit_threshold":"0.15"}}')
         self.net.chmod(0o640)
+        # No installed RPC slot or backup endpoint belongs to this fixture.
+        for fixture in (patch("telemetry_reader.slot",return_value="primary"),
+                        patch("telemetry_reader.backup",side_effect=FileNotFoundError)):
+            fixture.start();self.addCleanup(fixture.stop)
         self.system=FakeSystem()
         net=Mock(mode=Mock(return_value="Dry-Run"),intent=Mock(return_value=False),approved=Mock(return_value="Dry-Run"))
-        self.broker=Broker(system=self.system,netswap=net,locks=lambda _:nullcontext())
+        from shared_control import selected
+        self.broker=Broker(system=self.system,netswap=net,locks=lambda _:nullcontext(),
+                           shared=lambda:selected(self.peers/"general.json",owner=os.geteuid()))
         self.broker.metadata=lambda w:lifecycle_metadata(w,net_path=self.net,peer_dir=self.peers,owner=os.geteuid())
         self.store=SettingsStore(self.broker,net_path=self.net,peer_dir=self.peers,history=self.history,
                                  owner=os.geteuid(),net_guard=lambda _:nullcontext(),clock=lambda:100)

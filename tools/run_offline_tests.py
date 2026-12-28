@@ -36,11 +36,14 @@ def main():
     deny_sockets()
     root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(root))
+    from tools.offline_paths import deny_installed_paths, verify
+    attempts = deny_installed_paths()
     suite = unittest.defaultTestLoader.discover(str(root / "tests"))
     if not suite.countTestCases():
         raise RuntimeError("no tests discovered")
     result = unittest.TextTestRunner(verbosity=2).run(suite)
-    return 0 if result.wasSuccessful() else 1
+    isolated = verify(attempts)
+    return 0 if result.wasSuccessful() and isolated else 1
 
 
 if __name__ == "__main__":

@@ -19,6 +19,10 @@ class ResumeTests(unittest.TestCase):
         self.state = self.root/"state"
         self.bot.mkdir()
         self.state.mkdir()
+        # This legacy boot fixture has no shared selection.
+        selected=patch("shared_control.GENERAL_PATH",self.root/"absent-peer-config"/"general.json")
+        selected.start()
+        self.addCleanup(selected.stop)
         for target, attribute, value in (
             (service_setup, "BOT", self.bot), (service_setup, "STATE", self.state),
             (metis_resume, "lifecycle_lock", Mock(return_value=nullcontext())),

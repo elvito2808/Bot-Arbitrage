@@ -43,6 +43,10 @@ INVENTORY={"NetSwap":{"METIS":"100","m.USDT":"100000"},
 class InstalledSharedTests(TestCase):
     def setUp(self):
         temp=TemporaryDirectory();self.addCleanup(temp.cleanup)
+        # No installed RPC slot or backup endpoint belongs to this fixture.
+        for fixture in (patch("telemetry_reader.slot",return_value="primary"),
+                        patch("telemetry_reader.backup",side_effect=FileNotFoundError)):
+            fixture.start();self.addCleanup(fixture.stop)
         self.root=Path(temp.name)
         self.bot=self.root/"bot";self.peer=self.root/"peer";self.state=self.root/"state"
         for p in (self.bot,self.peer,self.state):p.mkdir(mode=0o700)
@@ -311,6 +315,8 @@ class InstalledSharedTests(TestCase):
                 ("shared_service.verify_account",{}),("shared_service.SharedJournal",{"return_value":journal}),
                 ("shared_qualification.PublicPOL.refresh",{"side_effect":AssertionError("POL mark not required")}),
                 ("shared_qualification.ObservedRate.refresh",{"side_effect":AssertionError("fee proof not required")}),
+                ("shared_service.metis_endpoint",{"return_value":"https://metis.example"}),
+                ("shared_service.resolve",{"return_value":"https://polygon.example"}),
                 ("shared_service._provider",{"return_value":Mock()}),
                 ("shared_service.bind_normal",{"side_effect":bind}),
                 ("shared_projection.Projection",{}),("shared_service.running",{}),
