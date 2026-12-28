@@ -1,4 +1,4 @@
-"""Direct V2 quotes and unsigned diagnostics. No signing or broadcast port."""
+"""Direct V2 quotes, wallet reads and unsigned swap preflight."""
 from dataclasses import dataclass
 from decimal import Decimal
 import json
@@ -130,16 +130,23 @@ class QuickSwap:
             raise RpcError("wrong chain")
         return self._block("latest")
 
-    def validate(self, block):
-        """Check the selected deployment relationships and read its ordered reserves."""
-        p = self.pair
-        first, second = sorted((p.base, p.quote))
-        targets = (ROUTER, FACTORY, p.pool, p.base, p.quote)
+    def code_hashes(self, block):
+        """Hash the actual RPC runtime code of the five reviewed contracts."""
+        targets = (ROUTER, FACTORY, self.pair.pool, self.pair.base, self.pair.quote)
         codes = rpc_reads(self.rpc, (("eth_getCode", t, block) for t in targets))
+        hashes = {}
         for target, code in zip(targets, codes, strict=True):
             if (not isinstance(code, str) or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", code)
                     or not code[2:].strip("0")):
                 raise RpcError(f"missing code at {target}")
+            hashes[target] = bytes(Web3.keccak(hexstr=code)).hex()
+        return hashes
+
+    def validate(self, block):
+        """Check the selected deployment relationships and read its ordered reserves."""
+        p = self.pair
+        first, second = sorted((p.base, p.quote))
+        self.code_hashes(block)
         *identity, reserves = self._calls(block, (
             (ROUTER, "factory"), (FACTORY, "getPair", p.base, p.quote),
             (p.pool, "factory"), (p.pool, "token0"), (p.pool, "token1"),
@@ -158,7 +165,8 @@ class QuickSwap:
         block = head["number"]
         number = quantity(block)
         stamp = int(self.clock())
-        if not 0 <= stamp - quantity(head.get("timestamp")) < self.validity:
+        block_time = quantity(head.get("timestamp"))
+        if not 0 <= stamp - block_time < self.validity:
             raise RpcError("invalid or stale head")
         base, quote = self.validate(block)
         buy, sell = prices(base, quote, p.amount)
@@ -169,7 +177,7 @@ class QuickSwap:
         if paths != ((buy, p.amount), (p.amount, sell)):
             raise RpcError("Router price mismatch")
         unit = Decimal(10**p.base_decimals) / (p.amount * 10**p.quote_decimals)
-        q = Quote(number, head["hash"], stamp, stamp + self.validity, p.amount,
+        q = Quote(number, head["hash"], stamp, block_time + self.validity, p.amount,
                   buy, sell, buy * unit, sell * unit, base, quote)
         self._check(q)
         return q
@@ -181,7 +189,20 @@ class QuickSwap:
             raise ValueError("invalid side or sender")
         if type(bps) is not int or not 0 <= bps < 10000 or type(ttl) is not int or ttl <= 0:
             raise ValueError("invalid slippage or deadline")
-        q = self.quote()
+        return self._prepare(side, wallet, self.quote(), bps=bps, ttl=ttl,
+                             gas_multiplier=2, fee_cap=None, reserve=0)
+
+    def _prepare(self, side, wallet, q, *, bps, ttl, gas_multiplier, fee_cap, reserve):
+        """Use exactly the internally observed quote, not a second repricing."""
+        wallet = address(wallet)
+        if side not in ("BUY", "SELL") or int(wallet, 16) == 0:
+            raise ValueError("invalid side or sender")
+        if type(bps) is not int or not 0 <= bps < 10000 or type(ttl) is not int or ttl <= 0:
+            raise ValueError("invalid slippage or deadline")
+        if (type(gas_multiplier) is not int or not 1 <= gas_multiplier <= 10
+                or type(reserve) is not int or not 0 <= reserve < 2**256
+                or (fee_cap is not None and (type(fee_cap) is not int or not 0 < fee_cap < 2**256))):
+            raise ValueError("invalid native fee limits")
         block = hex(q.block)
         deadline = q.timestamp + ttl
         if side == "BUY":
@@ -208,7 +229,7 @@ class QuickSwap:
         tip = quantity(self.rpc("eth_gasPrice")) - base
         if tip <= 0 or base <= 0:
             raise RpcError("no usable type-2 fee estimate")
-        cap = 2 * base + tip
+        cap = gas_multiplier * base + tip
         if cap >= 2**256 or nonce >= 2**64 - 1 or deadline >= 2**256:
             raise RpcError("transaction parameter out of range")
         data = calldata(method, q.amount, limit, path, wallet, deadline)
@@ -219,8 +240,12 @@ class QuickSwap:
         gas = quantity(self.rpc("eth_estimateGas", call, block))
         if not minimum_gas(data, q.block) <= gas <= quantity(head.get("gasLimit")) < 2**64:
             raise RpcError("impossible gas estimate or block limit")
-        if quantity(self.rpc("eth_getBalance", wallet, block)) < gas * cap:
-            raise RpcError("insufficient POL")
+        maximum = gas * cap
+        if fee_cap is not None and maximum > fee_cap:
+            raise RpcError("POL transaction fee exceeds cap")
+        native = quantity(self.rpc("eth_getBalance", wallet, block))
+        if not maximum + reserve <= native < 2**256:
+            raise RpcError("insufficient or invalid POL after network fee and reserve")
         self._check(q)
         if self.clock() >= deadline:
             raise RpcError("expired deadline")

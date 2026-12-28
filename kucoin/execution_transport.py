@@ -6,14 +6,17 @@ from time import monotonic, time
 from urllib.parse import urlencode
 
 from .client import number
-from .config import SYMBOLS
+from .config import SYMBOLS, EXECUTION_SYMBOLS
 from .transport import ClassicRest, Credentials, Unavailable
 
 
 class ClassicOrderPort:
-    def __init__(self, settings, credentials, authorize, *, clock=monotonic, wall=time, **transport):
+    def __init__(self, settings, credentials, authorize, *, clock=monotonic, wall=time, symbols=None, **transport):
         if not isinstance(credentials, Credentials) or credentials.version != "3":
             raise ValueError("verified Classic Spot v3 order credentials required")
+        self.symbols = frozenset(SYMBOLS if symbols is None else symbols)
+        if not self.symbols or not self.symbols <= EXECUTION_SYMBOLS:
+            raise ValueError("invalid explicit Classic order symbols")
         self.rest = ClassicRest(settings, credentials, clock=clock, wall=wall, **transport)
         self.authorize, self.clock, self.wall = authorize, clock, wall
 
@@ -40,7 +43,7 @@ class ClassicOrderPort:
 
     def submit(self, order):
         if (set(order) != {"clientOid", "symbol", "side", "type", "timeInForce", "price", "size"}
-                or order["symbol"] not in SYMBOLS or order["side"] not in ("buy", "sell")
+                or order["symbol"] not in self.symbols or order["side"] not in ("buy", "sell")
                 or order["type"] != "limit" or order["timeInForce"] != "FOK"
                 or len(self._identity(order["clientOid"])) > 40):
             raise Unavailable("only bounded Classic spot FOK is permitted")
@@ -49,13 +52,13 @@ class ClassicOrderPort:
         return self._request("POST", "/api/v1/hf/orders", self.clock() + self.rest.settings.timeout, order)
 
     def lookup(self, symbol, client_oid, timeout):
-        if symbol not in SYMBOLS:
+        if symbol not in self.symbols:
             raise Unavailable("unsupported Classic symbol")
         target = "/api/v1/hf/orders/client-order/" + self._identity(client_oid) + "?" + urlencode({"symbol": symbol})
         return self._request("GET", target, self.clock() + timeout)
 
     def fills(self, symbol, order_id, timeout):
-        if symbol not in SYMBOLS:
+        if symbol not in self.symbols:
             raise Unavailable("unsupported Classic symbol")
         order_id = self._identity(order_id)
         deadline = self.clock() + timeout

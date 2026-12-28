@@ -4,6 +4,7 @@ from pathlib import Path
 
 DEXES = {"NetSwap": "dex.netswap.cli"}
 DIAGNOSTICS = "worker_diagnostics"
+SHARED = "shared_operator"
 INSTALLED_MARKER = Path("/etc/metis-bot/installed")
 ACTIONS = {"1": "start", "2": "stop", "3": "restart", "4": "status"}
 
@@ -13,9 +14,13 @@ def diagnostics_menu():
     import_module(DIAGNOSTICS).menu()
 
 
+def shared_menu():
+    import_module(SHARED).menu()
+
+
 def menu():
     if INSTALLED_MARKER.is_file():
-        return import_module("owner_cli").menu(diagnostics=diagnostics_menu)
+        return import_module("owner_cli").menu(diagnostics=diagnostics_menu,shared=shared_menu)
     while True:
         entries = {str(i): item for i, item in enumerate(DEXES.items(), 5)}
         diagnostic_choice = str(5 + len(entries))

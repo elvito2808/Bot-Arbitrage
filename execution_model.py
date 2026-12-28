@@ -105,7 +105,7 @@ class Actual:
 
     @property
     def realized(self):
-        if self.valuation is None and any(asset == "METIS" and fee for asset, fee in self.fees):
+        if self.valuation is None and any(asset in {"METIS","POL"} and fee for asset, fee in self.fees):
             return None
         if self.extra_cost == 0:
             return self.cash

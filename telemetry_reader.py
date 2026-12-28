@@ -5,7 +5,7 @@ import hashlib
 import pwd
 import time
 import subprocess
-from control_protocol import UNITS, NETSWAP, STATES
+from control_protocol import UNITS, NETSWAP, QUICKSWAP, STATES
 from lifecycle_lock import LOCK_DIR
 from telemetry_schema import quote, health, event, observation, finite, integer, HEX32, HEX64, CHAIN_IDS, with_deviation
 from telemetry_writer import safe_read, atomic_text, FILE, MAX_EVENTS
@@ -30,6 +30,11 @@ def selection_revision(worker):
 
 
 def read_worker(worker,name):
+    from shared_control import selected
+    if worker==QUICKSWAP and selected():
+        account="metis-bot"
+        if name!=FILE:raise ValueError("Shared worker projection required")
+        return safe_read(Path("/var/lib")/account/"shared-quickswap"/name,pwd.getpwnam(account).pw_uid)
     account="metis-bot" if worker==NETSWAP else "bot-peer-"+worker
     return safe_read(Path("/var/lib")/account/name,pwd.getpwnam(account).pw_uid)
 
@@ -99,11 +104,12 @@ class Reader:
         s,available=selected(w)
         rows=[]; hs=[]; last=None; applied=None; price_state="unknown";permissions="unknown"
         try:
-            data=self.read(w,FILE if w==NETSWAP else "snapshot.json")
+            managed=w==NETSWAP or w==QUICKSWAP and state["mode"] in ("Normal","Dry-Run")
+            data=self.read(w,FILE if managed else "snapshot.json")
             if current(state,data,w,now,self.identity(w)):
                 applied=data["configuration_version"]
                 if not HEX64.fullmatch(applied):raise ValueError()
-                if w==NETSWAP:
+                if managed:
                     if not isinstance(data["quotes"],list) or len(data["quotes"])>8 or not isinstance(data["health"],list) or len(data["health"])>3:raise ValueError()
                     candidates=[quote(q) for q in data["quotes"]]
                     hs=[aged(health(h),now) for h in data["health"]]
@@ -130,7 +136,9 @@ class Reader:
             p=validate_probe(self.probe_read(w),w,s)
             if p["completed_at"]<=now:probe=p|{"health":[aged(h,now) for h in p["health"]]}
         except Exception:pass
-        for venue in (("RPC","KuCoin","Telegram") if w==NETSWAP else ("RPC",)):
+        venues=(("RPC","KuCoin","Telegram") if w==NETSWAP else ("RPC","KuCoin") if
+                w==QUICKSWAP and state["mode"] in ("Normal","Dry-Run") else ("RPC",))
+        for venue in venues:
             if not any(h["venue"]==venue for h in hs):
                 hs.append(observation(venue,"unknown",now,reason="unknown"))
         # Detect a lifecycle/config race during file read before yielding any prices.
@@ -159,7 +167,7 @@ class Reader:
 
     def mutate(self,w,m):
         try:
-            with self.broker.locks(LOCK_DIR/(w+".lock")):
+            with (self.broker._lifecycle(w) if callable(getattr(type(self.broker),"_lifecycle",None)) else self.broker.locks(LOCK_DIR/(w+".lock"))):
                 if m["action"]=="connection_probe":
                     s=slot(w);now=self.broker.clock()
                     try:old=validate_probe(self.probe_read(w),w,s)
@@ -175,7 +183,7 @@ class Reader:
                 if s is None or m["slot"]=="backup" and not available:return {"result":"denied"}
                 from settings_store import netswap_guard,durable_write
                 from connection_config import DIRECTORY
-                with netswap_guard(state["mode"]) if w==NETSWAP else nullcontext():
+                with netswap_guard(state["mode"]) if w==NETSWAP or w==QUICKSWAP and state["mode"] in ("Normal","Dry-Run") else nullcontext():
                     durable_write(DIRECTORY/f"{w}.rpc-slot.json",{"slot":m["slot"]},mode=0o644)
                 return {"result":"success" if slot(w)==m["slot"] else "unverified"}
         except BlockingIOError:return {"result":"busy"}

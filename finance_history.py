@@ -16,7 +16,7 @@ import time
 
 from control_protocol import unique_object, packet
 from finance_schema import (MODES, ROUTES, STATES, TERMINAL, TRADE_PAGE, MAX_SUMMARY_ROWS, ASSETS,
-                            market, money, trade, summary, fee_rows, FEE_ASSETS)
+                            market, money, trade, summary, fee_rows, FEE_ASSETS, MAX_ASSETS)
 from telemetry_schema import finite, integer, BLOCK_HASH, HEX32
 
 STATE=Path("/var/lib/metis-bot")
@@ -103,13 +103,14 @@ def paper_row(r):
     if utc_day(ts)!=r["day"]:raise ValueError()
     if not isinstance(d["legs"],list) or len(d["legs"])!=2:raise ValueError()
     legs=[]
+    dex="QuickSwap" if route=="USDC.e" else "NetSwap"
     for a in d["legs"]:
         venue=a["venue"];gross=Decimal(money(a["gross"]));leg_side=a["side"]
-        expected=side if venue=="NetSwap" else ("sell" if side=="buy" else "buy")
-        if leg_side!=expected or a["stable"]!=(route if venue=="NetSwap" else "USDT"):raise ValueError()
+        expected=side if venue==dex else ("sell" if side=="buy" else "buy")
+        if leg_side!=expected or a["stable"]!=(route if venue==dex else "USDT"):raise ValueError()
         legs.append(dict(venue=venue,operation="paper_fill",status="hypothetical",identity=None,order_id=None,
                          net=amount,cash=money(-gross if leg_side=="buy" else gross),price=price(gross,Decimal(amount)),fee=fees(a["costs"])))
-    if {a["venue"] for a in legs}!={"NetSwap","KuCoin"}:raise ValueError()
+    if {a["venue"] for a in legs}!={dex,"KuCoin"}:raise ValueError()
     identity="dry-"+hashlib.sha256(f"{d['time']}\n{r['observation']}".encode()).hexdigest()
     return trade(dict(id=identity,mode="Dry-Run",route=route,side=side,state="COMPLETE",started_at=ts,settled_at=ts,
                       amount=amount,pnl=money(r["pnl"]),actions=legs,balance_reset=d.get("balance_reset") is not None),"Dry-Run")
@@ -130,9 +131,9 @@ def normal_row(db,r):
             item.update(status=data["status"],net=money(data["net"]),cash=money(data["cash"]),fee=fees(data["fees"]))
             net,cash=Decimal(item["net"]),Decimal(item["cash"])
             # Direct managed swap cash is signed stable principal, pool fee embedded.
-            if v=="NetSwap" and data.get("cash_valuation") is not None:
+            if v in ("NetSwap","QuickSwap") and data.get("cash_valuation") is not None:
                 item["cash"]=None
-            if v=="NetSwap" and data.get("cash_valuation") is None and operation=="swap" and item["status"] in ("success","partial") and (cash<0 if side=="buy" else cash>0):
+            if v in ("NetSwap","QuickSwap") and data.get("cash_valuation") is None and operation=="swap" and item["status"] in ("success","partial") and (cash<0 if side=="buy" else cash>0):
                 item["price"]=price(abs(cash),net)
             if v=="KuCoin":
                 # Actual.venue_id is the reconciled order identifier, not a wallet/UID.
@@ -150,8 +151,13 @@ def normal_row(db,r):
                 if item["order_id"] is not None and item["order_id"]!=order["order_id"]:raise ValueError()
                 item["order_id"]=order["order_id"]
         actions.append(item)
-    return trade(dict(id=identity,mode="Normal",route=route,side=side,state=r["state"],started_at=r["started_at"],
-                      settled_at=r["settled_at"],amount=amount,pnl=None if r["realized"] is None else money(r["realized"]),actions=actions,balance_reset=None),"Normal")
+    record=dict(id=identity,mode="Normal",route=route,side=side,state=r["state"],started_at=r["started_at"],
+                settled_at=r["settled_at"],amount=amount,pnl=None if r["realized"] is None else money(r["realized"]),actions=actions,balance_reset=None)
+    if r["disposition"] is not None:
+        disposition=json_value(r["disposition"])
+        if isinstance(disposition,dict) and disposition.get("pnl_quality")=="owner-estimated":
+            record["estimated_pnl"]=money(disposition["estimated_pnl"])
+    return trade(record,"Normal")
 
 
 class History:
@@ -178,13 +184,13 @@ class History:
             row=db.execute("SELECT balances FROM paper_inventory WHERE id=1").fetchone()
             if row is None:raise ValueError()
             data=json_value(row[0]);out=[]
-            if set(data)!=set(ASSETS):raise ValueError()
+            if set(data) not in ({"NetSwap","KuCoin"},set(ASSETS)):raise ValueError()
             from telemetry_schema import number
             for venue,assets in data.items():
                 if not isinstance(assets,dict) or not set(assets)<=set(ASSETS[venue]):raise ValueError()
                 for asset,value in assets.items():
                     out.append(dict(venue=venue,asset=asset,available=number(money(value)),held=None,protected=None,reserve_low=None))
-            if not 1<=len(out)<=6:raise ValueError()
+            if not 1<=len(out)<=MAX_ASSETS:raise ValueError()
             return out
 
     @staticmethod
@@ -203,7 +209,7 @@ class History:
             conditions=[];params=[]
             if route!="all":
                 if route=="m.USDT":conditions.append("t.worker IN (?,?)");params.extend(("METIS","METIS/m.USDT"))
-                else:conditions.append("t.worker=?");params.append("METIS/m.USDC")
+                else:conditions.append("t.worker=?");params.append("ORBS/USDC.e" if route=="USDC.e" else "METIS/m.USDC")
             if before is not None:conditions.append("t.rowid<?");params.append(before)
             if mode=="Dry-Run":
                 if state not in ("all","COMPLETE"):conditions.append("0")
@@ -214,7 +220,8 @@ class History:
                 if state!="all":conditions.append("t.state=?");params.append(state)
                 if since:conditions.append(f"date({start},'unixepoch')>=?");params.append(since)
                 if until:conditions.append(f"date({start},'unixepoch')<=?");params.append(until)
-                columns=f"t.rowid AS cursor,t.id,t.worker,t.side,t.policy,t.state,t.realized,{start} AS started_at,{settled} AS settled_at"
+                disposition="t.disposition" if any(r["name"]=="disposition" for r in db.execute("PRAGMA table_info(arb_trades)")) else "NULL"
+                columns=f"t.rowid AS cursor,t.id,t.worker,t.side,t.policy,t.state,t.realized,{start} AS started_at,{settled} AS settled_at,{disposition} AS disposition"
             sql=f"SELECT {columns} FROM {table_name}{join}"+(" WHERE "+" AND ".join(conditions) if conditions else "")+" ORDER BY t.rowid DESC LIMIT ?"
             rows=db.execute(sql,(*params,TRADE_PAGE+1)).fetchall()
             records=[paper_row(r) if mode=="Dry-Run" else normal_row(db,r) for r in rows[:TRADE_PAGE]]

@@ -13,6 +13,7 @@ from dex.netswap import cli
 from execution_journal import service_ownership
 import metis_telegram as telegram
 from paper_trading import read_balances, paper_summary
+from shared_control import selected as shared_selected, stopped_history, journal_binding, dry_preflight, normal_preflight, verify_peer_stopped, approval_fingerprint
 from service_setup import (BOT, STATE, TELEGRAM, SetupError, account, check_recovery, running,
                            save, verify_exchange, verify_rpc)
 
@@ -125,6 +126,7 @@ def require_stopped():
 def disarm():
     running(STATE, False)
     (BOT/"approved-mode").unlink(missing_ok=True)
+    (BOT/"shared-approved.json").unlink(missing_ok=True)
 
 
 def select_mode():
@@ -148,7 +150,11 @@ def select_mode():
 
 def commit_stopped_mode(previous, target):
     """Caller has verified stopped state and holds operator/service ownership."""
-    cli.check_transition(previous)
+    if shared_selected():
+        stopped_history(STATE)
+        if journal_binding(STATE)[0] is None:cli.check_transition(previous)
+    else:
+        cli.check_transition(previous)
     disarm()
     cli.edit(cli.CONFIG, "mode", target, mode_change=True)
 
@@ -157,8 +163,29 @@ def prepare_dry_run():
     """Shared offline preflight; caller holds operator and service ownership."""
     if cli.config(cli.CONFIG)[0].mode != "Dry-Run":
         raise SetupError("Select Dry-Run from the local CLI.")
-    cli.check_transition("Dry-Run")
-    read_balances(BOT/"balances.json")
+    if shared_selected():
+        try:
+            verify_peer_stopped()
+            dry_preflight(BOT,STATE)
+            if journal_binding(STATE)[0] is None:cli.check_transition("Dry-Run")
+        except Exception:raise SetupError("Shared Dry-Run requires stopped peer, reconciled history and explicit paper balances.") from None
+    else:
+        cli.check_transition("Dry-Run")
+        read_balances(BOT/"balances.json")
+
+
+def approve(mode):
+    if shared_selected():
+        if mode=="Normal":
+            # Local root-only operation under stopped service ownership.
+            # Bind identity, not secret material, to the existing start marker.
+            from eth_account import Account
+            wallet,uid,_,_=account(json.loads((BOT/"credentials/profile").read_text()))
+            polygon=Account.from_key((BOT/"credentials/polygon-key").read_text().strip()).address.lower()
+            identity={"account":uid,"metis_wallet":wallet.lower(),"polygon_wallet":polygon}
+            save(BOT/"shared-normal-identity.json",json.dumps(identity),group=cli.CONFIG.stat().st_gid)
+        save(BOT/"shared-approved.json",json.dumps(approval_fingerprint(BOT,mode)),group=cli.CONFIG.stat().st_gid)
+    save(BOT/"approved-mode",mode,group=cli.CONFIG.stat().st_gid)
 
 
 def action(command):
@@ -186,16 +213,21 @@ def action(command):
                 return
             mode = cli.config(cli.CONFIG)[0].mode
             if mode == "Normal":
-                verify_rpc()
-                collect(BOT/"credentials/profile", trading_profile, check_trading)
+                if shared_selected():
+                    try:normal_preflight(BOT,STATE)
+                    except Exception:raise SetupError("Shared Normal not ready. Use Shared QuickSwap settings and the protected local journals.") from None
+                else:
+                    verify_rpc()
+                    collect(BOT/"credentials/profile", trading_profile, check_trading)
             else:
                 prepare_dry_run()
             companion()
-            save(BOT/"approved-mode", mode, group=cli.CONFIG.stat().st_gid)
+            approve(mode)
         print(telegram.control("start_bot", request=REQUEST))
 
 
 def credentials():
+    if shared_selected():raise SetupError("Use Shared QuickSwap settings for the common account and Polygon key.")
     with cli.operator_lock():
         require_stopped()
         with service_ownership(STATE):
@@ -208,6 +240,9 @@ def credentials():
 
 
 def balances():
+    if shared_selected():
+        print("Use Shared QuickSwap settings → Shared balances/history. Stored paper balances are not real funds.")
+        return
     path = BOT/"balances.json"
     if cli.config(cli.CONFIG)[0].mode == "Normal":
         from main_bot import _market, _metis_worker
@@ -249,11 +284,11 @@ def balances():
             candidate.unlink(missing_ok=True)
 
 
-def menu(*, diagnostics=None):
+def menu(*, diagnostics=None, shared=None):
     """Metis operator controls; the application entrypoint may supply diagnostics."""
     if os.geteuid():
         raise SystemExit("Use sudo metis-bot.")
-    extra = "11. Read-only DEX diagnostics\n" if diagnostics is not None else ""
+    extra = ("11. Read-only DEX diagnostics\n" if diagnostics is not None else "")+("12. Shared QuickSwap settings\n" if shared is not None else "")
     while True:
         try:
             choice = input("\nBOT-ARBITRAGE\n1. Select Mode\n2. Start\n3. Stop\n4. Restart\n5. Status\n"
@@ -281,6 +316,8 @@ def menu(*, diagnostics=None):
                 credentials()
             elif choice == "11" and diagnostics is not None:
                 diagnostics()
+            elif choice == "12" and shared is not None:
+                shared()
         except EOFError:
             return
         except KeyboardInterrupt:

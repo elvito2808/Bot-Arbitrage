@@ -105,6 +105,14 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(client.operate(PEER,"start",REVISION)["result"],"unverified")
             self.assertEqual(exchange.call_count,2)
 
+    def test_quickswap_managed_controls_dry_run_only(self):
+        worker="polygon_quickswap_v2"
+        row=status(worker)|{"mode":"Dry-Run","reason":"shared_service"}
+        self.assertEqual(validate_status(row,worker),row)
+        with self.assertRaises(ValueError):validate_status(row|{"mode":"Normal"},worker)
+        with self.assertRaises(ValueError):validate_status(row|{"actions":["enable_boot"]},worker)
+        self.assertEqual(validate_status(row|{"mode":"Normal","actions":["select_dry_run"]},worker)["actions"],["select_dry_run"])
+
     def test_reject_bad_response_and_normal_start(self):
         row=status("metis_netswap") | {"mode":"Normal"}
         with self.assertRaises(ValueError):

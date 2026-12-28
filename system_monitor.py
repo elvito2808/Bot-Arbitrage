@@ -113,6 +113,7 @@ def snapshot(*,clock=time.time,runner=run,host_read=host,read=None):
         except Exception:pass
     sync=nullable(lambda:runner("/usr/bin/timedatectl","show","--property=NTPSynchronized","--value").strip())
     return dict(result="success",at=clock(),host_at=host_at,host=h,disks={"root":disk("/"),"bot_state":disk("/var/lib/metis-bot")},
-               services=rows,databases={"paper":journal(Path("/var/lib/metis-bot/paper.sqlite3")),"normal":journal(Path("/var/lib/metis-bot/kucoin.sqlite3"))},
+               services=rows,databases={"paper":journal(Path("/var/lib/metis-bot/paper.sqlite3")),"normal":journal(Path("/var/lib/metis-bot/kucoin.sqlite3")),
+                          "quickswap":journal(Path("/var/lib/metis-bot/quickswap.sqlite3"))},
                clock_sync=True if sync=="yes" else False if sync=="no" else None,
                errors=sorted(errors,key=lambda e:e["at"],reverse=True)[:20],log_sources=coverage)

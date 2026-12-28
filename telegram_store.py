@@ -148,20 +148,41 @@ class Store:
         if mode == "Normal":
             self.put("pending", e if profit == "Pending" and e.get("changes") else None)
 
+    def shared_trade(self,e):
+        """Use journal/ledger-derived PnL; never infer ORBS or POL prices from balances."""
+        import re
+        from finance_schema import market, signed, STATES
+        if not isinstance(e["identity"],str) or not re.fullmatch(r"[a-f0-9]{32}",e["identity"]) or e["status"] not in STATES:
+            raise ValueError("Invalid shared trade")
+        market(e["pair"])
+        pnl="Unknown" if e["pnl"] is None else signed(e["pnl"])
+        if e["mode"]=="Normal" and e["status"]!="COMPLETE" and pnl!="Unknown":
+            raise ValueError("Unverified realized PnL")
+        key=e["identity"]+"-"+e["status"]
+        if self.get(e["mode"]+"last_id")==key:return
+        body=f'{e["mode"]} {e["pair"]} {e["status"]} — {"hypothetical" if e["mode"]=="Dry-Run" else "recorded realized"} PnL USDT: {pnl}'
+        self.put(e["mode"]+"last_id",key)
+        self.put(e["mode"]+"last_trade",body)
+        self.put(e["mode"]+"profit","Last trade USDT "+pnl)
+        self.log("trade_logs",body)
+        self.alert("trade","INFO" if e["status"]=="COMPLETE" else "WARNING",e["mode"],0,body,e["at"],key)
+
     def ingest(self, e):
         kind, mode, at = e["kind"], e["mode"], e["at"]
         if mode != self.get("mode"):
             self.put("mode", mode)
         prefix = timestamp(at) + " " + mode + " "
         if kind == "health":
-            if e["venue"] in ("Metis", "KuCoin") and e["result"] in ("Read succeeded", "Read failed", "Disconnected"):
+            if e["venue"] in ("Metis", "KuCoin","QuickSwap") and e["result"] in ("Read succeeded", "Read failed", "Disconnected"):
                 key = mode + " health " + e["venue"]
                 if self.get(key, {}).get("at", 0) <= at:
                     self.put(key, dict(at=at, result=e["result"], invocation=e["invocation"]))
         elif kind == "balance":
             values = e["values"]
+            shared_assets=("KUCOIN/ORBS","QUICKSWAP/ORBS","QUICKSWAP/USDC.E","QUICKSWAP/POL")
             self.put(mode+"balance", timestamp(at) + "\n" + "\n".join(
-                f"{name}={values.get(asset, 'Unknown')}" for name, asset in zip(FIELDS, ASSETS)))
+                [f"{name}={values.get(asset, 'Unknown')}" for name, asset in zip(FIELDS, ASSETS)]+
+                [f"{asset}={values[asset]}" for asset in shared_assets if asset in values]))
             if mode == "Normal":
                 pending = self.get("pending")
                 if pending and at >= pending["at"]:
@@ -180,6 +201,8 @@ class Store:
             if 0 <= at-stamp <= 60 and all(k in frame for k in ASSETS):
                 anchor = {other: frame[other]}
             self.put("anchor", [e["identity"], anchor])
+        elif kind == "shared_trade":
+            self.shared_trade(e)
         elif kind == "trade":
             if mode == "Normal" and e.get("before"):
                 identity, anchor = self.get("anchor", [None, {}])

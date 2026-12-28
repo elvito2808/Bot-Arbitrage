@@ -129,10 +129,31 @@ def sandbox(command,cwd):
           "--working-directory="+str(cwd),"--",*map(str,command)]
     subprocess.run(args,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=930,env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
 
+def require_history_compatible(candidate, state):
+    """Refuse a code-only downgrade that would reset integrated history."""
+    from shared_control import paper_bound, journal_binding, SHARED_HISTORY_VERSION
+    import ast
+    if not (paper_bound(state) or journal_binding(state)[0] is not None):
+        return
+    try:
+        # Inspect the sealed candidate; never import/execute its code here.
+        for part in ("bot","web"):
+            tree=ast.parse((candidate/part/"shared_control.py").read_text())
+            markers=[n.value for n in tree.body if isinstance(n,ast.Assign)
+                     and any(isinstance(t,ast.Name) and t.id=="SHARED_HISTORY_VERSION" for t in n.targets)]
+            if (len(markers)!=1 or not isinstance(markers[0],ast.Constant)
+                    or type(markers[0].value) is not int or markers[0].value!=SHARED_HISTORY_VERSION):
+                raise ValueError("Incompatible history")
+    except (OSError,SyntaxError,ValueError):
+        raise PermissionError("Integrated history requires a compatible reviewed release; code-only downgrade denied") from None
+
+
 class Releases:
-    def __init__(self,root=ROOT,owner=0,clock=time.time,runner=sandbox,guard=installed_guard,layout=None):
+    def __init__(self,root=ROOT,owner=0,clock=time.time,runner=sandbox,guard=installed_guard,layout=None,
+                 state=Path("/var/lib/metis-bot")):
         self.root,self.owner,self.clock,self.runner,self.guard=root,owner,clock,runner,guard
         self.layout=layout or self.installed_layout
+        self.state=state
     def slot(self,v):
         if not sha(v):raise ValueError()
         checked(self.root,self.owner);checked(self.root/"versions",self.owner)
@@ -171,6 +192,7 @@ class Releases:
         with self.guard():
             # Recheck after guard, then always create verified backup before code-only switch.
             if self.active()!=expected or v==expected or fingerprint(p,self.owner)!=record["fingerprint"]:raise PermissionError("Release changed")
+            require_history_compatible(p,self.state)
             saved=backup()
             if not saved["verified"]:raise PermissionError("Verified backup required")
             link=self.root/(".current-"+uuid4().hex)

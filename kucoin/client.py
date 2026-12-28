@@ -13,7 +13,7 @@ import websocket
 from arbitrage import BalanceSnapshot, MarketQuote
 from network_read import ReadRequests, RpcError, read_budget
 
-from .config import SYMBOLS, TOPIC, Settings
+from .config import SYMBOLS, TOPIC, Settings, public_symbol
 from .transport import ClassicRest, Unavailable, connect_ws
 
 
@@ -43,7 +43,7 @@ class Symbol:
 
     @classmethod
     def parse(cls, name, data):
-        if (name not in SYMBOLS or not isinstance(data, dict) or data.get("symbol") != name
+        if (not public_symbol(name) or not isinstance(data, dict) or data.get("symbol") != name
                 or data.get("baseCurrency") != name.split("-")[0] or data.get("quoteCurrency") != "USDT"
                 or data.get("enableTrading") is not True):
             raise Unavailable("symbol trading metadata unavailable")
@@ -232,12 +232,14 @@ class KuCoin:
         self._feed_lock = Lock()
         self._ws_connect = ReadRequests()
 
-    def symbol(self, name):
+    def symbol(self, name, *, refresh=False):
         with self._lock:
-            if name in self._symbols:
+            if not refresh and name in self._symbols:
                 return self._symbols[name]
         result = Symbol.parse(name, self.rest.request("symbol", name))
         with self._lock:
+            if refresh:
+                self._symbols[name] = result
             return self._symbols.setdefault(name, result)
 
     def taker_rate(self, symbol, side):
@@ -264,7 +266,7 @@ class KuCoin:
         return cached[1]
 
     def _accept(self, symbol, data, source, epoch):
-        if symbol not in SYMBOLS or not isinstance(data, dict) or data.get("symbol", symbol) != symbol:
+        if not public_symbol(symbol) or not isinstance(data, dict) or data.get("symbol", symbol) != symbol:
             raise Unavailable("unexpected KuCoin symbol")
         stamp = data.get("timestamp" if source == "WS" else "time")
         if type(stamp) is not int or "changes" in data or stamp <= 0:
@@ -312,12 +314,12 @@ class KuCoin:
         with self._lock:
             return self._books.get(symbol) is book and self.clock() < book.expires
 
-    def snapshot(self, symbol):
-        if symbol not in SYMBOLS:
+    def snapshot(self, symbol, *, refresh=False):
+        if not public_symbol(symbol):
             raise Unavailable("unknown KuCoin symbol")
         with self._lock:
             book = self._books.get(symbol)
-            if book is not None and self.clock() < book.expires:
+            if not refresh and book is not None and self.clock() < book.expires:
                 return book
             epoch = self._epoch
         return self._accept(symbol, self.rest.request("depth", symbol), "REST", epoch)
@@ -390,7 +392,7 @@ class KuCoin:
         return quote
 
     def run(self, stop, logger=None, *, symbols=None):
-        if symbols is not None and (not symbols or set(symbols) - SYMBOLS.keys()):
+        if symbols is not None and (not symbols or not all(public_symbol(symbol) for symbol in symbols)):
             raise ValueError("unsupported KuCoin subscription symbols")
         if not self._feed_lock.acquire(blocking=False):
             raise RuntimeError("KuCoin public feed already running")

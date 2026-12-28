@@ -11,7 +11,7 @@ type Result={result:string;config:View|null;version:Values|null};
 type Requester=<T>(path:string,init?:RequestInit)=>Promise<T>;
 type Confirmation={action:"save"|"restore"|"backup";values?:Values;version?:string};
 const scopes=[
-  ["general","General defaults","Read-only workers"],
+  ["general","General defaults","Shared settings"],
   ["metis_netswap","NetSwap","Metis"],
   ["cronos_mmfinance_v2","MMFinance","Cronos"],
   ["polygon_quickswap_v2","QuickSwap","Polygon"],
@@ -114,8 +114,10 @@ export function Configuration({request,csrf,expire}:{request:Requester;csrf:stri
     <div className="config-body">
       <section className="surface config-section">
         <div className="config-header"><div><h2>{scopes.find(s=>s[0]===scope)?.[1]} configuration</h2>
-          <p className="muted">{scope==="general"?"Shared defaults for three read-only workers. NetSwap execution policy is configured independently.":"Saved operational settings. No order or service start is sent by this panel."}</p></div>
+          <p className="muted">{scope==="general"?"Shared KuCoin price validity, execution group selection, and inherited peer timing. Save while services are safely stopped.":"Saved operational settings. No order or service start is sent by this panel."}</p></div>
           <button className="secondary" disabled={disabled} onClick={()=>{if(!dirty||window.confirm("Discard unsaved changes?")){setNotice("");setReload(n=>n+1);}}}>Reload</button></div>
+        {scope==="general"&&draft.shared_execution===true&&<p className="notice">NetSwap and QuickSwap share one service and KuCoin account. Group lifecycle controls affect both; route switches remain independent. Normal remains outside the Dry-Run trial and requires explicit local approval, protected credentials and operational safety checks.</p>}
+        {scope==="polygon_quickswap_v2"&&<p className="muted">Shared execution uses fixed ORBS/USDC.e (10,000 ORBS). Configure minimum profit, POL fee cap and protected POL reserve before starting. The owner-fixed network expense in profit calculations is 0.004471 USDT per attempted swap.</p>}
         {notice&&<p role="status" className="notice">{notice}</p>}
         {error&&<p role="alert" className="error">{error}</p>}
         {loading&&!view&&<p className="muted">Loading configuration…</p>}

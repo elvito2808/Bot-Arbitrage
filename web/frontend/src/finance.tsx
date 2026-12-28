@@ -3,14 +3,14 @@ import {useEffect,useState,useRef} from "react";
 type Mode="Dry-Run"|"Normal";
 type Requester=<T>(path:string,init?:RequestInit)=>Promise<T>;
 type Props={request:Requester;expire:()=>void};
-type Row={venue:"NetSwap"|"KuCoin";asset:string;available:string;held:string|null;protected:string|null;reserve_low:boolean|null};
+type Row={venue:"NetSwap"|"QuickSwap"|"KuCoin";asset:string;available:string;held:string|null;protected:string|null;reserve_low:boolean|null};
 type Frame={id:string;mode:Mode;at:number;expires_at:number;rows:Row[]};
 type Opp={route:string;side:string;at:number;expires_at:number;amount:string;threshold:string;estimate:string|null;decision:string;funding:string;
  dex_price:string|null;cex_price:string|null;buy_total:string|null;sell_total:string|null;dex_cost:string|null;cex_cost:string|null;dex_floor:string|null;cex_floor:string|null;gross_spread:string|null};
 type Finance={mode:Mode|null;state:string;server_time:number;observed:boolean;opportunities:Opp[];balance:Frame|null};
 type History={mode:Mode;available:boolean;frames:Frame[];page:number;more:boolean;stored_inventory:Row[]|null};
 type Leg={venue:string;operation:string;status:string;identity:string|null;order_id:string|null;net:string|null;cash:string|null;price:string|null;fee:{asset:string;amount:string}[]};
-type Trade={id:string;mode:Mode;route:string;side:string;state:string;started_at:number|null;settled_at:number|null;amount:string;pnl:string|null;actions:Leg[];balance_reset:boolean|null};
+type Trade={id:string;mode:Mode;route:string;side:string;state:string;started_at:number|null;settled_at:number|null;amount:string;pnl:string|null;estimated_pnl?:string;actions:Leg[];balance_reset:boolean|null};
 type Page={mode:Mode;records:Trade[];next:number|null};
 type Summary={mode:Mode;day:string;summary:{count:number;complete:number;active:number;pnl_known:number;pnl_unknown:number;pnl:string|null;daily_count:number;daily_pnl_known:number;daily_pnl_unknown:number;daily_pnl:string|null;undated:number}};
 type Health={venue:string;status:string;at:number};
@@ -23,7 +23,9 @@ const format=(v:string|null|undefined)=>v??"—";
 const time=(v:number|null|undefined)=>v==null?"—":new Date(v*1000).toLocaleString();
 const age=(v:number,t:number)=>Math.max(0,Math.floor(t-v));
 const status=(e:unknown)=>typeof e==="object"&&e!==null&&"status" in e?e.status:0;
-const direction=(o:{side:string})=>o.side==="buy"?"BUY NetSwap → SELL KuCoin":"BUY KuCoin → SELL NetSwap";
+const dexName=(route:string)=>route==="USDC.e"?"QuickSwap":"NetSwap";
+const baseSymbol=(route:string)=>route==="USDC.e"?"ORBS":"METIS";
+const direction=(o:{side:string;route:string})=>o.side==="buy"?"BUY "+dexName(o.route)+" → SELL KuCoin":"BUY KuCoin → SELL "+dexName(o.route);
 const value=(n:string|null|undefined)=>n==null?"—":n+" USDT";
 function Pane({title,children}:{title:string;children:React.ReactNode}){return <section className="surface"><h2>{title}</h2>{children}</section>}
 function ModePicker({mode,change}:{mode:Mode;change:(m:Mode)=>void}){return <div className="finance-tabs" role="group" aria-label="Execution mode">{modes.map(m=><button key={m} type="button" className={m===mode?"primary":"secondary"} aria-pressed={m===mode} onClick={()=>change(m)}>{m}</button>)}</div>}
@@ -60,16 +62,16 @@ export function Opportunities(props:Props){
  const {data,opportunities,now,failed,refresh}=useCurrent(props);
  const [route,setRoute]=useState("all"),[side,setSide]=useState("all");
  const rows=opportunities.filter(r=>(route==="all"||r.route===route)&&(side==="all"||r.side===side));
- return <div className="grid gap-4"><div className="notice">NetSwap is the only worker with an integrated CEX decision engine. The other three workers are DEX-only read-only services. Estimates are the engine’s existing USDT-denominated assumptions, not independent token valuations or execution promises.</div>
+ return <div className="grid gap-4"><div className="notice">NetSwap and QuickSwap can evaluate arbitrage independently against the common KuCoin cache in shared mode. MMFinance and Ubeswap remain read-only. Estimates use the configured USDT-denominated policy; they are not execution promises.</div>
  <Pane title="Current evaluations"><div className="live-heading"><span className="muted">{data?.mode??"Mode unknown"} · {failed?"Disconnected; reconnecting":data?.state??"Awaiting observation"}</span><button className="secondary" onClick={refresh}>Refresh</button></div>
- <div className="live-filter"><label>Route<select value={route} onChange={e=>setRoute(e.target.value)}><option value="all">All routes</option><option>m.USDT</option><option>m.USDC</option></select></label>
- <label>Direction<select value={side} onChange={e=>setSide(e.target.value)}><option value="all">Both directions</option><option value="buy">Buy NetSwap</option><option value="sell">Sell NetSwap</option></select></label></div>
+ <div className="live-filter"><label>Route<select value={route} onChange={e=>setRoute(e.target.value)}><option value="all">All routes</option><option>m.USDT</option><option>m.USDC</option><option value="USDC.e">ORBS/USDC.e</option></select></label>
+ <label>Direction<select value={side} onChange={e=>setSide(e.target.value)}><option value="all">Both directions</option><option value="buy">Buy DEX</option><option value="sell">Sell DEX</option></select></label></div>
  {!rows.length&&<p className="empty-table">No current evaluated opportunity. Quotes may be unavailable, expired, disabled or awaiting a cycle.</p>}
  <div className="finance-opps">{rows.map(o=><article className="quote-card" key={o.route+o.side}>
- <div className="live-heading"><h3>METIS/{o.route}</h3><span className={"live-state "+(["candidate","admitted","filled_dry_run"].includes(o.decision)?"success":o.decision==="below_threshold"?"stale":"failed")}>{decisions[o.decision]}</span></div>
- <p>{direction(o)} · {o.amount} METIS</p>
+ <div className="live-heading"><h3>{baseSymbol(o.route)}/{o.route}</h3><span className={"live-state "+(["candidate","admitted","filled_dry_run"].includes(o.decision)?"success":o.decision==="below_threshold"?"stale":"failed")}>{decisions[o.decision]}</span></div>
+ <p>{direction(o)} · {o.amount} {baseSymbol(o.route)}</p>
  <div className="live-prices"><div><small>Engine estimated result</small><strong>{value(o.estimate)}</strong></div><div><small>Profit threshold</small><strong>{value(o.threshold)}</strong></div></div>
- <dl className="details"><dt>NetSwap price ({o.route}/METIS)</dt><dd>{format(o.dex_price)}</dd><dt>KuCoin price (USDT/METIS)</dt><dd>{format(o.cex_price)}</dd>
+ <dl className="details"><dt>{dexName(o.route)} price ({o.route}/{baseSymbol(o.route)})</dt><dd>{format(o.dex_price)}</dd><dt>KuCoin price (USDT/{baseSymbol(o.route)})</dt><dd>{format(o.cex_price)}</dd>
  <dt>Funding</dt><dd>{o.funding}</dd><dt>Gross buy / sell (venue token units)</dt><dd>{format(o.buy_total)} / {format(o.sell_total)}</dd>
  <dt>Gross spread (engine 1:1 estimate)</dt><dd>{format(o.gross_spread)}</dd><dt>Reported incremental DEX / CEX costs</dt><dd>{format(o.dex_cost)} / {format(o.cex_cost)}</dd><dt>Normal DEX / CEX signed cash floors</dt><dd>{format(o.dex_floor)} / {format(o.cex_floor)}</dd>
  <dt>Observed</dt><dd>{time(o.at)} · {age(o.at,now)}s ago</dd><dt>Expires</dt><dd>{time(o.expires_at)}</dd></dl>
@@ -81,11 +83,11 @@ export function Balances(props:Props){
  const hist=usePoll<History>("/finance/balances?"+new URLSearchParams({mode,page:String(page)}),props.request,props.expire,15000);
  const historical=hist.sample?.data;
  const current=balance?.mode===mode?balance:null;
- return <div className="grid gap-4"><div className="notice">Separate paper inventory and observed real accounts. Values stay in their own asset units. No transfer, withdrawal or synthetic allocation; both NetSwap routes share the wallet.</div>
+ return <div className="grid gap-4"><div className="notice">Separate paper inventory and observed real accounts. Values stay in their own asset units. No transfer, withdrawal or synthetic allocation; NetSwap routes share their wallet and both trading workers share one KuCoin account.</div>
  <Pane title="Balance scope"><ModePicker mode={mode} change={m=>{setMode(m);setPage(0)}}/><p className="muted">Service mode: {data?.mode??"Unknown"} · {failed?"Disconnected; reconnecting":data?.state??"Unavailable"}</p></Pane>
  <Pane title={mode==="Dry-Run"?"Current paper inventory":"Current real balances"}><div className="live-heading"><span className="muted">{current?"Observed "+time(current.at)+" · valid until "+time(current.expires_at):"No matching current balance frame"}</span><button className="secondary" onClick={refresh}>Refresh</button></div>
  {current?<BalanceTable rows={current.rows}/>:<p className="empty-table">Current balances unavailable. Historical values below are not current funds.</p>}
- <p className="muted">Wallet and paper amounts do not claim exchange-style holds; the reserve is the largest enabled route’s configured METIS floor. Internal engine reservations are not reported as exchange holds.</p></Pane>
+ <p className="muted">Wallet and paper amounts do not claim exchange-style holds; the reserve is the configured native-token floors (METIS and POL). Internal engine reservations are not reported as exchange holds.</p></Pane>
  {mode==="Dry-Run"&&historical?.stored_inventory&&<Pane title="Persisted paper ledger (last stored)"><BalanceTable rows={historical.stored_inventory}/><p className="muted">Read from SQLite paper inventory. This storage has no recorded update timestamp; not a current observation.</p></Pane>}
  <Pane title="Balance observation history"><div className="worker-actions"><button className="secondary" disabled={page===0} onClick={()=>setPage(p=>p-1)}>Newer</button><button className="secondary" disabled={!historical?.more} onClick={()=>setPage(p=>p+1)}>Older</button><span>Page {page+1}</span></div>
  <p className="muted">Up to 24 samples per mode. Historical snapshots do not authorize any operation.</p>
@@ -98,15 +100,15 @@ function PnlCard({result,mode}:{result:Summary|null;mode:Mode}){
  <div className="live-prices"><div><small>Recorded P&L sum</small><strong>{value(s?.pnl)}</strong><small>{s?s.pnl_known+" valued · "+s.pnl_unknown+" unvalued terminal records":"Unavailable"}</small></div>
  <div><small>UTC day {result?.day??"—"}</small><strong>{value(s?.daily_pnl)}</strong><small>{s?s.daily_pnl_known+" valued · "+s.daily_pnl_unknown+" unvalued today":"Unavailable"}</small></div></div>
  <p className="muted">{s?s.count+" records · "+s.complete+" complete · "+s.active+" unresolved":"Journal unavailable"}{s&&s.undated>0?" · "+s.undated+" terminal records lack recorded dates":""}</p>
- <p className="muted">{mode==="Dry-Run"?"Sum of recorded engine estimates, not real account profit.":"Only recorded realized amounts are summed; missing values are excluded, not zero."}</p></div>;
+ <p className="muted">{mode==="Dry-Run"?"Sum of recorded engine estimates, not real account profit.":"Only recorded realized amounts are summed; owner estimates and missing values are excluded, not zero."}</p></div>;
 }
 function TradeTable({rows,compact=false}:{rows:Trade[];compact?:boolean}){
  return <div className="grid gap-2">{rows.map(t=><details key={t.id} className="finance-history trade-detail"><summary>
- <span><strong>METIS/{t.route}</strong><small>{direction(t)}</small></span><span>{t.mode}</span><span className={"live-state "+(t.state==="COMPLETE"?"success":t.state==="ACTIVE"?"stale":"failed")}>{t.mode==="Dry-Run"?"Hypothetical fill":t.state}</span><span className="finance-number">{value(t.pnl)}</span><small>{time(t.settled_at??t.started_at)}</small></summary>
- <dl className="details"><dt>Trade ID</dt><dd className="finance-number">{t.id}</dd><dt>Requested volume</dt><dd>{t.amount} METIS</dd><dt>Recorded start</dt><dd>{time(t.started_at)}</dd><dt>Recorded settlement</dt><dd>{time(t.settled_at)}</dd><dt>{t.mode==="Normal"?"Realized P&L":"Estimated paper P&L"}</dt><dd>{value(t.pnl)}</dd>{t.balance_reset&&<><dt>Paper balance reset</dt><dd>Recorded before hypothetical fill</dd></>}</dl>
+ <span><strong>{baseSymbol(t.route)}/{t.route}</strong><small>{direction(t)}</small></span><span>{t.mode}</span><span className={"live-state "+(t.state==="COMPLETE"?"success":t.state==="ACTIVE"?"stale":"failed")}>{t.mode==="Dry-Run"?"Hypothetical fill":t.state}</span><span className="finance-number">{value(t.pnl??t.estimated_pnl)}{t.estimated_pnl!==undefined&&<small>Estimated · fixed gas</small>}</span><small>{time(t.settled_at??t.started_at)}</small></summary>
+ <dl className="details"><dt>Trade ID</dt><dd className="finance-number">{t.id}</dd><dt>Requested volume</dt><dd>{t.amount} {baseSymbol(t.route)}</dd><dt>Recorded start</dt><dd>{time(t.started_at)}</dd><dt>Recorded settlement</dt><dd>{time(t.settled_at)}</dd><dt>{t.mode==="Normal"?"Realized P&L":"Estimated paper P&L"}</dt><dd>{value(t.pnl)}</dd>{t.estimated_pnl!==undefined&&<><dt>Owner estimate (fixed gas)</dt><dd>{value(t.estimated_pnl)}</dd></>}{t.balance_reset&&<><dt>Paper balance reset</dt><dd>Recorded before hypothetical fill</dd></>}</dl>
  {!t.actions.length&&<p className="muted">No durable action recorded.</p>}
  {t.actions.map((a,i)=><div className="quote-card" key={i}><div className="live-heading"><h3>{a.venue} · {a.operation}</h3><span className="live-state">{a.status}</span></div>
- <dl className="details"><dt>{a.status==="hypothetical"?"Hypothetical volume":"Observed net volume"}</dt><dd>{format(a.net)} METIS</dd><dt>{a.status==="hypothetical"?"Hypothetical gross cash":"Recorded signed cash"}</dt><dd>{format(a.cash)} {a.venue==="NetSwap"?t.route:"USDT"}</dd><dt>Observed price ({a.venue==="NetSwap"?t.route:"USDT"}/METIS)</dt><dd>{format(a.price)}</dd><dt>Fees (asset units)</dt><dd>{a.fee.map(f=>f.amount+" "+f.asset).join(" · ")||"Not recorded"}</dd><dt>{a.venue==="NetSwap"?"Transaction hash (durable intent)":"Client order ID"}</dt><dd className="finance-number">{format(a.identity)}</dd>{a.venue==="KuCoin"&&<><dt>Exchange order ID</dt><dd className="finance-number">{format(a.order_id)}</dd></>}</dl></div>)}
+ <dl className="details"><dt>{a.status==="hypothetical"?"Hypothetical volume":"Observed net volume"}</dt><dd>{format(a.net)} {baseSymbol(t.route)}</dd><dt>{a.status==="hypothetical"?"Hypothetical gross cash":"Recorded signed cash"}</dt><dd>{format(a.cash)} {a.venue!=="KuCoin"?t.route:"USDT"}</dd><dt>Observed price ({a.venue!=="KuCoin"?t.route:"USDT"}/{baseSymbol(t.route)})</dt><dd>{format(a.price)}</dd><dt>Fees (asset units)</dt><dd>{a.fee.map(f=>f.amount+" "+f.asset).join(" · ")||"Not recorded"}</dd><dt>{a.venue!=="KuCoin"?"Transaction hash (durable intent)":"Client order ID"}</dt><dd className="finance-number">{format(a.identity)}</dd>{a.venue==="KuCoin"&&<><dt>Exchange order ID</dt><dd className="finance-number">{format(a.order_id)}</dd></>}</dl></div>)}
  </details>)}{!rows.length&&<p className="empty-table">{compact?"No recent records":"No matching recorded trades"}</p>}</div>;
 }
 function csvCell(value:unknown){
@@ -114,8 +116,8 @@ function csvCell(value:unknown){
  return '"'+s.replaceAll('"','""')+'"';
 }
 function exportCSV(rows:Trade[],mode:Mode){
- const csv=["id,mode,route,direction,state,started_utc,settled_utc,volume_metis,pnl_usdt,balance_reset,actions_json",
- ...rows.map(t=>[t.id,t.mode,t.route,t.side,t.state,t.started_at===null?"":new Date(t.started_at*1000).toISOString(),t.settled_at===null?"":new Date(t.settled_at*1000).toISOString(),t.amount,t.pnl,t.balance_reset,JSON.stringify(t.actions)].map(csvCell).join(","))].join("\r\n");
+ const csv=["id,mode,route,direction,state,started_utc,settled_utc,base_asset,volume_base,pnl_usdt,estimated_pnl_usdt,balance_reset,actions_json",
+ ...rows.map(t=>[t.id,t.mode,t.route,t.side,t.state,t.started_at===null?"":new Date(t.started_at*1000).toISOString(),t.settled_at===null?"":new Date(t.settled_at*1000).toISOString(),baseSymbol(t.route),t.amount,t.pnl,t.estimated_pnl,t.balance_reset,JSON.stringify(t.actions)].map(csvCell).join(","))].join("\r\n");
  const url=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8"}));
  const a=document.createElement("a");a.href=url;a.download=mode==="Normal"?"normal-trades.csv":"dry-run-trades.csv";a.click();window.setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
@@ -145,7 +147,7 @@ export function Trades(props:Props){
  }
  return <div className="grid gap-4"><div className="notice">Records come directly from separate paper and Normal journals. Legacy Normal records may not have timestamps. Unresolved actions are shown as such, not guessed successful. Costs and P&L use recorded token/engine units.</div>
  <PnlCard result={totals.sample?.data??null} mode={mode}/><Pane title="Trade journal"><ModePicker mode={mode} change={m=>{setMode(m);changed()}}/>
- <div className="live-filter"><label>Route<select value={route} onChange={e=>{setRoute(e.target.value);changed()}}><option value="all">All routes</option><option>m.USDT</option><option>m.USDC</option></select></label>
+ <div className="live-filter"><label>Route<select value={route} onChange={e=>{setRoute(e.target.value);changed()}}><option value="all">All routes</option><option>m.USDT</option><option>m.USDC</option><option value="USDC.e">ORBS/USDC.e</option></select></label>
  <label>Status<select value={state} onChange={e=>{setState(e.target.value);changed()}}><option value="all">All statuses</option>{states.map(s=><option key={s}>{s}</option>)}</select></label>
  <label>From (UTC)<input type="date" value={since} onChange={e=>{setSince(e.target.value);changed()}}/></label><label>To (UTC)<input type="date" value={until} onChange={e=>{setUntil(e.target.value);changed()}}/></label></div>
  <p className="muted">Date filters use recorded start date; undated legacy records appear only without dates. Select a record for action details.</p>

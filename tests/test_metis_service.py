@@ -45,6 +45,8 @@ class MissionTest(unittest.TestCase):
                          "KuCoin": {"METIS": "500", "USDT": "5000"}}
         self.path = self.root / "paper.sqlite3"
         self.ledger = PaperLedger(self.path, self.balances, new_session=True)
+        # Match the managed production UMask=0077 before history inspection.
+        self.path.chmod(0o600)
         self.worker = metis_service.MissionWorker(self.dex, WALLET, self.market, self.ledger,
                                                   Mock(), Mock())
         self.stop = Event()

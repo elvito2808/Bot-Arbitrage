@@ -90,6 +90,21 @@ class FinanceTests(unittest.TestCase):
         self.assertEqual(self.history.totals("Normal")["summary"]["pnl"],"-0.125")
         self.assertEqual(self.history.totals("Normal")["summary"]["undated"],1)
         self.assertEqual(len(self.history.page("Normal","all","all",None,DAY,DAY)["records"]),1)
+    def test_owner_estimation_separate_from_realized_totals(self):
+        with sqlite3.connect(self.root/"kucoin.sqlite3") as db:
+            db.execute("ALTER TABLE arb_trades ADD COLUMN disposition TEXT")
+            db.execute("INSERT INTO arb_trades VALUES(?,?,?,?,?,?,?,?)",("f"*32,"ORBS/USDC.e","sell",
+                       '{"amount":"10000"}','{}',"COMPLETE",None,
+                       '{"pnl_quality":"owner-estimated","estimated_pnl":"0.213529"}'))
+        rows=self.history.page("Normal","USDC.e","all",None,None,None)["records"]
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["estimated_pnl"],"0.213529")
+        self.assertIsNone(rows[0]["pnl"])
+        self.assertEqual(self.history.totals("Normal")["summary"]["pnl"],"-0.125")
+        from finance_schema import trade
+        with self.assertRaises(ValueError):trade(rows[0]|{"route":"m.USDT"},"Normal")
+        with self.assertRaises(ValueError):trade(rows[0]|{"pnl":"0.213529"},"Normal")
+
     def test_untrusted_files_fail_closed(self):
         p=self.root/"paper.sqlite3";p.chmod(0o644)
         with self.assertRaises(PermissionError):self.history.inventory()

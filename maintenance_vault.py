@@ -97,6 +97,12 @@ class Vault:
             if read_public(manifest,self.owner)!=expected:raise ValueError("Nonstandard journal paths")
             for k in expected:
                 if not stat.S_ISREG((self.root/expected[k].lstrip("/")).lstat().st_mode):raise ValueError()
+            general=self.root/"etc/bot-dashboard-workers/general.json"
+            if general.exists():
+                from shared_control import selected,journal_binding
+                if selected(general,owner=self.owner) and journal_binding(self.root/"var/lib/metis-bot")[0] is not None:
+                    polygon=self.root/"var/lib/metis-bot/quickswap.sqlite3"
+                    if not stat.S_ISREG(polygon.lstat().st_mode):raise ValueError("Missing shared Polygon journal")
             for rel in ROOTS:
                 source=self.root/rel
                 try:s=source.lstat()

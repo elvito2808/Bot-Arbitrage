@@ -137,7 +137,7 @@ def paper(inventory):
 
 def real(values):
     return {f"{key.venue}/{key.asset}": str(value) for key, value in values.items()
-            if key.asset in ("METIS", "USDT", "M.USDC", "M.USDT")}
+            if key.asset in ("METIS", "USDT", "M.USDC", "M.USDT", "ORBS", "USDC.E", "POL", "KCS")}
 
 
 def fill_price(trade, actions, actuals, valuation):

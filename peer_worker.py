@@ -199,6 +199,9 @@ def main():
         signal.signal(sig, lambda *_: stop.set())
     try:
         from peer_configuration import runtime
+        from shared_control import selected
+        if options.worker=="polygon_quickswap_v2" and selected():
+            raise ValueError("QuickSwap belongs to the shared service")
         settings = runtime(options.worker)
         LOG.setLevel(settings["log_level"])
         run(options.worker, options.state, stop, interval=settings["interval"],

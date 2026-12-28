@@ -35,6 +35,13 @@ class FinanceAPI(unittest.TestCase):
         self.control.finance.return_value=dict(result="success",mode="Normal",records=[],next=None)
         self.assertEqual(self.client.get(url).status_code,200)
         self.control.finance.assert_called_with(dict(action="trade_history",mode="Normal",route="all",state="all",before=None,since=None,until=None))
+    def test_quickswap_history_route_filter(self):
+        self.signin()
+        self.control.finance.return_value=dict(result="success",mode="Normal",records=[],next=None)
+        r=self.client.get("/api/v1/finance/trades?mode=Normal&route=USDC.e")
+        self.assertEqual(r.status_code,200)
+        self.control.finance.assert_called_once_with(dict(action="trade_history",mode="Normal",route="USDC.e",state="all",before=None,since=None,until=None))
+
     def test_reject_stale_and_leaked_data(self):
         self.signin()
         self.control.finance.return_value=dict(result="success",mode="Normal",state="active",server_time=1800000000,observed=True,opportunities=[],balance=dict(id="a"*32,mode="Dry-Run",at=1799999990,expires_at=1800000001,rows=[dict(venue="NetSwap",asset="METIS",available="1",held=None,protected=None,reserve_low=None)]))

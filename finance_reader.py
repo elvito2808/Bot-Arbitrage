@@ -4,7 +4,7 @@ from control_protocol import NETSWAP, packet
 from telemetry_reader import read_worker, current
 from telemetry_writer import FILE
 from telemetry_schema import integer
-from finance_schema import MODES, ROUTES, STATES, MAX_BALANCE_HISTORY, BALANCE_PAGE, balance_frame, opportunity
+from finance_schema import MODES, ROUTES, STATES, MAX_BALANCE_HISTORY, BALANCE_PAGE, balance_frame, opportunity, MAX_OPPORTUNITIES, MAX_ASSETS
 from finance_history import History
 
 OPS=("finance_live","balance_history","trade_history","trade_summary")
@@ -31,7 +31,7 @@ class FinanceReader:
             if current(before,data,NETSWAP,stamp,self.identity(NETSWAP)) and before["mode"] in MODES:
                 observed=True
                 raw=data["opportunities"]
-                if not isinstance(raw,list) or len(raw)>4:raise ValueError()
+                if not isinstance(raw,list) or len(raw)>MAX_OPPORTUNITIES:raise ValueError()
                 opportunities=[opportunity(x) for x in raw]
                 if data["balance"] is not None:
                     balance=balance_frame(data["balance"])

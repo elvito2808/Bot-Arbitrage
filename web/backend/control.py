@@ -3,7 +3,7 @@ import re
 import socket
 import struct
 
-from control_protocol import (ACTIONS, NETSWAP, REASONS, RESULTS, SOCKET_PATH,
+from control_protocol import (ACTIONS, NETSWAP, QUICKSWAP, REASONS, RESULTS, SOCKET_PATH,
                               STATES, UNITS, packet, receive, unknown)
 
 
@@ -20,7 +20,7 @@ def validate_status(data, worker):
         raise ValueError("Invalid status")
     if data["mode"] not in (None,"Normal","Dry-Run","Read-only"):
         raise ValueError("Invalid mode")
-    if worker != NETSWAP and data["mode"] not in (None,"Read-only"):
+    if worker not in (NETSWAP,QUICKSWAP) and data["mode"] not in (None,"Read-only"):
         raise ValueError("Invalid peer mode")
     if data["reboot_intent"] is not None and type(data["reboot_intent"]) is not bool:
         raise ValueError("Invalid reboot intent")
@@ -47,11 +47,12 @@ def validate_status(data, worker):
         raise ValueError("Unknown observation cannot be controlled")
     if data["state"]!="unknown" and data["observed_at"] is None:
         raise ValueError("Missing observation time")
-    if worker==NETSWAP and any(a in data["actions"] for a in ("enable_boot","disable_boot")):
+    managed=worker==NETSWAP or worker==QUICKSWAP and data["mode"] in ("Normal","Dry-Run")
+    if managed and any(a in data["actions"] for a in ("enable_boot","disable_boot")):
         raise ValueError("Invalid NetSwap action")
-    if worker!=NETSWAP and "select_dry_run" in data["actions"]:
+    if not managed and "select_dry_run" in data["actions"]:
         raise ValueError("Invalid peer action")
-    if worker==NETSWAP and data["mode"]!="Dry-Run" and any(a in data["actions"] for a in ("start","restart")):
+    if managed and data["mode"]!="Dry-Run" and any(a in data["actions"] for a in ("start","restart")):
         raise ValueError("Invalid Normal control")
     return data
 
