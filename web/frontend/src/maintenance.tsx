@@ -1,3 +1,4 @@
+import {PANEL_REFRESH} from "./panel_schedule";
 import {useEffect,useRef,useState} from "react";
 type Operation="check"|"test"|"backup"|"recover"|"activate"|"rollback";
 type Job={id:string;action:Operation;target:string|null;at:number;state:string;updated_at:number};
@@ -20,7 +21,7 @@ export function Maintenance({request,csrf,expire}:Props){
  const [confirm,setConfirm]=useState<{operation:Operation|"cancel";target:string|null;revision:string}|null>(null);
  const lock=useRef(false);
  useEffect(()=>{let active=true;let timer:number|undefined;const abort=new AbortController();
-  const run=async()=>{try{const next=await request<Status>("/maintenance",{signal:abort.signal});if(active){setS(next);setFailed(false)}}catch(e){if(active){setS(null);setFailed(true);if(status(e)===401)expire()}}if(active)timer=window.setTimeout(run,5000)};
+  const run=async()=>{try{const next=await request<Status>("/maintenance",{signal:abort.signal});if(active){setS(next);setFailed(false)}}catch(e){if(active){setS(null);setFailed(true);if(status(e)===401)expire()}}if(active)timer=window.setTimeout(run,PANEL_REFRESH.updates)};
   void run();return()=>{active=false;abort.abort();window.clearTimeout(timer)};
  },[request,expire,refresh]);
  const c=s?.catalog,pending=c?.jobs.find(j=>j.state==="pending"||j.state==="running"),disabled=!s||!!pending||busy||!!confirm;

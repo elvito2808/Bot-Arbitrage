@@ -22,8 +22,8 @@ class Projection:
     def __init__(self,state,settings,quick,versions,manager,coordinator):
         self.settings,self.quick,self.manager,self.coordinator=settings,quick,manager,coordinator
         self.loggers={}
-        self.last_balance=None
-        self.next_balance=0
+        self.last_balance={}
+        self.next_balance={}
         self.last_opportunity={}
         self.versions=versions
         self.modes={NETSWAP:settings.mode,QUICKSWAP:settings.mode}
@@ -115,6 +115,10 @@ class Projection:
                 sell_revenue=atomic_text(q.sell,6),reserve_base=atomic_text(q.reserve_base,18),
                 reserve_quote=atomic_text(q.reserve_quote,6),fee_bps=30,block=q.block,block_hash=q.anchor,
                 observed_at=q.timestamp,expires_at=q.expires,latency_ms=None,router="matched")
+            from owner_pricing import QUICKSWAP_NETWORK_USDT
+            row=telemetry.final_prices(row,"quickswap_fixed_network",
+                     buy=Decimal(row["buy_cost"])+QUICKSWAP_NETWORK_USDT,
+                     sell=Decimal(row["sell_revenue"])-QUICKSWAP_NETWORK_USDT)
             sink.send("quote",quote(row))
             sink.send("health",observation("RPC","success",time(),chain_id=137,block=q.block,source="quote_cycle"))
             _event(sink,"quote",q.block)
@@ -169,6 +173,7 @@ class Projection:
                 buy_cost=str(frame.buy.gross),sell_revenue=str(frame.sell.gross),reserve_base=None,reserve_quote=None,
                 fee_bps=None,block=None,block_hash=None,observed_at=frame.received,expires_at=frame.expires,
                 latency_ms=None,router="not_applicable")
+            row=telemetry.final_prices(row,"kucoin_fee",buy=frame.buy.net_total,sell=frame.sell.net_total)
             sink.send("quote",quote(row))
 
     def _notice(self,name,side,amount,profit,threshold):
@@ -241,13 +246,15 @@ class Projection:
                 stable="m.USDT" if name=="METIS" else "m.USDC"
                 self.metis_report.add(self.loggers["METIS"][0],stable,record)
             elif record is not None and name=="ORBS/USDC.e":
-                from logging_utils import quickswap_cycle_log
+                from logging_utils import quickswap_cycle_log,CycleCapture
                 issue=None
                 if result=="SKIP" and stage=="kucoin_price":
                     issues=getattr(self,"market_issues",{})
                     issue=issues.get(("ORBS-USDT",None)) or issues.get(("ORBS-USDT",record["amount"]))
                     issue=issue or "no_current_valid_frame"
-                quickswap_cycle_log(logger,record,outcome,stage,market_issue=issue)
+                capture=CycleCapture(logger,lambda lines:_event(sink,"cycle_report",route=name,cycle=number,stage=stage,outcome=outcome,lines=lines))
+                quickswap_cycle_log(capture,record,outcome,stage,market_issue=issue)
+                capture.finish()
             else:logger.info("Cycle %s %s: %s (%s, %.0f ms)",number,name,outcome,stage,duration)
         if result in ("SKIP","DISABLED","ERROR"):
             finance.clear(market(name))
@@ -267,12 +274,18 @@ class Projection:
         _event(self.sink(trade["worker"]),"execution_ok" if state=="COMPLETE" else "execution_failed")
 
     def balance(self,workers):
-        # Observe only existing in-memory snapshots or the paper ledger;
-        # never perform extra provider queries from the publisher.
+        # Stored balance snapshots are per account mode, not dependent on
+        # NetSwap being enabled or on the NetSwap-selected mode. Never query
+        # a provider here. Real and paper data must never be merged.
+        for mode in ("Normal","Dry-Run"):
+            try:self._balance_for_mode(workers,mode)
+            except Exception:pass  # presentation cannot drain or stop the engine
+
+    def _balance_for_mode(self,workers,mode):
         now=monotonic()
         interval=min(self.settings.balance_interval,self.quick["qs_balance_interval"])
-        mode=self.modes[NETSWAP]
-        if self.coordinator and mode=="Normal":
+        if mode=="Normal":
+            if not self.coordinator:return
             c=self.coordinator
             if not c._gate.acquire(blocking=False):return
             try:values,stamps=dict(c.last_available),dict(c.observed_at)
@@ -281,8 +294,8 @@ class Projection:
                 return self.quick["qs_balance_interval"] if r.venue=="QUICKSWAP" else interval if r.venue=="KUCOIN" else self.settings.balance_interval
             values={r:v for r,v in values.items() if r in stamps and stamps[r]<=now<stamps[r]+ttl(r)}
             if not values:
-                if self.last_balance is not None:finance.clear_balance()
-                self.last_balance=None
+                if mode in self.last_balance and self.modes[NETSWAP]==mode:finance.clear_balance()
+                self.last_balance.pop(mode,None)
                 return
             observed=min(stamps[r] for r in values)
             expiry=min(stamps[r]+ttl(r) for r in values)
@@ -294,14 +307,14 @@ class Projection:
                     asset=next((x for x in ASSETS[venue] if x.upper()==r.asset),None)
                     if asset:data.setdefault(venue,{})[asset]=value
             signature=(values,{r:stamps[r] for r in values})
-            if signature==self.last_balance:return
+            if signature==self.last_balance.get(mode) and now<self.next_balance.get(mode,0):return
             ttl=expiry-now
         else:
             paper=next((w for w in workers if hasattr(w,"ledger")),None)
             if paper is None:return
             data=paper.ledger.inventory()
             signature=data
-            if signature==self.last_balance and now<self.next_balance:return
+            if signature==self.last_balance.get(mode) and now<self.next_balance.get(mode,0):return
             observed=now;ttl=interval
         rows=[]
         for venue,assets in data.items():
@@ -317,5 +330,5 @@ class Projection:
         row=balance_frame(dict(id=uuid4().hex,mode=mode,at=wall-(now-observed),
                                expires_at=wall+ttl,rows=rows))
         telemetry.send("balance",row)
-        self.last_balance=signature;self.next_balance=now+interval
-        notify.emit("balance",values=notify.paper(data))
+        self.last_balance[mode]=signature;self.next_balance[mode]=now+min(interval,1800)
+        if self.modes[NETSWAP]==mode:notify.emit("balance",values=notify.paper(data))

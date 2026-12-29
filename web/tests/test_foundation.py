@@ -123,10 +123,12 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(len(overview["workers"][0]["markets"]),2)
         self.assertEqual(self.client.get("/api/v1/workers/unknown").status_code,404)
 
-    def test_thirteen_routes_no_analytics(self):
+    def test_twelve_routes_no_analytics_or_opportunities(self):
         self.signin()
         result=self.client.get("/api/v1/panels").json()
-        self.assertEqual(len(result),13)
+        self.assertEqual(len(result),12)
+        self.assertNotIn("Opportunities",[p["label"] for p in result])
+        self.assertEqual(self.client.get("/opportunities").status_code,404)
         self.assertNotIn("Analytics", [p["label"] for p in result])
         for route,_ in PANELS:
             r=self.client.get("/"+route)

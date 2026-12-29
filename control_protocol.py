@@ -2,7 +2,7 @@
 import json
 
 SOCKET_PATH = "/run/bot-dashboard-control/control.sock"
-MAX_MESSAGE = 16384
+MAX_MESSAGE = 98304
 UNITS = {
     "metis_netswap": "metis-bot.service",
     "cronos_mmfinance_v2": "bot-peer@cronos_mmfinance_v2.service",

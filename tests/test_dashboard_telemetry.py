@@ -127,6 +127,29 @@ class ProjectionTests(unittest.TestCase):
         self.assertFalse(self.reader.logs(NET,0)["available"])
         self.assertNotIn("SECRET",str(self.reader.logs(NET,0)))
 
+    def test_latest_prices_still_available_after_stop(self):
+        self.data["last_quotes"]=[test_quote()]
+        self.broker.status.side_effect=lambda w:status(w)|{"state":"inactive"}
+        result=self.reader.live(NET)
+        self.assertEqual(result["quotes"],[])
+        self.assertEqual(result["last_quotes"],[with_deviation(test_quote())])
+
+    def test_latest_twenty_logs_and_allowlisted_cycle(self):
+        from logging_utils import CycleCapture
+        from telemetry_schema import event
+        emitted=[]
+        capture=CycleCapture(Mock(),emitted.append)
+        capture.info("Starting arbitrage check cycle")
+        capture.info("Quickswap Orbs_USDC.e prices: Sell=%s, Buy=%s","0.0054","0.0055")
+        capture.info("No Arbitrage")
+        capture.finish()
+        self.assertEqual(len(emitted),1)
+        self.assertEqual(emitted[0][-1],"No Arbitrage")
+        rows=[dict(id=f"{i:032x}",at=NOW-i,code="cycle_report",block=None,lines=emitted[0]) for i in range(50)]
+        self.data["events"]=rows
+        self.assertEqual(len(self.reader.logs(NET,0,20)["events"]),20)
+        with self.assertRaises(ValueError):event(rows[0]|{"lines":["Starting arbitrage check cycle","credential=secret"]})
+
     def test_rate_limit_and_fixed_probe(self):
         row=observation("RPC","success",NOW,chain_id=25,block=123,source="provider_probe")
         self.reader.probe_read=lambda w:dict(id=INV,worker=w,slot="primary",started_at=NOW-1,completed_at=NOW,health=[row])
@@ -194,6 +217,15 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(row["buy_price"],"0.04")
         self.assertEqual(row["buy_cost"],"2")
         self.assertIsNone(row["fee_bps"])
+
+    def test_final_cex_fee_projection_preserves_gross(self):
+        mark=time.monotonic();sink=Mock()
+        with patch("telemetry_writer._sink",sink):
+            cex_quote("buy",Decimal("50"),Mock(gross=Decimal("2"),net_total=Decimal("2.002"),expires=mark+5),Mock(received=mark,expires=mark+5))
+        row=sink.send.call_args.args[1]
+        self.assertEqual(row["buy_price"],"0.04")
+        self.assertEqual(row["final"]["buy_cost"],"2.002")
+        self.assertEqual(row["final"]["buy_price"],"0.04004")
 
 class ProbeTests(unittest.TestCase):
     def test_only_public_rpc_methods_and_chain_failure(self):

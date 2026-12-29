@@ -6,7 +6,7 @@ ORIGIN="http://127.0.0.1:8765"
 
 def fixture(state):
     sys.path.insert(0,str(Path.cwd()/"tests"))
-    from test_finance import populate,reader
+    from test_finance import populate,reader,frame
     from control_protocol import UNITS
     from web.backend.control import unavailable
     from web.backend.app import create_app
@@ -14,7 +14,9 @@ def fixture(state):
     from web.backend.settings import Settings
     import uvicorn
     root=Path(state);history=populate(root,time.time())
-    source,_,_=reader(history,time.time())
+    now=time.time();source,_,data=reader(history,now)
+    data["stored_balances"]={m:frame(m,now) for m in ("Normal","Dry-Run")}
+    data["balance_sampled_at"]={m:now for m in ("Normal","Dry-Run")}
     class Control:
         def statuses(self):return False,[unavailable(w) for w in UNITS]
         def finance(self,m):return source.dispatch(m)
@@ -41,11 +43,7 @@ def test():
                 page.goto(ORIGIN);page.get_by_label("Password").fill("local-finance-browser-password")
                 page.get_by_role("button",name="Sign in").click()
                 expect(page.get_by_text("-0.125 USDT",exact=True).first).to_be_visible(timeout=10000)
-                page.get_by_role("link",name="Opportunities").click()
-                expect(page.get_by_text("Candidate evaluated",exact=True)).to_be_visible()
-                expect(page.get_by_text("Below threshold",exact=True)).to_be_visible()
-                page.get_by_label("Direction").select_option("sell")
-                expect(page.get_by_text("Candidate evaluated",exact=True)).to_have_count(0)
+                expect(page.get_by_role("link",name="Opportunities")).to_have_count(0)
                 page.get_by_role("link",name="Balances").click()
                 expect(page.get_by_text("12.123456789012345678",exact=True).first).to_be_visible()
                 expect(page.get_by_text("Below reserve",exact=True).first).to_be_visible()
@@ -54,8 +52,7 @@ def test():
                 page.get_by_role("link",name="Trade History").click()
                 expect(page.get_by_text("Hypothetical fill",exact=True).first).to_be_visible()
                 page.get_by_role("button",name="Normal",exact=True).click()
-                expect(page.get_by_text("ACTIVE",exact=True).last).to_be_visible()
-                page.get_by_label("Status").select_option("COMPLETE")
+                expect(page.get_by_text("ACTIVE",exact=True)).to_have_count(0)
                 expect(page.locator("details.trade-detail")).to_have_count(1)
                 page.locator("details.trade-detail summary").click()
                 expect(page.get_by_text("order-1",exact=True)).to_be_visible()
@@ -67,7 +64,7 @@ def test():
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
                 assert not errors,errors
                 browser.close()
-            print("F05 browser PASS: dashboard, directions, balance mode separation, trade filters/detail, CSV and mobile")
+            print("F05 browser PASS: dashboard, no opportunities, stored balance mode separation, trade filters/detail, CSV and mobile")
         finally:
             server.terminate();server.wait(timeout=10)
             error=server.stderr.read().decode()

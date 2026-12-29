@@ -122,6 +122,50 @@ class FinanceTests(unittest.TestCase):
         d["configuration_version"]=CONFIG
         status=b.status.return_value;b.status.side_effect=[status,status|{"revision":"new"}]
         self.assertFalse(r.live()["observed"])
+    def test_latest_stored_balance_is_mode_scoped_even_when_stopped(self):
+        r,b,d=reader(self.history)
+        d["stored_balances"]={m:frame(m) for m in ("Normal","Dry-Run")}
+        d["balance_sampled_at"]={m:NOW for m in ("Normal","Dry-Run")}
+        b.clock.return_value=NOW+3600
+        b.status.side_effect=AssertionError("No service read needed")
+        for mode in ("Normal","Dry-Run"):
+            sample=r.dispatch(dict(action="latest_balance",mode=mode))
+            self.assertEqual(sample["frame"]["mode"],mode)
+            self.assertEqual(sample["sampled_at"],NOW)
+        d["stored_balances"]["Normal"]=frame("Dry-Run")
+        self.assertEqual(r.latest_balance("Normal")["result"],"unavailable")
+
+    def test_display_sampling_separate_and_thirty_minutes(self):
+        from telemetry_writer import Publisher, BALANCE_DISPLAY_INTERVAL
+        with tempfile.TemporaryDirectory() as d:
+            writer=Publisher(Path(d),NETSWAP)
+            try:
+                writer.q.join()
+                with patch("telemetry_writer.time.time",return_value=NOW):
+                    writer._apply("balance",frame("Dry-Run"))
+                    writer._apply("balance",frame("Normal"))
+                newer=frame("Dry-Run",NOW+1799)
+                newer["rows"][0]["available"]="13"
+                with patch("telemetry_writer.time.time",return_value=NOW+1799):
+                    writer._apply("balance",newer)
+                self.assertEqual(writer.data["stored_balances"]["Dry-Run"]["rows"][0]["available"],"12.123456789012345678")
+                self.assertFalse(writer._sample_balances(NOW+1799.5))
+                self.assertTrue(writer._sample_balances(NOW+BALANCE_DISPLAY_INTERVAL))
+                self.assertEqual(writer.data["stored_balances"]["Dry-Run"]["rows"][0]["available"],"13")
+                self.assertEqual(writer.data["balance_sampled_at"]["Normal"],NOW)
+                writer._apply("clear",None)
+                self.assertEqual(set(writer.data["stored_balances"]),{"Dry-Run","Normal"})
+            finally:writer.close()
+
+    def test_completed_profit_excludes_pending_and_aborted(self):
+        with sqlite3.connect(self.root/"kucoin.sqlite3") as db:
+            db.execute("UPDATE arb_trades SET realized='-5' WHERE state='ABORTED'")
+        summary=self.history.totals("Normal",completed_only=True)["summary"]
+        self.assertEqual(summary["complete"],1)
+        self.assertEqual(summary["count"],1)
+        self.assertEqual(summary["active"],0)
+        self.assertEqual(summary["pnl"],"-0.125")
+
     def test_capture_balances_without_account_or_queries(self):
         from collections import namedtuple
         resource=namedtuple("Resource","venue asset uid")("NETSWAP","METIS","DO_NOT_EXPOSE")

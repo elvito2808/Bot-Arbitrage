@@ -174,7 +174,19 @@ def kucoin_menu():
         elif choice=="4":
             def capability():
                 owner.require_stopped()
-                owner.select_mode()
+                from independent_worker_operator import TRIAL_DROPIN
+                from pathlib import Path
+                if Path(TRIAL_DROPIN).exists():raise SetupError("Dry-Run trial guard is installed; Normal cannot be armed here.")
+                if owner.select_mode()=="Normal":
+                    from execution_journal import service_ownership
+                    with owner.cli.operator_lock(),service_ownership(owner.STATE):
+                        owner.require_stopped()
+                        if owner.shared_selected():owner.normal_preflight(owner.BOT,owner.STATE)
+                        else:
+                            owner.verify_rpc()
+                            owner.collect(owner.BOT/"credentials/profile",owner.trading_profile,owner.check_trading)
+                        owner.approve("Normal")
+                    print("Normal capability approved. No Worker started. Start from CLI or web panel.")
             guarded(capability)
 
 

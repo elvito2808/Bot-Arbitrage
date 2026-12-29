@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory() as state:
             page.get_by_text("NetSwap",exact=True).first.wait_for()
             if os.environ.get("DASHBOARD_TEST_SCREENSHOTS"):
                 page.screenshot(path=str(Path(os.environ["DASHBOARD_TEST_SCREENSHOTS"])/"dashboard-desktop.png"))
-            for title in ["Workers","Configuration","Live Prices","Opportunities","Live Logs","Balances","Trade History","Connections","Notifications","System Monitor","Updates & Backup","Security"]:
+            for title in ["Workers","Configuration","Live Prices","Live Logs","Balances","Trade History","Connections","Notifications","System Monitor","Updates & Backup","Security"]:
                 page.get_by_role("link",name=title,exact=False).click()
                 page.locator("main h1").filter(has_text=title).wait_for()
             page.get_by_text("Authentication audit").wait_for()

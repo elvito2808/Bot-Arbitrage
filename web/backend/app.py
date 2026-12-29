@@ -370,11 +370,13 @@ def create_app(settings=None, *, clock=None, control=None):
         return live_response(dict(action="live_get",worker=worker))
 
     @app.get(API+"/logs/{worker}")
-    def live_logs(worker:str,request:Request,page:int=0):
+    def live_logs(worker:str,request:Request,page:int=0,limit:int=40):
         require_session(request)
         live_worker(worker)
-        if not 0<=page<=3:raise HTTPException(422,"Invalid history page")
-        return live_response(dict(action="live_logs",worker=worker,page=page))
+        if not 0<=page<=3 or limit not in (20,40) or limit==20 and page!=0:raise HTTPException(422,"Invalid history page")
+        message=dict(action="live_logs",worker=worker,page=page)
+        if limit==20:message["limit"]=20
+        return live_response(message)
 
     def connection_mutation(worker,request,action,values):
         require_csrf(request)
@@ -408,10 +410,15 @@ def create_app(settings=None, *, clock=None, control=None):
         if not 0<=page<=5:raise HTTPException(422,"Invalid history page")
         return finance_response(dict(action="balance_history",mode=mode,page=page))
 
-    @app.get(API+"/finance/summary")
-    def finance_summary(request:Request,mode:Literal["Dry-Run","Normal"]):
+    @app.get(API+"/finance/latest-balance")
+    def finance_latest_balance(request:Request,mode:Literal["Dry-Run","Normal"]):
         require_session(request)
-        return finance_response(dict(action="trade_summary",mode=mode))
+        return finance_response(dict(action="latest_balance",mode=mode))
+
+    @app.get(API+"/finance/summary")
+    def finance_summary(request:Request,mode:Literal["Dry-Run","Normal"],completed:bool=False):
+        require_session(request)
+        return finance_response(dict(action="completed_trade_summary" if completed else "trade_summary",mode=mode))
 
     @app.get(API+"/finance/trades")
     def finance_trades(request:Request,mode:Literal["Dry-Run","Normal"],

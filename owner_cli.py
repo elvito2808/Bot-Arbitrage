@@ -136,7 +136,7 @@ def select_mode():
     with cli.operator_lock():
         previous = cli.config(cli.CONFIG)[0].mode
         if previous == target:
-            return
+            return target
         if cli.service_state() == "active":
             if input("Safely stop before changing mode? [y/N] ").lower() != "y":
                 return
@@ -146,6 +146,7 @@ def select_mode():
         with service_ownership(STATE):
             commit_stopped_mode(previous, target)
         print(target, "selected. Explicit Start required.")
+        return target
 
 
 def commit_stopped_mode(previous, target):

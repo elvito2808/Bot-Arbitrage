@@ -1,4 +1,5 @@
 import {useEffect,useRef,useState} from "react";
+import {PANEL_REFRESH} from "./panel_schedule";
 type Requester=<T>(path:string,init?:RequestInit)=>Promise<T>;
 type Props={request:Requester;expire:()=>void;csrf:string};
 const categories=["trade","opportunity","service","error","recovery"] as const;
@@ -16,20 +17,17 @@ const words=(s:string)=>s.replaceAll("_"," ");
 const bytes=(v:number|null|undefined)=>{if(v==null)return "—";const units=["B","KiB","MiB","GiB","TiB","PiB"];let i=0;while(v>=1024&&i<units.length-1){v/=1024;i++}return v.toFixed(i===0?0:2)+" "+units[i]};
 const duration=(v:number|null|undefined)=>v==null?"—":Math.floor(v/86400)+"d "+Math.floor(v%86400/3600)+"h "+Math.floor(v%3600/60)+"m";
 function Pane({title,children}:{title:string;children:React.ReactNode}){return <section className="surface"><h2>{title}</h2>{children}</section>}
-function usePoll<T>(path:string,request:Requester,expire:()=>void,delay:number){
- const [sample,setSample]=useState<T|null>(null),[failed,setFailed]=useState(false),[version,setVersion]=useState(0),[tick,setTick]=useState(Date.now());
- const received=useRef(0);
- useEffect(()=>{const t=window.setInterval(()=>setTick(Date.now()),1000);return()=>window.clearInterval(t)},[]);
+function usePoll<T>(path:string,request:Requester,expire:()=>void,delay:number|null){
+ const [sample,setSample]=useState<T|null>(null),[failed,setFailed]=useState(false),[version,setVersion]=useState(0);
  useEffect(()=>{let active=true;let timer:number|undefined;const abort=new AbortController();
-  const run=async()=>{const start=Date.now();try{const data=await request<T>(path,{signal:abort.signal});if(active){received.current=start;setSample(data);setFailed(false)}}catch(e){if(active){setSample(null);setFailed(true);if(statusCode(e)===401)expire()}}if(active)timer=window.setTimeout(run,delay)};
+  const run=async()=>{try{const data=await request<T>(path,{signal:abort.signal});if(active){setSample(data);setFailed(false)}}catch(e){if(active){setSample(null);setFailed(true);if(statusCode(e)===401)expire()}}if(active&&delay!==null)timer=window.setTimeout(run,delay)};
   void run();return()=>{active=false;abort.abort();window.clearTimeout(timer)};
  },[path,request,expire,delay,version]);
- const stale=sample!==null&&tick-received.current>Math.max(15000,delay*6);
- return {sample:stale?null:sample,failed:failed||stale,refresh:()=>setVersion(x=>x+1)};
+ return {sample,failed,refresh:()=>setVersion(x=>x+1)};
 }
 function State({value}:{value:string}){return <span className={"live-state "+(["active","sent","success","applied"].includes(value)?"success":["failed","unverified","dropped","expired","unknown"].includes(value)?"failed":"stale")}>{words(value)}</span>}
 export function Notifications({request,expire,csrf}:Props){
- const {sample:s,failed,refresh}=usePoll<Notification>("/notifications",request,expire,3000);
+ const {sample:s,failed,refresh}=usePoll<Notification>("/notifications",request,expire,null);
  const [draft,setDraft]=useState<Policy|null>(null),[base,setBase]=useState<string|null>(null);
  const [busy,setBusy]=useState(false),[confirm,setConfirm]=useState<"save"|"test"|null>(null),[message,setMessage]=useState(""),[level,setLevel]=useState("all"),[category,setCategory]=useState("all"),[delivery,setDelivery]=useState("all");
  const running=useRef(false);
@@ -53,7 +51,7 @@ export function Notifications({request,expire,csrf}:Props){
  <div className="notice">Telegram sends only to the existing private owner. Bot token, user ID and chat ID remain in the protected server setup (CLI). No credential or custom message is accepted here.</div>
  <Pane title="Telegram companion"><div className="live-heading"><State value={s?.state??"unknown"}/><button className="secondary" onClick={refresh}>Refresh</button></div>
  <div className="metrics"><div className="metric"><span>Queue</span><strong>{s?.queued??"—"}</strong><small>Includes command replies</small></div><div className="metric"><span>Preferences</span><strong>{s?.applied===s?.revision&&s?.applied?"Applied":"—"}</strong><small>{s?.applied&&s.applied!==s.revision?"Saved version not yet acknowledged":"Companion observation"}</small></div></div>
- <p className="muted">{failed?"Disconnected; reconnecting":"Observed "+formatTime(s?.observed_at)}</p>
+ <p className="muted">{failed?"Observation unavailable; use Refresh":"Observed "+formatTime(s?.observed_at)}</p>
  <button className="primary" disabled={!s?.can_test||busy||!!confirm} onClick={()=>setConfirm("test")}>Send test notification</button>
  <p className="muted">{s?.cooldown?Math.ceil(s.cooldown)+" seconds until another request":s?.can_test?"One fixed test message, at most one attempt.":"Test unavailable until companion observation is current."}</p>
  {s?.last_test&&<p>Last test requested {formatTime(s.last_test.at)} · {s.history.find(x=>x.id===s.last_test?.id)?.delivery??"awaiting companion evidence"}</p>}
@@ -75,10 +73,10 @@ function Gauge({label,percent,detail}:{label:string;percent:number|null;detail:s
  return <div className="metric"><span>{label}</span><strong>{percent==null?"—":percent.toFixed(1)+"%"}</strong>{percent!==null&&<progress className="ops-progress" aria-label={label+" usage"} value={percent} max={100}/>}<small>{detail}</small></div>
 }
 export function SystemMonitor({request,expire}:Props){
- const {sample:s,failed,refresh}=usePoll<Snapshot>("/system",request,expire,10000);
+ const {sample:s,failed,refresh}=usePoll<Snapshot>("/system",request,expire,PANEL_REFRESH.system);
  const mem=s?.host.memory,d=s?.disks.root,storage=s?.disks.bot_state,n=s?.host.network;
  const used=(total:number,available:number)=>total>0?100*(total-available)/total:null;
- return <div className="grid gap-4"><Pane title="Host resources"><div className="live-heading"><span className="muted">{failed?"Disconnected; reconnecting":"Host sample "+formatTime(s?.host_at)}</span><button className="secondary" onClick={refresh}>Refresh</button></div>
+ return <div className="grid gap-4"><Pane title="Host resources"><div className="live-heading"><span className="muted">{failed?"Observation unavailable; use Refresh":"Host sample "+formatTime(s?.host_at)}</span><button className="secondary" onClick={refresh}>Refresh</button></div>
  <div className="metrics"><Gauge label="CPU" percent={s?.host.cpu_percent??null} detail="Aggregate measured utilization"/><Gauge label="RAM" percent={mem?used(mem.total,mem.available):null} detail={mem?bytes(mem.available)+" available / "+bytes(mem.total):"Unavailable"}/><Gauge label="Root disk" percent={d?used(d.total,d.free):null} detail={d?bytes(d.available)+" available": "Unavailable"}/><Gauge label="Bot state disk" percent={storage?used(storage.total,storage.free):null} detail={storage?bytes(storage.available)+" available":"Unavailable"}/></div>
  <dl className="details"><dt>Load (1 / 5 / 15 min)</dt><dd>{s?.host.load?.join(" / ")??"—"}</dd><dt>Host uptime</dt><dd>{duration(s?.host.uptime)}</dd><dt>Swap</dt><dd>{mem?bytes(mem.swap_total-mem.swap_free)+" / "+bytes(mem.swap_total):"—"}</dd><dt>Network receive / transmit</dt><dd>{n?bytes(n.rx_per_second)+"/s / "+bytes(n.tx_per_second)+"/s":"—"}</dd><dt>Network counters (non-loopback)</dt><dd>{n?bytes(n.rx_bytes)+" received / "+bytes(n.tx_bytes)+" sent":"—"}</dd><dt>Network sample interval</dt><dd>{n?n.interval+" s":"—"}</dd><dt>Server time synchronization</dt><dd>{s?.clock_sync===true?"Synchronized":s?.clock_sync===false?"Not synchronized":"Unknown"}</dd><dt>Current page transport</dt><dd>{window.location.protocol==="https:"&&window.isSecureContext?"HTTPS · secure context":"Local HTTP / not HTTPS"}</dd></dl>
  <p className="muted">Read-only host samples; no external network probes. Transport reflects this browser session, not a certificate-expiry check.</p></Pane>

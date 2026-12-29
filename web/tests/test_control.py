@@ -60,6 +60,14 @@ class ControlTests(unittest.TestCase):
         self.assertIn((f"worker.{PEER}.start","success"),events)
         self.assertNotIn(csrf,str(audit))
 
+    def test_normal_lifecycle_uses_same_authenticated_session(self):
+        csrf=self.signin()
+        for worker in ("metis_netswap","polygon_quickswap_v2"):
+            self.manager.operate.return_value={"result":"success","worker":dict(status(worker),mode="Normal",state="active")}
+            for action in ("start","restart"):
+                self.assertEqual(self.action(csrf,body={"action":action,"expected":REVISION},worker=worker).status_code,200)
+                self.manager.operate.assert_called_with(worker,action,REVISION)
+
     def test_invalid_operation_and_unit_are_denied_before_broker(self):
         csrf=self.signin()
         self.assertEqual(self.action(csrf,worker="sshd.service").status_code,404)
@@ -105,18 +113,20 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(client.operate(PEER,"start",REVISION)["result"],"unverified")
             self.assertEqual(exchange.call_count,2)
 
-    def test_quickswap_managed_controls_dry_run_only(self):
+    def test_quickswap_managed_controls_both_modes(self):
         worker="polygon_quickswap_v2"
         row=status(worker)|{"mode":"Dry-Run","reason":"shared_service"}
         self.assertEqual(validate_status(row,worker),row)
-        with self.assertRaises(ValueError):validate_status(row|{"mode":"Normal"},worker)
+        self.assertEqual(validate_status(row|{"mode":"Normal"},worker)["mode"],"Normal")
+        with self.assertRaises(ValueError):validate_status(row|{"mode":"Invalid"},worker)
         with self.assertRaises(ValueError):validate_status(row|{"actions":["enable_boot"]},worker)
         self.assertEqual(validate_status(row|{"mode":"Normal","actions":["select_dry_run"]},worker)["actions"],["select_dry_run"])
 
-    def test_reject_bad_response_and_normal_start(self):
+    def test_reject_bad_response_allow_normal_start(self):
         row=status("metis_netswap") | {"mode":"Normal"}
+        self.assertEqual(validate_status(row,"metis_netswap"),row)
         with self.assertRaises(ValueError):
-            validate_status(row,"metis_netswap")
+            validate_status(row|{"mode":"Invalid"},"metis_netswap")
         client=UnixControl()
         with patch.object(client,"_exchange",return_value={"workers":[status(PEER)]}):
             self.assertFalse(client.statuses()[0])

@@ -52,8 +52,8 @@ def validate_status(data, worker):
         raise ValueError("Invalid NetSwap action")
     if not managed and "select_dry_run" in data["actions"]:
         raise ValueError("Invalid peer action")
-    if managed and data["mode"]!="Dry-Run" and any(a in data["actions"] for a in ("start","restart")):
-        raise ValueError("Invalid Normal control")
+    if managed and data["mode"] not in ("Dry-Run","Normal") and any(a in data["actions"] for a in ("start","restart")):
+        raise ValueError("Invalid managed control mode")
     return data
 
 

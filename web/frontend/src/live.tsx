@@ -1,4 +1,5 @@
 import {useEffect,useRef,useState} from "react";
+import {PANEL_REFRESH,LOG_LIMIT} from "./panel_schedule";
 
 type Requester=<T>(path:string,init?:RequestInit)=>Promise<T>;
 type Props={panel:"prices"|"logs"|"connections";request:Requester;csrf:string;expire:()=>void};
@@ -7,9 +8,9 @@ const workers=[
  ["polygon_quickswap_v2","QuickSwap","Polygon"],["celo_ubeswap_v2","Ubeswap","Celo"]
 ] as const;
 type Health={venue:string;status:string;at:number;latency_ms:number|null;chain_id:number|null;block:number|null;reason:string;source:string};
-type Quote={venue:string;base:string;quote:string;amount:string;buy_price:string|null;sell_price:string|null;buy_cost:string|null;sell_revenue:string|null;reserve_base:string|null;reserve_quote:string|null;fee_bps:number|null;block:number|null;block_hash:string|null;observed_at:number;expires_at:number;latency_ms:number|null;router:string;buy_deviation_pct:string|null;sell_deviation_pct:string|null};
+type Quote={venue:string;base:string;quote:string;amount:string;buy_price:string|null;sell_price:string|null;buy_cost:string|null;sell_revenue:string|null;reserve_base:string|null;reserve_quote:string|null;fee_bps:number|null;block:number|null;block_hash:string|null;observed_at:number;expires_at:number;latency_ms:number|null;router:string;buy_deviation_pct:string|null;sell_deviation_pct:string|null;final?:{basis:string;buy_price:string|null;sell_price:string|null;buy_cost:string|null;sell_revenue:string|null}};
 type Live={permissions:string;worker:string;server_time:number;state:string;mode:string|null;price_state:string;diagnostic?:string;quotes:Quote[];last_quotes?:Quote[];last_at:number|null;applied:string|null;health:Health[];slot:"primary"|"backup"|null;backup_available:boolean;can_select:boolean;revision:string;selection_revision:string;probe:{completed_at:number;health:Health[]}|null};
-type Log={id:string;at:number;code:string;level:string;message:string;block:number|null;worker:string;route?:string;cycle?:number;stage?:string;detail?:string;outcome?:string;duration_ms?:number};
+type Log={id:string;at:number;code:string;level:string;message:string;block:number|null;worker:string;route?:string;cycle?:number;stage?:string;detail?:string;outcome?:string;duration_ms?:number;lines?:string[]};
 type Logs={available:boolean;page:number;more:boolean;events:Omit<Log,"worker">[]};
 type Sample={data:Live;received:number;offline?:boolean};
 const time=(t:number|null)=>t===null?"—":new Date(t*1000).toLocaleString();
@@ -40,13 +41,13 @@ function PriceCard({sample,worker,now}:{sample:Sample|undefined;worker:typeof wo
  {!quotes.length?<p className="empty-table">{data?.diagnostic&&data.diagnostic!=="observed"?detailLabel(data.diagnostic):"No quote observed for this run."}</p>:quotes.map(({q,current})=><div className="quote-card" key={quoteKey(q)}>
  <div className="live-heading"><h3>{q.venue} · {q.base}/{q.quote}</h3><span className={"live-state "+(current?"fresh":"expired")}>{current?`Fresh · ${Math.max(0,Math.floor(q.expires_at-serverNow))}s left`:"Last known · not current"}</span></div>
  <p>Volume: {q.amount} {q.base}</p><div className="live-prices">
- <div><small>BUY · {q.quote}/{q.base}</small><strong>{q.buy_price??"—"}</strong><small>Total: {q.buy_cost??"—"} {q.quote}</small></div>
- <div><small>SELL · {q.quote}/{q.base}</small><strong>{q.sell_price??"—"}</strong><small>Total: {q.sell_revenue??"—"} {q.quote}</small></div></div>
+ <div><small>BUY · {q.quote}/{q.base}</small><strong>{q.final?q.final.buy_price??"—":q.buy_price??"—"}</strong><small>Total: {q.final?q.final.buy_cost??"—":q.buy_cost??"—"} {q.quote}</small></div>
+ <div><small>SELL · {q.quote}/{q.base}</small><strong>{q.final?q.final.sell_price??"—":q.sell_price??"—"}</strong><small>Total: {q.final?q.final.sell_revenue??"—":q.sell_revenue??"—"} {q.quote}</small></div></div>
  <dl className="details"><dt>Observed</dt><dd>{time(q.observed_at)}</dd><dt>Expires</dt><dd>{time(q.expires_at)}</dd><dt>Observation age</dt><dd>{Math.max(0,Math.floor(serverNow-q.observed_at))}s</dd>
  <dt>Pool reserves</dt><dd>{q.reserve_base===null?"—":q.reserve_base+" "+q.base+" / "+q.reserve_quote+" "+q.quote}</dd>
  <dt>Pool fee</dt><dd>{q.fee_bps===null?"Not reported":q.fee_bps/100+"% ("+q.fee_bps+" bps)"}</dd><dt>Effective price deviation (incl. pool fee)</dt><dd>Buy {q.buy_deviation_pct===null?"—":q.buy_deviation_pct+"%"} · Sell {q.sell_deviation_pct===null?"—":q.sell_deviation_pct+"%"}</dd><dt>Quote cycle duration</dt><dd>{duration(q.latency_ms)}</dd>
  <dt>Block / hash</dt><dd>{q.block??"—"} <code>{q.block_hash??""}</code></dd><dt>Router status</dt><dd>{labels[q.router]}</dd></dl>
- {q.venue==="KuCoin"&&<p className="muted">Gross depth-based quote, before exchange fees.</p>}
+ {q.final?<p className="muted">{q.final.basis==="quickswap_fixed_network"?"Final price · fixed network cost included":q.final.basis==="netswap_owner_cost"?"Final price · owner cost policy included":"Final price · observed depth and exchange fee included"}. Gross buy / sell: {q.buy_price??"—"} / {q.sell_price??"—"}.</p>:<p className="muted">{q.venue==="KuCoin"?"Gross depth quote; final fee-adjusted price not recorded.":"DEX quote includes the pool fee; no additional cost recorded."}</p>}
  </div>)}
  </section>;
 }
@@ -54,83 +55,66 @@ export function LivePanels({panel,request,csrf,expire}:Props){
  const [samples,setSamples]=useState<Record<string,Sample>>({});
  const [logs,setLogs]=useState<Record<string,Log[]>>({});
  const [logState,setLogState]=useState<Record<string,string>>({});
- const [pages,setPages]=useState<Record<string,number>>({});
- const [more,setMore]=useState<Record<string,boolean>>({});
  const [selected,setSelected]=useState<string[]>(workers.map(w=>w[0]));
  const [level,setLevel]=useState("all"),[query,setQuery]=useState(""),[from,setFrom]=useState(""),[to,setTo]=useState("");
- const [paused,setPaused]=useState(false),[follow,setFollow]=useState(true),[now,setNow]=useState(Date.now());
+ const [now,setNow]=useState(Date.now());
  const [busy,setBusy]=useState(""),[notice,setNotice]=useState(""),[confirm,setConfirm]=useState<{data:Live;slot:"primary"|"backup"}|null>(null);
  const [refresh,setRefresh]=useState(0);
  const scroll=useRef<HTMLDivElement>(null);
- useEffect(()=>{const timer=window.setInterval(()=>setNow(Date.now()),500);return()=>window.clearInterval(timer)},[]);
+ useEffect(()=>{if(panel==="logs")return;const timer=window.setInterval(()=>setNow(Date.now()),1000);return()=>window.clearInterval(timer)},[panel]);
  useEffect(()=>{
   let active=true;let timer:number|undefined;const abort=new AbortController();
-  if(panel==="logs"&&paused)return;
   async function poll(){
    await Promise.all(workers.map(async ([id])=>{
     try{
      if(panel==="logs"){
-      const d=await request<Logs>("/logs/"+id+"?page=0",{signal:abort.signal});
+      const d=await request<Logs>("/logs/"+id+"?page=0&limit="+LOG_LIMIT,{signal:abort.signal});
       if(!active)return;
       setLogState(x=>({...x,[id]:d.available?"logs available":"no logs"}));
-      setMore(x=>({...x,[id]:x[id]??d.more}));setPages(x=>({...x,[id]:x[id]??0}));
-      setLogs(x=>{const merged=new Map((x[id]??[]).map(e=>[e.id,e]));d.events.forEach(e=>merged.set(e.id,{...e,worker:id}));
-       return {...x,[id]:[...merged.values()].sort((a,b)=>b.at-a.at||b.id.localeCompare(a.id)).slice(0,160)}});
+      setLogs(x=>({...x,[id]:d.events.map(e=>({...e,worker:id}))}));
      }else{
       const data=await request<Live>("/live/"+id,{signal:abort.signal});
       if(active)setSamples(x=>({...x,[id]:{data,received:Date.now()}}));
      }
     }catch(e){if(!active)return;if(statusCode(e)===401){expire();return;}
-      if(panel==="logs")setLogState(x=>({...x,[id]:"disconnected"}));
+      if(panel==="logs"){setLogState(x=>({...x,[id]:"disconnected"}));setLogs(x=>({...x,[id]:[]}));}
       else setSamples(x=>x[id]?{...x,[id]:{...x[id],offline:true}}:x);
     }
    }));
-   if(active)timer=window.setTimeout(poll,panel==="connections"?10000:3000);
+   if(active)timer=window.setTimeout(poll,PANEL_REFRESH[panel]);
   }
   void poll();return()=>{active=false;abort.abort();window.clearTimeout(timer)};
- },[panel,request,expire,paused,refresh]);
- useEffect(()=>{if(follow&&scroll.current)scroll.current.scrollTop=0},[logs,follow]);
- async function older(){
-  setBusy("history");
-  try{
-   for(const id of selected){
-    const page=(pages[id]??0)+1;if(page>3||!more[id])continue;
-    const d=await request<Logs>("/logs/"+id+"?page="+page);
-    setPages(x=>({...x,[id]:page}));setMore(x=>({...x,[id]:d.more}));
-    setLogs(x=>{const merged=new Map((x[id]??[]).map(e=>[e.id,e]));d.events.forEach(e=>merged.set(e.id,{...e,worker:id}));return {...x,[id]:[...merged.values()].sort((a,b)=>b.at-a.at).slice(0,160)}});
-   }
-  }catch(e){if(statusCode(e)===401)expire();else setNotice("History unavailable; reconnect will continue.")}
-  finally{setBusy("")}
- }
+ },[panel,request,expire,refresh]);
+ useEffect(()=>{if(scroll.current)scroll.current.scrollTop=0},[logs]);
  async function mutate(id:string,action:string,body:object){
   setBusy(id);setNotice("");setConfirm(null);
   try{await request("/connections/"+id+"/"+action,{method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body:JSON.stringify(body)});
    setNotice(action==="probe"?"Probe completed. Review the measured result below.":"RPC slot saved. The next worker start uses this slot.");
-  }catch(e){if(statusCode(e)===401)expire();else setNotice(statusCode(e)===409?"Denied or busy. Recheck status; probes are limited to one every 30 seconds.":"Outcome unavailable. Refresh before trying again.")}
+  }catch(e){if(statusCode(e)===401)expire();else setNotice(statusCode(e)===409?"Denied or busy. Recheck status; probes are limited to one every 60 seconds.":"Outcome unavailable. Refresh before trying again.")}
   finally{setBusy("");setRefresh(x=>x+1)}
  }
- const filtered=selected.flatMap(id=>logs[id]??[]).filter(e=>(level==="all"||e.level===level)&&(!from||e.at>=new Date(from).getTime()/1000)&&(!to||e.at<=new Date(to).getTime()/1000)&&(!query||[name(e.worker),e.level,e.message,e.code,e.route,e.cycle,e.stage,e.detail,detailLabel(e.stage),detailLabel(e.detail),e.outcome,String(e.block??"")].join(" ").toLowerCase().includes(query.toLowerCase()))).sort((a,b)=>b.at-a.at);
+ const filtered=selected.flatMap(id=>logs[id]??[]).filter(e=>(level==="all"||e.level===level)&&(!from||e.at>=new Date(from).getTime()/1000)&&(!to||e.at<=new Date(to).getTime()/1000)&&(!query||[name(e.worker),e.level,e.message,e.code,e.route,e.cycle,e.stage,e.detail,detailLabel(e.stage),detailLabel(e.detail),e.outcome,e.lines?.join(" "),String(e.block??"")].join(" ").toLowerCase().includes(query.toLowerCase()))).sort((a,b)=>b.at-a.at||b.id.localeCompare(a.id)).slice(0,LOG_LIMIT);
  function download(){
   const quote=(s:unknown)=>'"'+String(s??"").replaceAll('"','""')+'"';
-  const csv=["Time,Worker,Route,Cycle,Level,Stage,Message,Outcome,Detail,Duration ms,Block",...filtered.map(e=>[new Date(e.at*1000).toISOString(),name(e.worker),e.route,e.cycle,e.level,detailLabel(e.stage),e.message,e.outcome,detailLabel(e.detail),e.duration_ms,e.block].map(quote).join(","))].join("\r\n");
+  const csv=["Time,Worker,Route,Cycle,Level,Stage,Message,Outcome,Detail,Duration ms,Block",...filtered.map(e=>[new Date(e.at*1000).toISOString(),name(e.worker),e.route,e.cycle,e.level,detailLabel(e.stage),e.lines?.join("\n")??e.message,e.outcome,detailLabel(e.detail),e.duration_ms,e.block].map(quote).join(","))].join("\r\n");
   const url=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8"}));
   const a=document.createElement("a");a.href=url;a.download="worker-logs.csv";a.click();window.setTimeout(()=>URL.revokeObjectURL(url),1000);
  }
- if(panel==="prices")return <div className="grid gap-4"><div className="notice">Worker-calculated prices · panel refresh every 3 seconds, no extra market requests. Last known prices remain visible with age and validity; they are not current trade quotes. Network fees are excluded.</div>
+ if(panel==="prices")return <div className="grid gap-4"><div className="live-heading"><span className="muted">Last calculated prices</span><button className="secondary" onClick={()=>setRefresh(x=>x+1)}>Refresh</button></div><div className="notice">Latest worker-calculated prices · refresh every minute. Final costs are shown when recorded by the engine. Older prices remain visible with their observation time; they are not current trade quotes.</div>
  {workers.map(w=><PriceCard key={w[0]} worker={w} sample={samples[w[0]]} now={now}/>)}</div>;
- if(panel==="logs")return <section className="surface"><div className="live-heading"><h2>Worker events</h2><button className="secondary" onClick={()=>setPaused(!paused)}>{paused?"Resume":"Pause"}</button></div>
- <p className="muted">Cycle outcomes and stage-specific errors, newest first. Rolling history: up to 160 events per worker.</p>
+ if(panel==="logs")return <section className="surface"><div className="live-heading"><h2>Worker events</h2><button className="secondary" onClick={()=>setRefresh(x=>x+1)}>Refresh</button></div>
+ <p className="muted">Latest 20 recorded events across the selected Workers · refresh every 5 minutes. Complete cycle reports retain the console format.</p>
  <div className="live-filter">{workers.map(([id,n])=><label key={id}><input type="checkbox" checked={selected.includes(id)} onChange={e=>setSelected(x=>e.target.checked?[...x,id]:x.filter(v=>v!==id))}/>{n} · {logState[id]??"unknown"}</label>)}</div>
  <div className="live-filter"><label>Severity<select value={level} onChange={e=>setLevel(e.target.value)}><option value="all">All</option>{["INFO","WARNING","ERROR"].map(l=><option key={l}>{l}</option>)}</select></label>
  <label>Search<input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Route, cycle, stage or block"/></label><label>From<input type="datetime-local" value={from} onChange={e=>setFrom(e.target.value)}/></label><label>To<input type="datetime-local" value={to} onChange={e=>setTo(e.target.value)}/></label></div>
- <div className="worker-actions"><button className="secondary" disabled={!!busy||!selected.some(id=>(pages[id]??0)<3&&more[id])} onClick={older}>Load older</button><button className="secondary" disabled={!filtered.length} onClick={download}>Download filtered CSV</button><label><input type="checkbox" checked={follow} onChange={e=>setFollow(e.target.checked)}/>Follow newest</label></div>
- {notice&&<p role="status">{notice}</p>}<div className="log-scroll overflow-x-auto" ref={scroll}><table><thead><tr><th>Time</th><th>Worker / route</th><th>Cycle</th><th>Level</th><th>Stage / outcome</th><th>Message / detail</th><th>Duration</th><th>Block</th></tr></thead><tbody>{filtered.map(e=><tr key={e.worker+e.id}><td>{time(e.at)}</td><td>{name(e.worker)}{e.route&&<div className="muted">{e.route}</div>}</td><td>{e.cycle??"—"}</td><td>{e.level}</td><td>{detailLabel(e.stage)}{e.outcome&&<div className="muted">{e.outcome}</div>}</td><td>{e.message}{e.detail&&<div className="muted">{detailLabel(e.detail)}</div>}</td><td>{duration(e.duration_ms??null)}</td><td>{e.block??"—"}</td></tr>)}{!filtered.length&&<tr><td colSpan={8} className="empty-table">No matching recorded events.</td></tr>}</tbody></table></div>
+ <div className="worker-actions"><button className="secondary" disabled={!filtered.length} onClick={download}>Download displayed CSV</button></div>
+ {notice&&<p role="status">{notice}</p>}<div className="log-scroll overflow-x-auto" ref={scroll}><table><thead><tr><th>Time</th><th>Worker / route</th><th>Cycle</th><th>Level</th><th>Stage / outcome</th><th>Message / detail</th><th>Duration</th><th>Block</th></tr></thead><tbody>{filtered.map(e=><tr key={e.worker+e.id}><td>{time(e.at)}</td><td>{name(e.worker)}{e.route&&<div className="muted">{e.route}</div>}</td><td>{e.cycle??"—"}</td><td>{e.level}</td><td>{detailLabel(e.stage)}{e.outcome&&<div className="muted">{e.outcome}</div>}</td><td>{e.lines?<pre className="cycle-lines">{e.lines.join("\n")}</pre>:e.message}{e.detail&&<div className="muted">{detailLabel(e.detail)}</div>}</td><td>{duration(e.duration_ms??null)}</td><td>{e.block??"—"}</td></tr>)}{!filtered.length&&<tr><td colSpan={8} className="empty-table">No matching recorded events.</td></tr>}</tbody></table></div>
  </section>;
- return <div className="grid gap-4"><div className="notice">Connection status comes from actual worker reads and the shared KuCoin refresh. The panel only reads status every 10 seconds; public connection tests run only on request. Telegram duration is long-poll time, not network RTT.</div>
+ return <div className="grid gap-4"><div className="live-heading"><span className="muted">Last connection observations</span><button className="secondary" onClick={()=>setRefresh(x=>x+1)}>Refresh</button></div><div className="notice">Connection status comes from actual worker reads and the shared KuCoin refresh. The panel only reads status every 60 seconds; public connection tests run only on request. Telegram duration is long-poll time, not network RTT.</div>
  {notice&&<p className="notice" role="status">{notice}</p>}
  {confirm&&<section className="confirm-box" role="alertdialog" aria-label="Confirm RPC selection"><h2>Select {confirm.slot} RPC for {name(confirm.data.worker)}?</h2><p>Only a stopped worker with boot disabled can change endpoints. Shared NetSwap and QuickSwap also require journal reconciliation. This does not start the worker.</p><div className="worker-actions"><button className="secondary" onClick={()=>setConfirm(null)}>Cancel</button><button className="primary" onClick={()=>mutate(confirm.data.worker,"select",{slot:confirm.slot,expected:confirm.data.revision,selection_revision:confirm.data.selection_revision})}>Confirm selection</button></div></section>}
- {workers.map(([id,n,network])=>{const sample=samples[id];const d=sample?.data;const stalled=!!sample&&(sample.offline||now-sample.received>30000);return <section className="surface" key={id}><div className="live-heading"><h2>{n} <small className="muted">{network}</small></h2><span className="muted">{d?.state??"Disconnected"}</span></div>
- {d?<>{d.diagnostic&&d.diagnostic!=="observed"&&<p className="muted">{detailLabel(d.diagnostic)}</p>}<HealthTable rows={stalled?d.health.map(h=>({...h,status:h.status==="unknown"?"unknown":"stale"})):d.health}/><div className="worker-actions"><span>Selected RPC: <strong>{d.slot??"Unknown"}</strong> · Backup {d.backup_available?"provisioned":"unavailable"}</span>
+ {workers.map(([id,n,network])=>{const sample=samples[id];const d=sample?.data;const stalled=!!sample&&(sample.offline||now-sample.received>60000);return <section className="surface" key={id}><div className="live-heading"><h2>{n} <small className="muted">{network}</small></h2><span className="muted">{d?.state??"Disconnected"}</span></div>
+ {d?<>{d.diagnostic&&d.diagnostic!=="observed"&&<p className="muted">{detailLabel(d.diagnostic)}</p>}<HealthTable rows={d.health.map(h=>({...h,status:h.status==="unknown"?"unknown":stalled||d.server_time+(now-sample!.received)/1000-h.at>60?"stale":h.status}))}/><div className="worker-actions"><span>Selected RPC: <strong>{d.slot??"Unknown"}</strong> · Backup {d.backup_available?"provisioned":"unavailable"}</span>
  <button className="secondary" disabled={!!busy||!!confirm||stalled||!d.slot} onClick={()=>mutate(id,"probe",{})}>{busy===id?"Waiting…":"Test public connection"}</button>
  <button className="secondary" disabled={!!busy||!!confirm||stalled||!d.can_select||d.slot==="primary"} onClick={()=>setConfirm({data:d,slot:"primary"})}>Select primary</button>
  <button className="secondary" disabled={!!busy||!!confirm||stalled||!d.can_select||!d.backup_available||d.slot==="backup"} onClick={()=>setConfirm({data:d,slot:"backup"})}>Select backup</button></div>

@@ -120,7 +120,7 @@ class BrokerTests(unittest.TestCase):
             self.assertEqual(self.act(PEER,"start")["result"],"unverified")
             cmd.assert_called_once()
 
-    def test_normal_cannot_start_or_restart_but_cooperative_stop_allowed(self):
+    def test_unprovisioned_normal_cannot_start_or_restart_but_cooperative_stop_allowed(self):
         self.netswap.mode.return_value="Normal"
         self.netswap.approved.return_value="Normal"
         self.assertNotIn("start",self.broker.status(NET)["actions"])
@@ -136,6 +136,24 @@ class BrokerTests(unittest.TestCase):
             return True
         self.netswap.action.side_effect=stop
         self.assertEqual(self.act(NET,"stop")["result"],"success")
+        self.assertEqual(self.system.calls,[])
+
+    def test_provisioned_normal_start_and_restart_are_verified(self):
+        self.netswap.mode.return_value="Normal"
+        self.netswap.approved.return_value="Normal"
+        self.netswap.normal_ready.return_value=True
+        def start(action,before):
+            self.assertIn(action,("start","restart"))
+            self.assertEqual(before["mode"],"Normal")
+            self.system.counter+=1
+            self.system.rows[NET].update(ActiveState="active",MainPID="14",InvocationID=f"{self.system.counter:032x}")
+            self.netswap.intent.return_value=True
+            return True
+        self.netswap.action.side_effect=start
+        self.assertIn("start",self.broker.status(NET)["actions"])
+        self.assertEqual(self.act(NET,"start")["result"],"success")
+        self.assertIn("restart",self.broker.status(NET)["actions"])
+        self.assertEqual(self.act(NET,"restart")["result"],"success")
         self.assertEqual(self.system.calls,[])
 
     def test_dry_run_start_requires_actual_new_invocation_and_intent(self):

@@ -12,7 +12,7 @@ EVENTS={
     "quote_failed":("WARNING","DEX quote unavailable"),"disabled":("INFO","Quote collection disabled"),
     "rpc_ok":("INFO","RPC read completed"),"rpc_failed":("WARNING","RPC read unavailable"),
     "cex_ok":("INFO","KuCoin engine read completed"),"cex_failed":("WARNING","KuCoin engine read unavailable"),
-    "cycle_ok":("INFO","Quote cycle completed"),"cycle_failed":("ERROR","Cycle stage failed"),
+    "cycle_report":("INFO","Arbitrage cycle report"),"cycle_ok":("INFO","Quote cycle completed"),"cycle_failed":("ERROR","Cycle stage failed"),
     "cycle_skipped":("INFO","Cycle skipped"),"cycle_disabled":("INFO","Cycle disabled"),
     "cache_publish_failed":("ERROR","KuCoin price cache publication failed"),
     "cache_unavailable":("WARNING","KuCoin price frame unavailable or expired"),
@@ -36,6 +36,8 @@ NUMBER=re.compile(r"[0-9]{1,100}(?:\.[0-9]{1,100})?(?:[eE][+-]?[0-9]{1,3})?")
 QUOTE_KEYS={"venue","base","quote","amount","buy_price","sell_price","buy_cost","sell_revenue",
             "reserve_base","reserve_quote","fee_bps","block","block_hash","observed_at","expires_at",
             "latency_ms","router"}
+FINAL_KEYS={"basis","buy_price","sell_price","buy_cost","sell_revenue"}
+FINAL_BASES=("netswap_owner_cost","quickswap_fixed_network","kucoin_fee")
 HEALTH_KEYS={"venue","status","at","latency_ms","chain_id","block","reason","source"}
 REASONS=("read_ok","read_failed","quote_failed","disabled","wrong_chain","probe_failed","rate_limited","timeout","transport_failed","invalid_response","pricing_failed","unknown")
 SOURCES=("engine_read","quote_cycle","provider_probe","telegram_poll","price_producer")
@@ -60,7 +62,7 @@ def number(x):
 
 
 def quote(row):
-    if not isinstance(row,dict) or set(row)!=QUOTE_KEYS or row["venue"] not in ("DEX","KuCoin") or row["router"] not in ROUTERS:
+    if not isinstance(row,dict) or not QUOTE_KEYS<=set(row)<=QUOTE_KEYS|{"final"} or row["venue"] not in ("DEX","KuCoin") or row["router"] not in ROUTERS:
         raise ValueError("Invalid quote shape")
     for key in ("base","quote"):
         if not isinstance(row[key],str) or not SYMBOL.fullmatch(row[key]):raise ValueError("Invalid market")
@@ -78,6 +80,18 @@ def quote(row):
     if row["block_hash"] is not None and (not isinstance(row["block_hash"],str) or not BLOCK_HASH.fullmatch(row["block_hash"])):raise ValueError("Invalid block hash")
     if not finite(row["observed_at"]) or not finite(row["expires_at"]) or not 0<row["expires_at"]-row["observed_at"]<=86400:raise ValueError("Invalid quote time")
     if row["latency_ms"] is not None and not finite(row["latency_ms"],3600000):raise ValueError("Invalid quote duration")
+    final=row.get("final")
+    if final is not None:
+        if not isinstance(final,dict) or set(final)!=FINAL_KEYS or final["basis"] not in FINAL_BASES:raise ValueError("Invalid final quote")
+        expected="kucoin_fee" if row["venue"]=="KuCoin" else "quickswap_fixed_network" if row["base"]=="ORBS" else "netswap_owner_cost" if row["base"]=="METIS" else None
+        if final["basis"]!=expected:raise ValueError("Invalid final quote basis")
+        for side,price,total in (("buy","buy_price","buy_cost"),("sell","sell_price","sell_revenue")):
+            if final[price] is None or final[total] is None:
+                if final[price] is not None or final[total] is not None:raise ValueError("Incomplete final price")
+                continue
+            number(final[price]);number(final[total])
+            if row[price] is None or row[total] is None:raise ValueError("Missing gross quote")
+            if side=="buy" and Decimal(final[total])<Decimal(row[total]) or side=="sell" and Decimal(final[total])>Decimal(row[total]):raise ValueError("Invalid final cost")
     return dict(row)
 
 
@@ -87,14 +101,49 @@ EVENT_DETAIL={"route":("METIS","METIS/m.USDC","ORBS/USDC.e","METIS-USDT","ORBS-U
               "outcome":("OBSERVED","SKIP","DISABLED","ERROR","PENDING","RETRY_WAIT","UNKNOWN","INCOMPLETE","filled_dry_run","COMPLETE","FIRST_FAILED","ABORTED","FAILED","INCOMPLETE_FINAL","BUSY","INSUFFICIENT","STALE","DISARMED","BELOW_THRESHOLD","BLOCKED","PAUSED")}
 
 
+# Only messages produced by the approved cycle formatters are accepted.
+# No raw log text, traceback, wallet, provider URL, credentials or arbitrary
+# strings may cross the public telemetry boundary.
+_CYCLE_NUMBER=r"(?:-?[0-9]{1,30}(?:\.[0-9]{1,18})?|unavailable)"
+_CYCLE_PRICE=rf"Sell={_CYCLE_NUMBER}, Buy={_CYCLE_NUMBER}"
+_CYCLE_PAIR=r"(?:Metis_m\.USDT|Metis_m\.USDC|Orbs_USDC\.e)"
+_CYCLE_DIRECTION=r"(?:Sell Netswap, Buy KuCoin|Buy Netswap, Sell KuCoin|Sell Quickswap , Buy KuCoin|Buy Quickswap, Sell KuCoin)"
+_CYCLE_ASSET=r"(?:USDT|m\.USDT|m\.USDC|USDC\.e)"
+_CYCLE_LINES=tuple(re.compile(x) for x in (
+    r"Starting arbitrage check cycle",
+    rf"Netswap Metis_m\.US(?:DT|DC) prices: (?:{_CYCLE_PRICE}|disabled)",
+    rf"Quickswap Orbs_USDC\.e prices: {_CYCLE_PRICE}",
+    rf"KuCoin Metis/USDT prices(?: \(Metis_m\.US(?:DT|DC), size={_CYCLE_NUMBER}\))?: {_CYCLE_PRICE}",
+    rf"KuCoin Orbs/USDT prices: {_CYCLE_PRICE}",
+    rf"{_CYCLE_DIRECTION} for {_CYCLE_PAIR}: (?:unavailable|Total Cost {_CYCLE_ASSET}={_CYCLE_NUMBER}, {_CYCLE_ASSET}={_CYCLE_NUMBER}, Profit={_CYCLE_NUMBER})",
+    rf"Eligible opportunity: {_CYCLE_PAIR}, (?:Buy|Sell) (?:Netswap|Quickswap)",
+    rf"Arbitrage skipped: {_CYCLE_PAIR}, (?:Buy|Sell) (?:Netswap|Quickswap): (?:Insufficient balance|Opportunity not admitted)",
+    r"No Arbitrage",
+    r"Arbitrage check incomplete",
+    r"KuCoin status=(?:no_current_valid_frame|cache_write_failed|rate_limited|read_timeout|out_of_order_snapshot|stale_or_future_snapshot|stale_snapshot|insufficient_depth_at_limit|insufficient_full_volume_depth|depth_increment_mismatch|requested_size_outside_limits|order_value_below_minimum|symbol_metadata_unavailable|invalid_symbol_size_bounds|invalid_snapshot_timestamp|invalid_snapshot_sequence|crossed_orderbook|invalid_depth_order|invalid_depth_rows|invalid_decimal|invalid_precision|public_rest_failed|invalid_fee_economics|arithmetic_error|validation_failed|expired_or_future_frame|cache_frame_rejected)",
+    rf"Arbitrage check incomplete \(Outcome=(?:{'|'.join(EVENT_DETAIL['outcome'])}), stage=(?:{'|'.join(EVENT_DETAIL['stage'])})\)",
+    rf"Arbitrage outcome: (?:{'|'.join(EVENT_DETAIL['outcome'])}) \(stage=(?:{'|'.join(EVENT_DETAIL['stage'])})\)",
+))
+
+
+def cycle_lines(lines):
+    if (not isinstance(lines,list) or not 1<=len(lines)<=16 or
+        any(not isinstance(line,str) or len(line)>250 or not any(p.fullmatch(line) for p in _CYCLE_LINES) for line in lines)
+        or sum(map(len,lines))>1800 or lines[0]!="Starting arbitrage check cycle"):
+        raise ValueError("Invalid public cycle report")
+    return list(lines)
+
+
 def event(row):
-    if not isinstance(row,dict) or not {"id","at","code","block"}<=set(row)<={"id","at","code","block","cycle","duration_ms",*EVENT_DETAIL} or not isinstance(row["id"],str) or not HEX32.fullmatch(row["id"]) or not finite(row["at"]) or row["code"] not in EVENTS:
+    if not isinstance(row,dict) or not {"id","at","code","block"}<=set(row)<={"id","at","code","block","cycle","duration_ms","lines",*EVENT_DETAIL} or not isinstance(row["id"],str) or not HEX32.fullmatch(row["id"]) or not finite(row["at"]) or row["code"] not in EVENTS:
         raise ValueError("Invalid event")
     if row["block"] is not None and not integer(row["block"]):raise ValueError("Invalid event block")
     for k,allowed in EVENT_DETAIL.items():
         if k in row and row[k] not in allowed:raise ValueError("Invalid event detail")
     if "cycle" in row and not integer(row["cycle"]):raise ValueError("Invalid cycle")
     if "duration_ms" in row and not finite(row["duration_ms"],3600000):raise ValueError("Invalid event duration")
+    if row["code"]=="cycle_report":cycle_lines(row.get("lines"))
+    elif "lines" in row:raise ValueError("Unexpected cycle lines")
     return dict(row)
 
 

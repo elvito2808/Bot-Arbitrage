@@ -138,6 +138,14 @@ class Reader:
                 historical=[q for q in historical if q["observed_at"]<=now]
                 last=max((q["observed_at"] for q in historical+candidates if q["observed_at"]<=now),default=None)
                 price_state="fresh" if rows else "expired" if candidates else "unavailable"
+            elif state["state"] in ("inactive","failed") and data["worker_id"]==w and data["schema_version"]==1:
+                if managed:
+                    history=data.get("last_quotes",data.get("quotes",[]))
+                    if not isinstance(history,list) or len(history)>8:raise ValueError()
+                    historical=[quote(q) for q in history if q["observed_at"]<=now]
+                else:
+                    historical=[peer_quote(data["last_quote"],None)] if data.get("last_quote") else []
+                last=max((q["observed_at"] for q in historical if q["observed_at"]<=now),default=None)
             elif state["state"]=="active":
                 diagnostic=("invocation_mismatch" if data.get("invocation_id")!=state["invocation"] else
                     "configuration_mismatch" if expected is None or data.get("configuration_version")!=expected or data.get("mode")!=state["mode"] else
@@ -179,7 +187,7 @@ class Reader:
                     can_select=check["state"] in ("inactive","failed") and check["reboot_intent"] is False and s is not None,
                     revision=check["revision"],probe=probe)
 
-    def logs(self,w,page):
+    def logs(self,w,page,limit=PAGE):
         rows=[];available=False
         try:
             data=self.read(w,FILE)
@@ -187,7 +195,7 @@ class Reader:
             rows=sorted((event(e) for e in data["events"]),key=lambda x:(x["at"],x["id"]),reverse=True)
             available=True
         except Exception:pass
-        return dict(result="success",worker=w,available=available,page=page,more=len(rows)>(page+1)*PAGE,events=rows[page*PAGE:(page+1)*PAGE])
+        return dict(result="success",worker=w,available=available,page=page,more=len(rows)>(page+1)*limit,events=rows[page*limit:(page+1)*limit])
 
     def mutate(self,w,m):
         try:
@@ -196,7 +204,7 @@ class Reader:
                     s=slot(w);now=self.broker.clock()
                     try:old=validate_probe(self.probe_read(w),w,s)
                     except Exception:old=None
-                    if old and now-old["completed_at"]<30:return {"result":"denied"}
+                    if old and now-old["completed_at"]<60:return {"result":"denied"}
                     self.broker.system.probe(w)
                     p=validate_probe(self.probe_read(w),w,s)
                     return {"result":"success" if p["started_at"]>=now-1 and p["completed_at"]<=self.broker.clock() and (not old or old["id"]!=p["id"]) else "unverified"}
@@ -219,6 +227,7 @@ class Reader:
         if w not in UNITS:raise ValueError()
         if a=="live_get" and set(m)=={"action","worker"}:return self.live(w)
         if a=="live_logs" and set(m)=={"action","worker","page"} and integer(m["page"],3):return self.logs(w,m["page"])
+        if a=="live_logs" and set(m)=={"action","worker","page","limit"} and m["page"]==0 and m["limit"]==20:return self.logs(w,0,20)
         if a=="connection_probe" and set(m)=={"action","worker"}:return self.mutate(w,m)
         if a=="connection_select" and set(m)=={"action","worker","slot","expected","selection_revision"} and m["slot"] in SLOTS and all(isinstance(m[k],str) and HEX64.fullmatch(m[k]) for k in ("expected","selection_revision")):return self.mutate(w,m)
         raise ValueError()

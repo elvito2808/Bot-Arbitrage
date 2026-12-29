@@ -5,7 +5,8 @@ import { Configuration } from "./configuration";
 import { LivePanels } from "./live";
 import { Maintenance } from "./maintenance";
 import { Notifications, SystemMonitor } from "./operations";
-import { FinanceDashboard, Opportunities, Balances, Trades } from "./finance";
+import { PANEL_REFRESH } from "./panel_schedule";
+import { FinanceDashboard, Balances, Trades } from "./finance";
 
 const apiRoot = "/api/v1";
 const panels = [
@@ -13,7 +14,6 @@ const panels = [
   ["workers", "Workers", "◈", "Bot control"],
   ["configuration", "Configuration", "⚙", "Bot control"],
   ["prices", "Live Prices", "↕", "Markets"],
-  ["opportunities", "Opportunities", "↗", "Markets"],
   ["logs", "Live Logs", "≡", "Operations"],
   ["balances", "Balances", "▤", "Markets"],
   ["trades", "Trade History", "◷", "Markets"],
@@ -91,7 +91,7 @@ const actionLabels: Record<Action,string> = {
   disable_boot:"Disable on boot", select_dry_run:"Select Dry-Run",
 };
 const reasonLabels: Record<string,string> = { available:"", unavailable:"State unavailable",
-  not_installed:"Unit not installed", transitioning:"Service transitioning", normal_cli_required:"Normal start requires local CLI",
+  not_installed:"Unit not installed", transitioning:"Service transitioning", normal_cli_required:"Normal host setup or approval required",
   mode_unknown:"Mode not verified", boot_state_unknown:"Boot intent unknown", broker_disconnected:"Control channel unavailable", busy:"Another control is in progress", shared_service:"Shared NetSwap / QuickSwap service",shared_conflict:"Separate QuickSwap service must be stopped and boot disabled" };
 function uptime(seconds: number | null) {
   if(seconds === null) return "—"; const days=Math.floor(seconds/86400), h=Math.floor(seconds%86400/3600), m=Math.floor(seconds%3600/60);
@@ -160,6 +160,7 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
   const [confirmation,setConfirmation] = useState<{worker:Worker;action:Action}|null>(null);
   const [operationBusy,setOperationBusy] = useState(false);
   const [notice,setNotice] = useState("");
+  const [dashboardRevision,setDashboardRevision]=useState(0);
   useEffect(() => {
     const pop = () => setActive(currentPanel()); window.addEventListener("popstate", pop);
     return () => window.removeEventListener("popstate", pop);
@@ -169,8 +170,9 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
     catch (e) { setOverview(null); if(e instanceof ApiError && e.status === 401) expire(); else setError("Dashboard data is unavailable."); }
     finally {setBusy(false);}
   }, [expire]);
-  useEffect(() => {void refresh();}, [refresh]);
-  useEffect(()=>{if(active!=="dashboard")return;const timer=window.setInterval(()=>{void refresh()},15000);return()=>window.clearInterval(timer)},[active,refresh]);
+  useEffect(() => {void refresh();}, [active,refresh]);
+  const refreshDashboard=React.useCallback(()=>{void refresh();setDashboardRevision(v=>v+1)},[refresh]);
+  useEffect(()=>{if(active!=="dashboard")return;const timer=window.setInterval(refreshDashboard,PANEL_REFRESH.dashboard);return()=>window.clearInterval(timer)},[active,refreshDashboard]);
   async function execute() {
     if(!confirmation || operationBusy || !confirmation.worker.revision)return;
     const {worker,action}=confirmation;
@@ -216,7 +218,7 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
         <div className="top-actions"><State text={overview?.control_connected?"Control connected":"Control unavailable"} /><button className="secondary" onClick={logout}>Sign out</button></div>
       </header>
       <main className="content"><div className="page-title"><div><h1>{title}</h1><p className="muted">Bot-Arbitrage</p></div>
-        {(active==="dashboard" || active==="workers") && <button className="secondary" disabled={busy || operationBusy} onClick={refresh}>{busy ? "Loading…" : "Refresh"}</button>}</div>
+        {(active==="dashboard" || active==="workers") && <button className="secondary" disabled={busy || operationBusy} onClick={active==="dashboard"?refreshDashboard:refresh}>{busy ? "Loading…" : "Refresh"}</button>}</div>
         {error && <p className="error" role="alert">{error}</p>}
         {active === "dashboard" && <>
           <div className="metrics"><div className="metric"><span>Registered workers</span><strong>{overview?.workers.length ?? "—"}</strong><small>Configured catalog</small></div>
@@ -225,16 +227,16 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
             <div className="metric"><span>Service observation</span><strong>{overview?.observed_at?new Date(overview.observed_at*1000).toLocaleTimeString():"—"}</strong><small>Catalog status</small></div>
           </div>
           <Section title="Worker status">{overview ? <WorkersTable workers={overview.workers} /> : <p className="muted">Worker catalog unavailable.</p>}</Section>
-          <FinanceDashboard request={request} expire={expire}/>
+          <FinanceDashboard key={dashboardRevision} request={request} expire={expire}/>
         </>}
         {active === "workers" && <Section title="Registered workers">
-          <div className="notice"><p>When shared execution is selected, NetSwap and QuickSwap use one coordinator with independent cycle controls. Web Start/Restart is Dry-Run only; MMFinance and Ubeswap remain read-only. Active status is not trading readiness.</p>
+          <div className="notice"><p>When shared execution is selected, NetSwap and QuickSwap use one coordinator with independent cycle controls. Start/Restart uses the selected mode. Normal requires existing local trading setup and approval; trial hosts remain Dry-Run. MMFinance and Ubeswap remain read-only. Active status is not trading readiness.</p>
             {!overview?.control_connected && <p>Control channel unavailable. No action can be sent.</p>}</div>
           {notice && <p className="notice" role="status">{notice}</p>}
           {operationBusy && <p role="status" className="notice">Waiting for verified service outcome. Do not repeat the operation.</p>}
           {confirmation && <div className="confirm-box" role="alertdialog" aria-label="Confirm worker operation">
             <h2>{actionLabels[confirmation.action]} {confirmation.worker.name}?</h2>
-            <p className="muted">{confirmation.action==="stop"?"This requests a safe stop for the selected worker after its current cycle and any required reconciliation. The shared host stops after its last worker stops. No force-kill.":confirmation.action==="select_dry_run"?"Requires stopped, reconciled trading history. This does not start the service.":"This requests the selected worker only. The shared host may start if stopped. The observed state will be rechecked before execution."}</p>
+            <p className="muted">{confirmation.action==="stop"?"This requests a safe stop for the selected worker after its current cycle and any required reconciliation. The shared host stops after its last worker stops. No force-kill.":confirmation.action==="select_dry_run"?"Requires stopped, reconciled trading history. This does not start the service.":"This requests the selected worker in its configured mode. The shared host may start if stopped. The observed state will be rechecked before execution."}</p>
             <div className="worker-actions"><button className="secondary" onClick={()=>setConfirmation(null)}>Cancel</button><button className="primary" onClick={execute}>Confirm {actionLabels[confirmation.action]}</button></div>
           </div>}
           {overview ? <WorkersTable workers={overview.workers} controls busy={busy || operationBusy || !!confirmation}
@@ -242,7 +244,6 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
         {active === "security" && <Security session={session} expire={expire} />}
         {active === "configuration" && <Configuration request={request} csrf={session.csrf_token} expire={expire} />}
         {(active==="prices" || active==="logs" || active==="connections") && <LivePanels key={active} panel={active} request={request} csrf={session.csrf_token} expire={expire} />}
-        {active==="opportunities"&&<Opportunities request={request} expire={expire}/>}
         {active==="balances"&&<Balances request={request} expire={expire}/>}
         {active==="trades"&&<Trades request={request} expire={expire}/>}
         {active==="notifications"&&<Notifications request={request} csrf={session.csrf_token} expire={expire}/>}
