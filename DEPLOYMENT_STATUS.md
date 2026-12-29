@@ -1,17 +1,17 @@
 # Deployment state — authoritative last observation, not live telemetry
 
-Last owner observation: 2026-12-29 (owner supplied successful QS07 release activation and status output). Update this record after every confirmed deployment or rollback (including separate infrastructure changes). Git HEAD is never a substitute for the live `current` pointer.
+Last owner observation: 2026-12-29 (owner supplied session-verification release status and inactive trading-service diagnostic). Update this record after every confirmed deployment or rollback (including separate infrastructure changes). Git HEAD is never a substitute for the live `current` pointer.
 
 | Item | Last verified/reported value |
 |---|---|
-| Repository release source | Protected main (QS07 correction, PR #26) |
-| VPS runtime slot | 1352dc8f2d1fb78acb4549bb030c06bc5e62b038 (QS07; pointer and catalog active match) |
-| Previous runtime slot | e5ef9d895607b5c85e2aaff6bb13734f021d535c (F11; catalog previous; retain) |
+| Repository release source | Protected main (owner-approved session verification, PR #28) |
+| VPS runtime slot | 101b5a355f0d1da29e5e8f9308eb6cf7a65a8cca (session verification correction; pointer and catalog active match) |
+| Previous runtime slot | 1352dc8f2d1fb78acb4549bb030c06bc5e62b038 (QS07; catalog previous; retain) |
 | Public proxy deployment revision | f63d4a241b1633e637665b12ff90b561197d6be7 (F10; owner VPS output PASS) |
-| F10 public URL | https://bot.elvito.site — owner confirmed post-F11 login; post-QS07 desktop login observed (owner screenshot); mobile login pending |
+| F10 public URL | https://bot.elvito.site — owner confirmed post-F11 login; post-QS07 and post-session-correction desktop panel observed (owner screenshots); mobile login pending |
 | Security | Password + TOTP, TLS on loopback, Cloudflare origin key/firewall, no extra Access login; trial Dry-Run verified at switch |
-| QS07 runtime deployment | All five VPS release gates PASS; verified backup and atomic switch PASS; local TLS health OK; activation PASS |
-| Workers | Owner Workers screenshot after QS07 shows all four inactive, NetSwap and QuickSwap configured Dry-Run/shared, boot intent Do not run; successful worker start and market readiness pending. No real orders authorized. |
+| Runtime deployment | QS07 release gates/backup/switch/health observed PASS; session-verification candidate active confirmed from pointer/catalog (full latest activation transcript not supplied) |
+| Workers | Desktop shows Dry-Run/shared, all four inactive, no boot intent. Owner confirmed metis-bot ActiveState=inactive, SubState=dead, MainPID=0, Result=success, ExecMainStatus=0, NRestarts=0; shared-balances.json exists. Start outcome unverified; root cause and actual readiness pending. No real orders authorized. |
 | Maintenance | Catalog active matches pointer; previous recorded; upstream unknown; no pending/running maintenance |
 | F09-B / QS07 | Full panel/worker acceptance pending; shared NetSwap/QuickSwap Dry-Run trial and read-only peer checks pending |
 | TLS expiry | 2027-03-24, manual DNS-01 renewal needed before expiration |
@@ -45,8 +45,17 @@ owner and successful verification. The owner explicitly approved removal
 of the separate Verify expiry and repeated verification during a valid
 authenticated session. Password + MFA login, existing idle/absolute
 session expiry and all other security, financial and Dry-Run guards
-remain. The updated release is prepared separately; no new VPS switch
-or successful Worker start is inferred from this report.
+remain. Subsequent owner read-only status confirms the actual active slot
+`101b5a355f0d1da29e5e8f9308eb6cf7a65a8cca`, previous QS07 slot
+`1352dc8f2d1fb78acb4549bb030c06bc5e62b038`, aliases intact, upstream
+unknown and no pending/running maintenance. The Workers screenshot no
+longer shows the old Verify-expired notice; it reports waiting for a
+verified service outcome and an unverified outcome. The fixed service
+show values confirm stopped state, no PID, success result, zero restarts
+and exit status zero at observation. The paper allocation file exists,
+but validity, preflight, exact command outcome and startup history are
+not established. Do not retry blindly or modify security or execution
+guards. Read-only diagnosis and Dry-Run acceptance are pending.
 See [session policy](deploy/HTTPS-TRIAL.md#owner-approved-session-policy-2026-12-29).
 The full shared Dry-Run acceptance remains pending.
 
@@ -62,13 +71,14 @@ recorded above. Retain the failed slot until separately reviewed cleanup.
 See [QS07 gate correction](project/evidence/quickswap/QS07_GATE_CORRECTION.md).
 
 ## Storage inventory (owner output)
-- Filesystem: 19G total, 11G used, 8.7G available (55% used).
-- Seven release slots, approximately 276–278M each. Retain active 1352dc8f2d1fb78acb4549bb030c06bc5e62b038 and previous e5ef9d895607b5c85e2aaff6bb13734f021d535c.
+- Filesystem: 19G total, 11G used, 8.5G available (56% used).
+- Eight release slots, approximately 276–278M each. Retain active 101b5a355f0d1da29e5e8f9308eb6cf7a65a8cca and previous 1352dc8f2d1fb78acb4549bb030c06bc5e62b038.
 - Other observed slot names (not yet authorized for live cleanup without acceptance and fresh safety checks):
   - 428528bd8a799138d9a364442cccda95d182a389
   - 8fff8fa5bd81bf4a659dc003638128205c1453f9 (failed candidate)
   - a56625512d3721f5b84863ca794d35df07a45827
   - b8617b8eb630084e3888a71baf66b2894f7f028a
+  - e5ef9d895607b5c85e2aaff6bb13734f021d535c
   - f9d9e56d3f5325b6ce950d0479a32e060a99ec11
 - /root/Bot-Arbitrage (97M), /root/Bot-Arbitrage-web-trial (3.4M), /opt/metis-bot-legacy-d660cb5 (91M). Do not remove the original Git checkout: the trial checkout may be a linked worktree. Audit and backup before any legacy path cleanup.
 - Seven integrated branches were deleted after main merge. Retain feature/web-admin-dashboard temporarily until owner confirms post-QS07 panel operation and rollback plan is reviewed. No obsolete runtime directory has been deleted.
