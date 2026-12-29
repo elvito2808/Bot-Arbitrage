@@ -23,6 +23,12 @@
 - Do not use a chat memory or repository HEAD as proof of the active VPS slot.
 
 ## Implementation and gates
+- For all new Worker development and upgrades, read the owner-approved
+  [WORKER_DEVELOPMENT_STANDARD.md](project/WORKER_DEVELOPMENT_STANDARD.md)
+  (v1.0.0) before planning or editing. Apply its shared policies, WD gates,
+  CLI/log contracts and regression checklist; use chain-specific settings
+  and the latest explicit owner decisions. Do not silently change approved
+  behaviors or treat the standard as authorization to deploy or trade.
 - Preserve independent Worker trees under `dex/`: netswap, mmfinance,
   quickswap, ubeswap. Change only affected code and shared interfaces. Keep
   peer Workers read-only unless actual execution engineering and owner
