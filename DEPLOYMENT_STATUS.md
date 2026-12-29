@@ -1,49 +1,64 @@
 # Deployment state — authoritative last observation, not live telemetry
 
-Last owner observation: 2026-12-29 (owner supplied read-only VPS status output; F11 activation previously observed on 2026-12-28). Update this record after every confirmed deployment or rollback (including separate infrastructure changes). Git HEAD is never a substitute for the live `current` pointer.
+Last owner observation: 2026-12-29 (owner supplied successful QS07 release activation and status output). Update this record after every confirmed deployment or rollback (including separate infrastructure changes). Git HEAD is never a substitute for the live `current` pointer.
 
 | Item | Last verified/reported value |
 |---|---|
-| Repository release source | Protected main (F11) |
-| VPS runtime slot | e5ef9d895607b5c85e2aaff6bb13734f021d535c (F11; confirmed pointer and catalog active) |
-| Previous runtime slot | b8617b8eb630084e3888a71baf66b2894f7f028a (F08; catalog previous; retain) |
+| Repository release source | Protected main (QS07 correction, PR #26) |
+| VPS runtime slot | 1352dc8f2d1fb78acb4549bb030c06bc5e62b038 (QS07; pointer and catalog active match) |
+| Previous runtime slot | e5ef9d895607b5c85e2aaff6bb13734f021d535c (F11; catalog previous; retain) |
 | Public proxy deployment revision | f63d4a241b1633e637665b12ff90b561197d6be7 (F10; owner VPS output PASS) |
-| F10 public URL | https://bot.elvito.site — owner confirmed access without SSH before F11 and reported successful post-F11 login; QS07 login test pending |
-| Security | Password + TOTP, TLS on loopback, Cloudflare origin key/firewall, no extra Access login; Dry-Run guard |
-| F11 runtime deployment | Reviewed release tests PASS; verified backup and atomic switch PASS; local TLS health OK; activation PASS |
-| Workers | 2026-12-29 output appears inactive for all four; service labels partly garbled, exact service state and hard Dry-Run guard must be rechecked by release gate; no real orders authorized |
-| Maintenance | Catalog active matches pointer; previous recorded; no pending/running maintenance |
-| F09-B | Full Worker/panel acceptance remains incomplete; QS07 shared Dry-Run trial pending |
+| F10 public URL | https://bot.elvito.site — owner confirmed post-F11 login; post-QS07 desktop/mobile login pending |
+| Security | Password + TOTP, TLS on loopback, Cloudflare origin key/firewall, no extra Access login; trial Dry-Run verified at switch |
+| QS07 runtime deployment | All five VPS release gates PASS; verified backup and atomic switch PASS; local TLS health OK; activation PASS |
+| Workers | Output appears inactive for all four; service labels partly garbled, precise states and market readiness not independently established. No real orders authorized. |
+| Maintenance | Catalog active matches pointer; previous recorded; upstream unknown; no pending/running maintenance |
+| F09-B / QS07 | Full panel/worker acceptance pending; shared NetSwap/QuickSwap Dry-Run trial and read-only peer checks pending |
 | TLS expiry | 2027-03-24, manual DNS-01 renewal needed before expiration |
 
-F11 activated from main. The health endpoint still reports phase F08 by design of the app; the actual current pointer and catalog, not that phase label, establish runtime identity. Transient connection failures during service startup resolved to health status ok. The activation script reported success. Record actual service status on next observation; no external login or full panel acceptance is inferred from this output.
+## QS07 corrected VPS release (2026-12-29)
 
-## QS07 readiness observation
+Owner supplied the actual successful update transcript for
+`1352dc8f2d1fb78acb4549bb030c06bc5e62b038`. The reviewed release record
+reported core, web, core_dependencies, web_dependencies and frontend all
+pass. The owner typed ACTIVATE, the script verified trial Dry-Run (disarmed
+or Dry-Run approval), verified backup and release switch, and reported
+REVIEWED MAIN RELEASE ACTIVATED. Two transient curl connection errors on
+port 8765 during startup resolved to health status ok, phase F08,
+engine_connected false. The phase label is not the release SHA. Both runtime
+aliases point to current; status confirmed matching active catalog and
+previous F11. The service output labels were partially garbled; no exact
+worker states, external login, successful quote cycle, simulated fill,
+shared ledger migration or real trading permission are inferred.
+Keep the hard trial guard and credential isolation intact. Follow
+[shared QuickSwap staging](deploy/SHARED-QUICKSWAP.md) and
+[QS07 trial handoff](project/evidence/quickswap/QS07_RELEASE_READINESS.md)
+for owner-local configuration and Dry-Run start. No Normal activation or
+real trade is authorized. Do not remove any slots until acceptance and
+separate reviewed retention checks.
 
-Owner approved preparing the reviewed main release and a Dry-Run trial on 2026-12-29. Read-only status showed the current pointer and active catalog still match F11; previous slot unchanged, both runtime aliases intact, upstream unknown and no pending/running maintenance. Service labels in the pasted output were partially garbled; do not infer precise states beyond the observed sequence. Recheck all installed guards and idle units at activation. No QS07 VPS release or shared ledger migration observed yet.
-
-## QS07 failed VPS test gate (2026-12-29)
+## Historical QS07 failed VPS test gate (2026-12-29)
 
 Owner supplied output for candidate `8fff8fa5bd81bf4a659dc003638128205c1453f9`:
 515 core tests, 15 failures, 12 errors; core gate failed, web, dependencies and
 frontend gates not run. Installed worker settings/RPC paths were denied by
 the existing test sandbox. The script reported `TEST GATE FAILED` before the
-activation prompt. No switch or post-failure runtime status was observed;
-the F11 pointer above remains the last verified runtime, not a fresh claim.
-Retain the failed slot and previous verified slots. The corrected trial
-candidate must pass the same server-side gates without relaxing permissions;
-see [QS07 gate correction](project/evidence/quickswap/QS07_GATE_CORRECTION.md).
-No Normal or real trade is authorized.
+activation prompt; F11 was still the last verified runtime at that time.
+The corrected candidate subsequently passed the unchanged VPS gate as
+recorded above. Retain the failed slot until separately reviewed cleanup.
+See [QS07 gate correction](project/evidence/quickswap/QS07_GATE_CORRECTION.md).
 
 ## Storage inventory (owner output)
-- Filesystem: 19G total, 9.5G used, 9.4G available.
-- Five release slots, each approximately 276M. Retain active e5ef9d895607b5c85e2aaff6bb13734f021d535c and previous b8617b8eb630084e3888a71baf66b2894f7f028a.
+- Filesystem: 19G total, 11G used, 8.7G available (55% used).
+- Seven release slots, approximately 276–278M each. Retain active 1352dc8f2d1fb78acb4549bb030c06bc5e62b038 and previous e5ef9d895607b5c85e2aaff6bb13734f021d535c.
 - Other observed slot names (not yet authorized for live cleanup without acceptance and fresh safety checks):
   - 428528bd8a799138d9a364442cccda95d182a389
+  - 8fff8fa5bd81bf4a659dc003638128205c1453f9 (failed candidate)
   - a56625512d3721f5b84863ca794d35df07a45827
+  - b8617b8eb630084e3888a71baf66b2894f7f028a
   - f9d9e56d3f5325b6ce950d0479a32e060a99ec11
-- /root/Bot-Arbitrage (97M), /root/Bot-Arbitrage-web-trial (3M), /opt/metis-bot-legacy-d660cb5 (91M). Do not remove the original Git checkout: the trial checkout may be a linked worktree. Audit and backup before any legacy path cleanup.
-- Seven integrated branches were deleted after main merge. Retain feature/web-admin-dashboard temporarily until owner confirms post-F11 panel operation and rollback plan is reviewed. No obsolete runtime directory has been deleted.
+- /root/Bot-Arbitrage (97M), /root/Bot-Arbitrage-web-trial (3.4M), /opt/metis-bot-legacy-d660cb5 (91M). Do not remove the original Git checkout: the trial checkout may be a linked worktree. Audit and backup before any legacy path cleanup.
+- Seven integrated branches were deleted after main merge. Retain feature/web-admin-dashboard temporarily until owner confirms post-QS07 panel operation and rollback plan is reviewed. No obsolete runtime directory has been deleted.
 - A documentation-only record update to main does not require redeploying the runtime.
 
 Use `deploy/status.sh` (sanitized, read-only) on the VPS when a fresh observation is needed. Compare actual pointer with catalog, and record confirmation. Never record credentials, private header keys, OTPs, wallet identifiers or private state.
