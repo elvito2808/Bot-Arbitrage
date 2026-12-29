@@ -152,3 +152,28 @@ necessary to establish the underlying live cause. Exact active/previous
 slot SHA remains unverified by the provided console excerpts; do not infer
 it from main. The trial remains Dry-Run; no Normal activation or real
 trade authorized.
+
+## Owner ORBS public depth diagnostic (2026-12-29)
+
+The owner ran the read-only public VPS probe. Metadata reported base step
+1, quote step 0.00001 and price step 0.000001; depth was received with age
+0.143 seconds, 100 asks and 28 bids, and passed snapshot validation.
+The buy calculation then failed with the exact message
+`depth violates symbol price or size increments`. That message uniquely
+identifies the check applying new-order increments to observed aggregated
+depth; it does not identify a particular row or distinguish price from
+size. There is no evidence of a connectivity problem in that probe.
+
+KuCoin's public [Get Symbol](https://www.kucoin.com/docs-new/rest/spot-trading/market-data/get-symbol)
+defines order price/size constraints, and [Get Part OrderBook](https://www.kucoin.com/docs-new/rest/spot-trading/market-data/get-part-orderbook)
+returns depth aggregated by price. Preserve exact positive observed levels
+without quantizing each row or rejecting it based on the submission grid.
+Existing public snapshot structure, ordering, crossed-book, timestamp,
+full-volume, order-size/limit and fee checks remain. FOK limits remain
+tick-aligned and within the existing slippage; rechecking depth at that
+limit is mandatory. Insufficient depth at the permitted limit now has a
+separate diagnostic. No increase to slippage, price freshness, or fee.
+Offline regression fixtures use the observed metadata and synthetic
+fractional sizes/off-tick levels (not a replay of unprovided live depth).
+An exact post-update live Dry-Run result is still needed. Runtime pointer
+not observed in this probe; no activation or real trading authorized.

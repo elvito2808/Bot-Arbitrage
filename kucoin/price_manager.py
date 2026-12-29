@@ -40,6 +40,7 @@ def quote_failure(error):
         ("out-of-order", "out_of_order_snapshot", "stale_quote"),
         ("stale or future", "stale_or_future_snapshot", "stale_quote"),
         ("stale or invalid", "stale_snapshot", "stale_quote"),
+        ("insufficient kucoin depth at permitted limit", "insufficient_depth_at_limit", "insufficient_depth"),
         ("insufficient kucoin depth", "insufficient_full_volume_depth", "insufficient_depth"),
         ("depth violates symbol", "depth_increment_mismatch", "invalid_data"),
         ("size violates increments", "requested_size_outside_limits", "invalid_data"),
