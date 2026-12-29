@@ -86,7 +86,7 @@ def current(row,data,worker,now,expected):
 
 
 def aged(row,now):
-    if not 0<=now-row["at"]<=60:return row|{"status":"stale","reason":"unknown"}
+    if not 0<=now-row["at"]<=60:return row|{"status":"stale"}
     return row
 
 
@@ -99,24 +99,35 @@ class Reader:
         self.identity=identity
 
     def live(self,w):
+        # Read-only observations must not take the exclusive lifecycle fence.
+        observe=self.broker.observation_status if callable(getattr(type(self.broker),"observation_status",None)) else self.broker.status
+        state=observe(w)
         now=self.broker.clock()
-        state=self.broker.status(w)
         s,available=selected(w)
-        rows=[]; hs=[]; last=None; applied=None; price_state="unknown";permissions="unknown"
+        rows=[]; historical=[]; hs=[]; last=None; applied=None; price_state="unknown";permissions="unknown"
+        diagnostic="worker_stopped" if state["state"]!="active" else "missing_snapshot"
         try:
             managed=w==NETSWAP or w==QUICKSWAP and state["mode"] in ("Normal","Dry-Run")
             data=self.read(w,FILE if managed else "snapshot.json")
-            if current(state,data,w,now,self.identity(w)):
+            expected=self.identity(w)
+            # Publication may occur during the systemd/status or file read.
+            now=self.broker.clock()
+            if current(state,data,w,now,expected):
+                diagnostic="observed"
                 applied=data["configuration_version"]
                 if not HEX64.fullmatch(applied):raise ValueError()
                 if managed:
                     if not isinstance(data["quotes"],list) or len(data["quotes"])>8 or not isinstance(data["health"],list) or len(data["health"])>3:raise ValueError()
                     candidates=[quote(q) for q in data["quotes"]]
+                    history=data.get("last_quotes",candidates)
+                    if not isinstance(history,list) or len(history)>8:raise ValueError()
+                    historical=[quote(q) for q in history]
                     hs=[aged(health(h),now) for h in data["health"]]
                     if data.get("permissions") in ("verified","failed") and state["mode"]=="Normal":permissions=data["permissions"]
                 else:
                     status=data["status"]
                     candidates=[peer_quote(data["quote"],data.get("latency_ms"))] if status=="quote" else []
+                    historical=[peer_quote(data["last_quote"],None)] if data.get("last_quote") else candidates
                     reason=data["reason"]
                     if status=="quote" or reason in ("disabled","quote_failed","rate_limited"):
                         hs=[aged(observation("RPC","success" if candidates else "disabled" if reason=="disabled" else "failed",
@@ -124,10 +135,17 @@ class Reader:
                             chain_id=CHAIN_IDS[w] if candidates else None,block=candidates[0]["block"] if candidates else None,
                             reason="read_ok" if candidates else reason,source="quote_cycle"),now)]
                 rows=[q for q in candidates if q["observed_at"]<=now<q["expires_at"]]
-                last=max((q["observed_at"] for q in candidates),default=None)
+                historical=[q for q in historical if q["observed_at"]<=now]
+                last=max((q["observed_at"] for q in historical+candidates if q["observed_at"]<=now),default=None)
                 price_state="fresh" if rows else "expired" if candidates else "unavailable"
-        except Exception:
-            rows=[];hs=[];applied=None;last=None;price_state="unknown";permissions="unknown"
+            elif state["state"]=="active":
+                diagnostic=("invocation_mismatch" if data.get("invocation_id")!=state["invocation"] else
+                    "configuration_mismatch" if expected is None or data.get("configuration_version")!=expected or data.get("mode")!=state["mode"] else
+                    "snapshot_time" if not finite(data.get("published_at")) or not 0<=now-data["published_at"]<=600 else "invalid_snapshot")
+        except Exception as error:
+            rows=[];historical=[];hs=[];applied=None;last=None;price_state="unknown";permissions="unknown"
+            if state["state"]=="active":
+                diagnostic="missing_snapshot" if isinstance(error,FileNotFoundError) else "snapshot_access" if isinstance(error,PermissionError) else "invalid_snapshot"
         if w==NETSWAP:
             try:hs.append(aged(self.telegram_read(),now))
             except Exception:pass
@@ -142,15 +160,21 @@ class Reader:
             if not any(h["venue"]==venue for h in hs):
                 hs.append(observation(venue,"unknown",now,reason="unknown"))
         # Detect a lifecycle/config race during file read before yielding any prices.
-        check=self.broker.status(w)
+        check=observe(w)
         if check["revision"]!=state["revision"]:
-            rows=[];last=None;applied=None;price_state="unknown";permissions="unknown"
+            rows=[];historical=[];last=None;applied=None;price_state="unknown";permissions="unknown"
             hs=[h|{"status":"unknown","reason":"unknown"} for h in hs]
+            diagnostic="state_changed"
         now=self.broker.clock()
         rows=[q for q in rows if q["observed_at"]<=now<q["expires_at"]]
-        if price_state=="fresh" and not rows:price_state="expired"
+        if not rows and historical:price_state="expired"
+        elif price_state=="fresh" and not rows:price_state="expired"
+        # Snapshot retained for display only, including quotes invalidated by a later error.
+        key=lambda q:(q["venue"],q["base"],q["quote"],q["amount"],q["buy_price"] is not None,q["sell_price"] is not None)
+        fresh_keys={key(q) for q in rows}
+        historical=[q for q in historical if key(q) not in fresh_keys and q["observed_at"]<=now]
         return dict(result="success",worker=w,server_time=now,state=check["state"],mode=check["mode"],
-                    price_state=price_state,quotes=[with_deviation(q) for q in rows],last_at=last,applied=applied,health=hs,permissions=permissions,
+                    price_state=price_state,diagnostic=diagnostic,quotes=[with_deviation(q) for q in rows],last_quotes=[with_deviation(q) for q in historical],last_at=last,applied=applied,health=hs,permissions=permissions,
                     slot=s,backup_available=available,selection_revision=selection_revision(w),
                     can_select=check["state"] in ("inactive","failed") and check["reboot_intent"] is False and s is not None,
                     revision=check["revision"],probe=probe)

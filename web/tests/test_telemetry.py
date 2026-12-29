@@ -19,6 +19,15 @@ def log_response():
     return dict(result="success",worker=W,available=True,page=0,more=False,
                 events=[dict(id="b"*32,at=1800000000,code="quote",block=123)])
 
+class DetailedEvents(unittest.TestCase):
+    def test_only_bounded_stage_details_cross_api(self):
+        data=log_response()
+        data["events"][0].update(stage="dex_quote",cycle=4,detail="timeout",duration_ms=123)
+        result=validate(dict(action="live_logs",worker=W,page=0),data)
+        self.assertEqual(result["events"][0]["cycle"],4)
+        data["events"][0]["detail"]="https://private.invalid/secret"
+        with self.assertRaises(ValueError):validate(dict(action="live_logs",worker=W,page=0),data)
+
 class TelemetryAPI(unittest.TestCase):
     def setUp(self):
         temp=TemporaryDirectory();self.addCleanup(temp.cleanup)

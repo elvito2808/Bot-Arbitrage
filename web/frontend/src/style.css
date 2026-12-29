@@ -111,7 +111,7 @@ td small {margin-top:4px;}
 .live-heading h2,.live-heading h3{margin:0}.live-heading small{font-size:.75em;font-weight:400}
 .live-state{display:inline-block;padding:3px 9px;border-radius:6px;border:1px solid currentColor;font-size:.78rem;text-transform:capitalize;color:#a8acb8}
 .live-state.fresh,.live-state.success{color:#49d9aa}.live-state.failed,.live-state.expired{color:#fb9a83}
-.live-state.stale,.live-state.unavailable{color:#efc878}.live-card .details dd{overflow-wrap:anywhere;min-width:0}
+.live-state.stale,.live-state.unavailable,.live-state.mixed{color:#efc878}.live-card .details dd{overflow-wrap:anywhere;min-width:0}
 .quote-card{padding:16px 0;border-top:1px solid #303747;margin-top:12px}.quote-card code{overflow-wrap:anywhere}
 .live-prices{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0}
 .live-prices>div{border:1px solid #303747;border-radius:8px;padding:12px;display:grid;gap:6px;overflow-wrap:anywhere}

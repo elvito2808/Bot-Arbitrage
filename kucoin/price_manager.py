@@ -290,14 +290,28 @@ class Manager:
         self.client = client if client is not None else KuCoin(Settings(freshness=validity))
         self._refresh_lock = Lock()
         self._frames = {}
+        self.observer = None
+
+    def _report(self, method, *args):
+        # Optional local projection only; it must never change producer outcomes.
+        try:
+            if self.observer is not None:getattr(self.observer,method)(*args)
+        except Exception:pass
 
     def _symbol(self, symbol, requests, stop):
+        started=self.cache.clock()
+        stage="kucoin_metadata"
         try:
             with read_budget(self.interval, stop):
                 metadata = self.client.symbol(symbol, refresh=True)
+                stage="kucoin_depth"
                 book = self.client.snapshot(symbol, refresh=True)
-        except (Unavailable, OSError, ArithmeticError, ValueError, TypeError, KeyError):
+        except (Unavailable, OSError, ArithmeticError, ValueError, TypeError, KeyError) as error:
+            message=str(error).lower()
+            reason="rate_limited" if "rate limit" in message else "timeout" if any(w in message for w in ("deadline","timeout","budget")) else "read_failed"
+            self._report("market_read",symbol,False,reason,self.cache.wall(),(self.cache.clock()-started)*1000,stage)
             return {}
+        self._report("market_read",symbol,True,"read_ok",self.cache.wall(),(self.cache.clock()-started)*1000,stage)
         frames = {}
         for request in requests:
             try:
@@ -338,7 +352,16 @@ class Manager:
                     self._frames.update(observed)
                     mono = self.cache.clock()
                     self._frames = {k: v for k, v in self._frames.items() if mono < v.expires_mono}
-                    self.cache.publish(self._frames)
+                    try:self.cache.publish(self._frames)
+                    except (OSError,ValueError,TypeError):
+                        self._report("market_publish_failed",tasks[task][0].symbol)
+                        raise
+                    if self.observer is not None:
+                        # Show only the same validated file frames the workers can consume.
+                        # No added exchange request or worker-side wait.
+                        verified=tuple(frame for request in tasks[task]
+                                       if (frame:=self.cache.read(request,validity=self.validity)) is not None)
+                        self._report("market_frames",tasks[task][0].symbol,verified)
             return True
         finally:
             self._refresh_lock.release()
