@@ -56,7 +56,7 @@ class NormalWorker:
         self.stage="recovery"
         if self.coordinator.pending(route):
             return self.coordinator.advance(route)
-        if not route.enabled or self.stop_requested() or route.active() is not True:
+        if not route.enabled or self.stop_requested() or route.active() is not True or route.admit() is not True:
             return "DISABLED"
         observations=[]
         self.last=()
@@ -76,6 +76,7 @@ class NormalWorker:
                 # independently observed prices; only a verified bounded plan
                 # may enter the coordinator.
                 observations.append((side,quote.buy_price if side=="buy" else quote.sell_price,market.display_price,None))
+                project(self,"market_price",route.name,"sell" if side=="buy" else "buy",market.display_price)
                 with read_budget(self.read_seconds,self.stop_event) if self.read_seconds else nullcontext():
                     self.stage="pricing"
                     dex=route.dex.plan(side,route.policy.amount,quote=quote)
@@ -101,10 +102,33 @@ class NormalWorker:
     def run(self,stop):
         self.stop_requested=stop.is_set
         self.stop_event=stop
+        previous=None
         while not stop.is_set():
+            control=getattr(self,"control",None)
+            if control is not None:
+                desired=control.desired(self.route.name)
+                try:pending=self.coordinator.pending(self.route)
+                except Exception as error:
+                    control.acknowledge(self.route.name,desired,"draining")
+                    project(self,"failure",self.route.name,self.cycle_number,"recovery",failure_detail(error))
+                    stop.wait(self.route.retry)
+                    continue
+                if desired["mode"]!="Normal" and not pending:
+                    stop.wait(.25)
+                    continue
+                if desired["revision"]!=previous:
+                    previous=desired["revision"]
+                    self.cycle_number=0
+                    self.last=()
+                active=desired["mode"]=="Normal" and desired["run"]
+                control.acknowledge(self.route.name,desired,"active" if active else "draining" if pending else "inactive")
+                if not active and not pending:
+                    stop.wait(.25)
+                    continue
             start=self.coordinator.clock()
             self.cycle_number+=1
             self.stage="cycle"
+            project(self,"cycle_started",self.route.name,self.cycle_number,self.route.policy.amount,"Normal")
             delay=self.route.interval
             try:
                 outcome=self.tick()
@@ -178,6 +202,7 @@ class PaperWorker:
         if frame is None:
             self.last=()
             return "SKIP"
+        project(self,"market_frame",self.name,frame)
         records=[]
         for side in ("buy","sell"):
             self.stage="pricing"
@@ -206,10 +231,29 @@ class PaperWorker:
         return "OBSERVED"
 
     def run(self,stop):
+        previous=None
         while not stop.is_set():
+            control=getattr(self,"control",None)
+            if control is not None:
+                desired=control.desired(self.name)
+                if desired["revision"]!=previous:
+                    # Only this route starts a new cycle generation, not the shared
+                    # price producer, sibling route, or paper inventory.
+                    previous=desired["revision"]
+                    self.cycle_number=0
+                    self.last=()
+                if desired["mode"]=="Normal" and control.normal_capable:
+                    stop.wait(.25)
+                    continue
+                active=desired["mode"]=="Dry-Run" and desired["run"]
+                control.acknowledge(self.name,desired,"active" if active else "inactive")
+                if not active:
+                    stop.wait(.25)
+                    continue
             start=self.clock()
             self.cycle_number+=1
             self.stage="cycle"
+            project(self,"cycle_started",self.name,self.cycle_number,self.request.amount,"Dry-Run")
             delay=self.interval
             try:
                 with read_budget(self.read_seconds,stop):
@@ -221,3 +265,29 @@ class PaperWorker:
                 project(self,"failure",self.name,self.cycle_number,self.stage,failure_detail(error))
                 project(self,"cycle",self.name,"ERROR",self.cycle_number,(self.clock()-start)*1000,self.stage)
             stop.wait(max(0,delay-(self.clock()-start)))
+
+
+def supervise(worker, stop, control, run):
+    """Keep the per-route loop recoverable by a new operator generation.
+
+    Unexpected crashes do not restart repeatedly and do not terminate the
+    sibling or shared price producer. A fresh explicit command retries only
+    the failed loop; any durable exposure goes through the ordinary recovery.
+    """
+    normal=isinstance(worker,NormalWorker)
+    name=worker.route.name if normal else worker.name
+    mode="Normal" if normal else "Dry-Run"
+    while not stop.is_set():
+        try:
+            run(stop)
+            if stop.is_set():return
+            raise RuntimeError("Worker returned before shutdown")
+        except Exception as error:
+            failed=control.desired(name)
+            project(worker,"failure",name,worker.cycle_number,"cycle",failure_detail(error))
+            while not stop.is_set():
+                desired=control.desired(name)
+                if desired["revision"]!=failed["revision"]:break
+                if desired["mode"]==mode or not control.normal_capable:
+                    control.acknowledge(name,desired,"failed")
+                stop.wait(.25)

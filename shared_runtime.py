@@ -45,6 +45,7 @@ class NormalSpec:
     read_budget:int=30
     token_current:object=None
     owner_fixed:bool=False
+    admit:object=lambda:True
 
 
 def verify_account(manager, account_client, credentials, uid):
@@ -105,7 +106,7 @@ def bind_normal(coordinator, manager, account_client, credentials, specs, stop):
             attempts,retry,interval=spec.settings.max_attempts,spec.retry_interval,spec.settings.interval
         route=Route(name,dex,market,spec.policy,attempts,retry,interval,spec.enabled,
                     lambda spec=spec: not stop.is_set() and spec.active() is True,
-                    spec.settings.balance_interval,spec.settings.liquidity_interval)
+                    spec.settings.balance_interval,spec.settings.liquidity_interval,spec.admit)
         coordinator.add(route)
         routes.append(route)
     # No orphan route may be silently left behind on restart.

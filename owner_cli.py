@@ -188,7 +188,7 @@ def approve(mode):
     save(BOT/"approved-mode",mode,group=cli.CONFIG.stat().st_gid)
 
 
-def action(command):
+def action(command,*,preserve_dry_workers=False):
     if command not in ("start", "stop", "restart", "status"):
         raise SetupError("Unsupported operation.")
     with cli.operator_lock():
@@ -201,14 +201,23 @@ def action(command):
             return
         if current == "active":
             if command == "start":
+                if not preserve_dry_workers:
+                    from independent_worker_operator import group_start
+                    group_start()
                 print("Already running.")
                 return
-            print(telegram.control(command+"_bot", request=REQUEST))
+            result=telegram.control(command+"_bot", request=REQUEST)
+            print(result)
+            if command=="stop" and result=="Stopped":
+                from independent_worker_operator import group_stop
+                group_stop()
             return
         require_stopped()
         with service_ownership(STATE):
             if command == "stop":
                 running(STATE, False)
+                from independent_worker_operator import group_stop
+                group_stop()
                 print("Stopped. Reboot intent cleared.")
                 return
             mode = cli.config(cli.CONFIG)[0].mode
@@ -222,6 +231,9 @@ def action(command):
             else:
                 prepare_dry_run()
             companion()
+            if not preserve_dry_workers:
+                from independent_worker_operator import group_start
+                group_start()
             approve(mode)
         print(telegram.control("start_bot", request=REQUEST))
 

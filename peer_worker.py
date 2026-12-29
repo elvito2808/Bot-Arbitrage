@@ -182,11 +182,11 @@ def run(worker, directory, stop, *, read=None, clock=time.time, interval=5, retr
                     msg=str(error).lower()
                     detail="rate_limited" if "429" in msg or "rate limit" in msg else "dns" if "dns resolution" in msg else "tls" if "tls verification" in msg else "timeout" if any(w in msg for w in ("timeout","deadline","budget")) else "invalid_response"
                     snapshot("unavailable", reason="rate_limited" if detail=="rate_limited" else "quote_failed",latency_ms=(time.monotonic()-started)*1000,detail=detail)
-                    LOG.warning("Peer %s quote unavailable", worker)
+                    LOG.warning("Peer %s cycle %s stage=dex_quote failure=%s", worker, sequence, detail)
                     wait(retry)
                     continue
                 snapshot("quote", quote=q,latency_ms=(time.monotonic()-started)*1000)
-                LOG.info("Peer %s quote observed at block %s", worker, q["block"])
+                LOG.info("Peer %s cycle %s %s/%s amount=%s buy=%s sell=%s block=%s (read-only; no arbitrage execution)", worker, sequence, q.get("base","?"), q.get("quote","?"), q.get("amount","unavailable"), q.get("buy_price","unavailable"), q.get("sell_price","unavailable"), q.get("block","unavailable"))
                 wait(interval)
         finally:
             snapshot("stopped")

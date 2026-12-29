@@ -236,7 +236,8 @@ class History:
                     if count<=1:raise
                     records.pop()
 
-    def totals(self,mode):
+    def totals(self,mode,*,routes=None):
+        if routes is not None and (not routes or not set(routes)<=set(ROUTES)):raise ValueError("Unknown route filter")
         with self._open(mode) as db,localcontext() as ctx:
             ctx.prec=180
             table_name,join,start,settled=self._layout(db,mode)
@@ -248,7 +249,10 @@ class History:
             stats=dict(count=0,complete=0,active=0,pnl_known=0,pnl_unknown=0,pnl=None,daily_count=0,
                        daily_pnl_known=0,daily_pnl_unknown=0,daily_pnl=None,undated=0)
             total=daily=Decimal(0)
-            for r in db.execute(f"SELECT {cols} FROM {table_name}{join} LIMIT ?",(MAX_SUMMARY_ROWS+1,)):
+            names={"m.USDT":("METIS","METIS/m.USDT","m.USDT"),"m.USDC":("METIS/m.USDC","m.USDC"),"USDC.e":("ORBS/USDC.e","USDC.e")}
+            selected=tuple(n for r in routes for n in names[r]) if routes is not None else ()
+            where=" WHERE t.worker IN ("+",".join("?" for _ in selected)+")" if selected else ""
+            for r in db.execute(f"SELECT {cols} FROM {table_name}{join}{where} LIMIT ?",(*selected,MAX_SUMMARY_ROWS+1)):
                 market(r["worker"]);state=r["state"]
                 if state not in STATES:raise ValueError()
                 stats["count"]+=1

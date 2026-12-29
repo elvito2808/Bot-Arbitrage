@@ -24,7 +24,7 @@ def worker_logging(worker, directory="logs", level="INFO", *, chain_id="N/A"):
     errors.setLevel(logging.ERROR)
     console = logging.StreamHandler()
     console.setLevel(logging.INFO)
-    for handler, format_string in ((general, plain), (errors, dated), (console, dated)):
+    for handler, format_string in ((general, dated), (errors, dated), (console, dated)):
         handler.setFormatter(logging.Formatter(format_string, defaults=context))
         logger.addHandler(handler)
     trade = RotatingFileHandler(folder / "trades.log", maxBytes=50 * 1024**2,
