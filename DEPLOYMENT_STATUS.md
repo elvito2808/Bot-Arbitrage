@@ -8,10 +8,10 @@ Last owner observation: 2026-12-29 (owner supplied successful QS07 release activ
 | VPS runtime slot | 1352dc8f2d1fb78acb4549bb030c06bc5e62b038 (QS07; pointer and catalog active match) |
 | Previous runtime slot | e5ef9d895607b5c85e2aaff6bb13734f021d535c (F11; catalog previous; retain) |
 | Public proxy deployment revision | f63d4a241b1633e637665b12ff90b561197d6be7 (F10; owner VPS output PASS) |
-| F10 public URL | https://bot.elvito.site — owner confirmed post-F11 login; post-QS07 desktop/mobile login pending |
+| F10 public URL | https://bot.elvito.site — owner confirmed post-F11 login; post-QS07 desktop login observed (owner screenshot); mobile login pending |
 | Security | Password + TOTP, TLS on loopback, Cloudflare origin key/firewall, no extra Access login; trial Dry-Run verified at switch |
 | QS07 runtime deployment | All five VPS release gates PASS; verified backup and atomic switch PASS; local TLS health OK; activation PASS |
-| Workers | Output appears inactive for all four; service labels partly garbled, precise states and market readiness not independently established. No real orders authorized. |
+| Workers | Owner Workers screenshot after QS07 shows all four inactive, NetSwap and QuickSwap configured Dry-Run/shared, boot intent Do not run; successful worker start and market readiness pending. No real orders authorized. |
 | Maintenance | Catalog active matches pointer; previous recorded; upstream unknown; no pending/running maintenance |
 | F09-B / QS07 | Full panel/worker acceptance pending; shared NetSwap/QuickSwap Dry-Run trial and read-only peer checks pending |
 | TLS expiry | 2027-03-24, manual DNS-01 renewal needed before expiration |
@@ -36,6 +36,19 @@ Keep the hard trial guard and credential isolation intact. Follow
 for owner-local configuration and Dry-Run start. No Normal activation or
 real trade is authorized. Do not remove any slots until acceptance and
 separate reviewed retention checks.
+
+## Owner-approved session verification correction (2026-12-29)
+
+Owner reported that the five-minute Verify window blocked a Start request
+and supplied the desktop Workers/Security panels showing the logged-in
+owner and successful verification. The owner explicitly approved removal
+of the separate Verify expiry and repeated verification during a valid
+authenticated session. Password + MFA login, existing idle/absolute
+session expiry and all other security, financial and Dry-Run guards
+remain. The updated release is prepared separately; no new VPS switch
+or successful Worker start is inferred from this report.
+See [session policy](deploy/HTTPS-TRIAL.md#owner-approved-session-policy-2026-12-29).
+The full shared Dry-Run acceptance remains pending.
 
 ## Historical QS07 failed VPS test gate (2026-12-29)
 

@@ -41,7 +41,10 @@ with tempfile.TemporaryDirectory() as state:
             page.get_by_role("button",name="Sign in").click()
             page.get_by_text("Enabled · authenticator").wait_for()
             page.get_by_text("Current session",exact=True).last.wait_for()
-            page.get_by_role("button",name="Verify for five minutes").wait_for()
+            page.get_by_text("Available for the authenticated session").wait_for()
+            assert page.get_by_role("button",name="Verify for five minutes").count()==0
+            assert page.get_by_text("Protected actions verified until").count()==0
+            assert page.get_by_label("Authenticator code").count()==0
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
             page.get_by_role("button",name="Sign out").click()
             page.get_by_role("heading",name="Sign in",exact=True).wait_for()
