@@ -1,6 +1,6 @@
 # Deployment state — authoritative last observation, not live telemetry
 
-Last owner observation: 2026-12-29 (owner supplied session-verification release status and inactive trading-service diagnostic). Update this record after every confirmed deployment or rollback (including separate infrastructure changes). Git HEAD is never a substitute for the live `current` pointer.
+Last owner observation: 2026-12-29 (owner supplied session-verification release status and shared Dry-Run preflight diagnostic). Update this record after every confirmed deployment or rollback (including separate infrastructure changes). Git HEAD is never a substitute for the live `current` pointer.
 
 | Item | Last verified/reported value |
 |---|---|
@@ -11,7 +11,7 @@ Last owner observation: 2026-12-29 (owner supplied session-verification release 
 | F10 public URL | https://bot.elvito.site — owner confirmed post-F11 login; post-QS07 and post-session-correction desktop panel observed (owner screenshots); mobile login pending |
 | Security | Password + TOTP, TLS on loopback, Cloudflare origin key/firewall, no extra Access login; trial Dry-Run verified at switch |
 | Runtime deployment | QS07 release gates/backup/switch/health observed PASS; session-verification candidate active confirmed from pointer/catalog (full latest activation transcript not supplied) |
-| Workers | Desktop shows Dry-Run/shared, all four inactive, no boot intent. Owner confirmed metis-bot ActiveState=inactive, SubState=dead, MainPID=0, Result=success, ExecMainStatus=0, NRestarts=0; shared-balances.json exists. Start outcome unverified; root cause and actual readiness pending. No real orders authorized. |
+| Workers | Desktop shows Dry-Run/shared, all four inactive, no boot intent. Owner confirmed metis-bot ActiveState=inactive, SubState=dead, MainPID=0, Result=success, ExecMainStatus=0, NRestarts=0; shared-balances.json exists. Start audit requested/unverified; shared preflight and approval configuration fail with FileNotFoundError before systemd execution. Missing saved QuickSwap profile is indicated by the reviewed read path; owner save and acceptance pending. No real orders authorized. |
 | Maintenance | Catalog active matches pointer; previous recorded; upstream unknown; no pending/running maintenance |
 | F09-B / QS07 | Full panel/worker acceptance pending; shared NetSwap/QuickSwap Dry-Run trial and read-only peer checks pending |
 | TLS expiry | 2027-03-24, manual DNS-01 renewal needed before expiration |
@@ -52,10 +52,22 @@ unknown and no pending/running maintenance. The Workers screenshot no
 longer shows the old Verify-expired notice; it reports waiting for a
 verified service outcome and an unverified outcome. The fixed service
 show values confirm stopped state, no PID, success result, zero restarts
-and exit status zero at observation. The paper allocation file exists,
-but validity, preflight, exact command outcome and startup history are
-not established. Do not retry blindly or modify security or execution
-guards. Read-only diagnosis and Dry-Run acceptance are pending.
+and exit status zero at observation. The paper allocation file exists. Subsequent owner read-only diagnostics
+show empty ExecMainStartTimestamp and ExecMainExitTimestamp, and recent
+Start actions audit as requested then unverified. Under root and the
+metis-bot UID, Dry-Run mode, shared selection, separate QuickSwap peer stop,
+paper inventory and legacy history checks passed. Shared preflight and
+approval configuration raised FileNotFoundError; current plan approval was
+absent or did not match. The reviewed preflight reads the saved QuickSwap
+profile before approval; the other required inputs passed independent
+checks, indicating the missing saved QuickSwap configuration profile.
+The owner can save the already-approved 0.2 USDT profit threshold, 0.5 POL
+fee cap and 5 POL reserve in Configuration > QuickSwap, without changing
+the fixed market or inventing new policy. Verify Saved profile, then
+perform an explicit Dry-Run Start from the panel. Actual save, startup and
+market readiness have not yet been observed. No runtime redeployment or
+change to security or execution guards is needed for this configuration
+correction.
 See [session policy](deploy/HTTPS-TRIAL.md#owner-approved-session-policy-2026-12-29).
 The full shared Dry-Run acceptance remains pending.
 
