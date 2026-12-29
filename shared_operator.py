@@ -13,7 +13,7 @@ from shared_control import selected, stopped_history, journal_binding, verify_pe
 from execution_journal import service_ownership
 from service_setup import BOT, STATE, save, account, verify_exchange, SetupError
 from dex.netswap import cli
-from paper_trading import read_balances
+from paper_trading import read_balances, default_shared_balances
 from shared_workers import paper_inventory
 import owner_cli
 
@@ -59,10 +59,14 @@ def configure_paper():
         if path.exists():
             values=paper_inventory(json.loads(path.read_text()))
         else:
-            values=read_balances(BOT/"balances.json")
-            values["QuickSwap"]={}
+            values=default_shared_balances()
+            # Preserve explicitly configured legacy balances; do not silently
+            # replace an owner's custom or zero allocation.
+            if (BOT/"balances.json").exists():
+                for venue,assets in read_balances(BOT/"balances.json").items():
+                    values[venue].update(assets)
         print("Paper inventory only. Existing stored ledger balances and trade history will not be reset.")
-        for venue,assets in (("QuickSwap",("ORBS","USDC.e","POL")),("KuCoin",("ORBS",))):
+        for venue,assets in default_shared_balances().items():
             for asset in assets:
                 current=values[venue].get(asset)
                 entered=input(f"Paper {venue} {asset}"+(f" [{current}]" if current is not None else " (explicit value required)")+": ").strip()
@@ -72,6 +76,37 @@ def configure_paper():
         if input("Save initial allocation for missing paper assets only? [y/N] ").strip().lower()!="y":return
         save(path,json.dumps(values,default=str),group=cli.CONFIG.stat().st_gid)
         print("Saved initial allocation; existing assets and history preserved.")
+
+
+def restore_default_paper():
+    """Explicit local reallocation; no start, no real balance changes."""
+    with cli.operator_lock():
+        with service_ownership(STATE):
+            owner_cli.require_stopped()
+            if (STATE/"running").is_file():raise SetupError("Safe Stop first")
+            verify_peer_stopped();stopped_history(STATE)
+            if not selected() or cli.config(cli.CONFIG)[0].mode!="Dry-Run":
+                raise SetupError("Select shared Dry-Run first")
+            values=default_shared_balances()
+            for venue,assets in values.items():
+                print(venue, ", ".join(f"{asset}={amount}" for asset,amount in assets.items()))
+            print("This replaces the listed current and initial hypothetical balances. Existing simulated trade history is preserved.")
+            if input("Apply these Dry-Run defaults now? [y/N] ").strip().lower()!="y":return
+            path=BOT/"shared-balances.json"
+            if path.exists():
+                existing=paper_inventory(json.loads(path.read_text()))
+                if "KCS" in existing["KuCoin"]:
+                    values["KuCoin"]["KCS"]=str(existing["KuCoin"]["KCS"])
+            save(path,json.dumps(values),group=cli.CONFIG.stat().st_gid)
+        # The child holds the service/execution locks and writes SQLite as its
+        # owner. Keep the operator fence across both phases.
+        try:
+            subprocess.run(["/usr/sbin/runuser","-u","metis-bot","--",
+                 "/opt/metis-bot/.venv/bin/python","-EsB","-m","shared_service","--restore-paper-defaults"],
+                 cwd="/opt/metis-bot",check=True,capture_output=True,timeout=20)
+        except (OSError,subprocess.SubprocessError):
+            raise SetupError("Initial allocation saved; ledger update not verified. Keep stopped and inspect Balances before retry.") from None
+        print("Dry-Run inventory restored. History retained. Start explicitly; the first observation refreshes the panel.")
 
 
 def prepare_journal():
@@ -140,12 +175,12 @@ def quotes():
 def menu():
     if os.geteuid()!=0:raise SetupError("Use the local root owner CLI")
     actions={"1":lambda:edit(GENERAL),"2":lambda:edit(QUICKSWAP),"3":configure_paper,
-             "4":prepare_journal,"5":configure_credentials,"6":history,"7":quotes}
+             "4":prepare_journal,"5":configure_credentials,"6":history,"7":quotes,"8":restore_default_paper}
     while True:
         try:
             choice=input("\nSHARED EXECUTION\n1. Shared service & KuCoin validity\n2. QuickSwap settings\n"
                         "3. Paper allocation\n4. Initialize Polygon journal\n5. Local Normal credentials\n"
-                        "6. Shared balances/history and recovery status\n7. QuickSwap live quotes and connection status\n0. Back\n> ").strip()
+                        "6. Shared balances/history and recovery status\n7. QuickSwap live quotes and connection status\n8. Restore default Dry-Run inventory\n0. Back\n> ").strip()
             if choice=="0":return
             if choice in actions:actions[choice]()
         except (KeyboardInterrupt,EOFError):return

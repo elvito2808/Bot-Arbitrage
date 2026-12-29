@@ -17,6 +17,13 @@ ASSETS = {"NetSwap": {"METIS", "m.USDT"},
           "KuCoin": {"METIS", "USDT"}}
 
 
+def default_shared_balances():
+    """Owner-approved initial hypothetical inventory (a fresh mapping)."""
+    return {"NetSwap":{"METIS":"3000","m.USDT":"5000","m.USDC":"5000"},
+            "QuickSwap":{"ORBS":"100000","USDC.e":"5000","POL":"20"},
+            "KuCoin":{"METIS":"3000","USDT":"15000","ORBS":"100000"}}
+
+
 def read_balances(path):
     try:
         raw = json.loads(Path(path).read_text(), parse_float=Decimal)

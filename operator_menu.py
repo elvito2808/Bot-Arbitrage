@@ -192,12 +192,13 @@ def kucoin_menu():
 
 def balances_menu():
     if not selected():return owner.balances()
-    from shared_operator import history,configure_paper
+    from shared_operator import history,configure_paper,restore_default_paper
     while True:
-        choice=input("\nBALANCES\n1. Shared inventory and history\n2. Paper allocation (Dry-Run)\n0. Back\n> ").strip()
+        choice=input("\nBALANCES\n1. Shared inventory and history\n2. Paper allocation (Dry-Run)\n3. Restore default Dry-Run inventory\n0. Back\n> ").strip()
         if choice=="0":return
         if choice=="1":guarded(history)
         elif choice=="2":guarded(configure_paper)
+        elif choice=="3":guarded(restore_default_paper)
 
 
 def telegram_settings():

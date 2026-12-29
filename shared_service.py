@@ -101,6 +101,62 @@ def migrate_paper(path,initial,ownership):
     return values
 
 
+def restore_paper_defaults(config_dir,state,ownership,*,config_owner=0):
+    """Stopped-only service-account operation. Never touch Normal journals."""
+    from paper_trading import PaperLedger, default_shared_balances
+    from dex.netswap.service import config
+    import stat
+    if ownership() is not True or (state/"running").is_file():
+        raise ReadinessError("Safe Stop first")
+    if config(config_dir/"service.json")[0].mode!="Dry-Run":
+        raise ReadinessError("Select Dry-Run first")
+    stopped=journal_binding(state)[1]
+    if stopped:raise ReadinessError("Resolve open execution history first")
+    values=paper_inventory(read_config(config_dir/"shared-balances.json",private=True,owner=config_owner))
+    defaults=paper_inventory(default_shared_balances())
+    if any(values[venue][asset]!=amount for venue,assets in defaults.items() for asset,amount in assets.items()):
+        raise ReadinessError("Explicit default allocation required")
+    path=state/"paper.sqlite3"
+    if not path.exists():
+        if path.is_symlink():raise ReadinessError("Untrusted paper history")
+        mask=os.umask(0o077)
+        try:PaperLedger(path,values)
+        finally:os.umask(mask)
+    info=path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_nlink!=1 or info.st_mode&0o077:
+        raise ReadinessError("Untrusted paper history")
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=rw",uri=True)) as db, db:
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS paper_reallocations (id INTEGER PRIMARY KEY, at REAL NOT NULL, before TEXT NOT NULL, restored TEXT NOT NULL)")
+        old={};restored={}
+        for table in ("paper_inventory","paper_initial_inventory"):
+            row=db.execute(f"SELECT balances FROM {table} WHERE id=1").fetchone()
+            if row is None:raise ReadinessError("Existing paper inventory requires review")
+            old[table]=json.loads(row[0])
+            # Preserve optional KCS, which is not part of this owner instruction.
+            updated={venue:dict(assets) for venue,assets in values.items()}
+            if "KCS" in old[table]["KuCoin"]:
+                updated["KuCoin"]["KCS"]=old[table]["KuCoin"]["KCS"]
+            restored[table]=paper_inventory(updated)
+            db.execute(f"UPDATE {table} SET balances=? WHERE id=1",
+                       (json.dumps(restored[table],default=str),))
+        db.execute("INSERT INTO paper_reallocations(at,before,restored) VALUES (?,?,?)",
+                   (time(),json.dumps(old),json.dumps(restored,default=str)))
+    # Invalidate only the old Dry-Run display sample. The next actual engine
+    # observation publishes immediately; Normal sample and events remain.
+    try:
+        display=state/telemetry.FILE
+        data=telemetry.safe_read(display,os.geteuid())
+        if data["worker_id"]==NETSWAP and data["schema_version"]==1:
+            for field in ("stored_balances","balance_sampled_at"):
+                data.get(field,{}).pop("Dry-Run",None)
+            if data.get("balance") and data["balance"]["mode"]=="Dry-Run":
+                data["balance"]=None
+            telemetry.atomic(display,data)
+    except (FileNotFoundError,ValueError,TypeError,KeyError):pass
+
+
 def quick_settings(p):
     def wei(key):
         n,d=D(p[key]).as_integer_ratio()
@@ -326,7 +382,7 @@ def main():
     """Only explicit local bootstrap under installed service account & locks."""
     import sys
     from execution_journal import service_ownership, execution_ownership
-    if os.geteuid()==0 or sys.argv[1:] not in (["--bootstrap-polygon"],["verify"]):
+    if os.geteuid()==0 or sys.argv[1:] not in (["--bootstrap-polygon"],["--restore-paper-defaults"],["verify"]):
         raise SystemExit("Use the protected local owner CLI or installer.")
     try:
         state=Path("/var/lib/metis-bot")
@@ -337,8 +393,11 @@ def main():
             return
         with service_ownership(state),execution_ownership() as held:
             if (state/"running").is_file():raise ReadinessError("Safe Stop first")
-            bootstrap_polygon(Path("/etc/metis-bot"),state,held)
-    except Exception:raise SystemExit("Polygon bootstrap blocked; verify stopped state and history.") from None
+            if sys.argv[1]=="--restore-paper-defaults":
+                if not selected():raise ReadinessError("Shared execution required")
+                restore_paper_defaults(Path("/etc/metis-bot"),state,held)
+            else:bootstrap_polygon(Path("/etc/metis-bot"),state,held)
+    except Exception:raise SystemExit("Local operation blocked; verify stopped state and history.") from None
 
 
 if __name__=="__main__":main()
