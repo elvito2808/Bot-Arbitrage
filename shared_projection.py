@@ -31,6 +31,12 @@ class Projection:
         self.mode_lock=Lock()
         self.cycle_records={}
         self.market_status={}
+        self.market_issues={}
+        from logging_utils import SharedMetisCycleLog
+        active={stable:route for stable,route in (("m.USDT",settings),("m.USDC",settings.usdc))
+                if route is not None and route.enabled}
+        self.metis_report=SharedMetisCycleLog({stable:route.amount for stable,route in active.items()},
+                            min((route.interval for route in active.values()),default=settings.interval))
         self.manager.observer=self
         directory=Path(state)/"shared-quickswap"
         directory.mkdir(mode=0o700,exist_ok=True)
@@ -49,6 +55,8 @@ class Projection:
 
     def close(self):
         self.manager.observer=None
+        try:self.flush_logs(force=True)
+        except Exception:pass
         self.quick_sink.close()
         for pair in self.loggers.values():
             for adapter in pair:
@@ -56,7 +64,11 @@ class Projection:
                     adapter.logger.removeHandler(handler)
                     handler.close()
 
-    def cycle_started(self,name,number,amount,mode):
+    def flush_logs(self, *, force=False):
+        if "METIS" in self.loggers:
+            self.metis_report.flush(self.loggers["METIS"][0],force=force)
+
+    def cycle_started(self,name,number,amount,mode,generation=None):
         worker=QUICKSWAP if name=="ORBS/USDC.e" else NETSWAP
         # The same publisher reflects the actual selected Worker mode, not the
         # shared host's Normal capability.
@@ -70,7 +82,7 @@ class Projection:
                     else:finance.clear(market(name))
                     sink=self.sink(name)
                     if sink:sink.send("config",(mode,self.versions[worker]))
-        self.cycle_records[name]=dict(number=number,amount=amount,mode=mode,dex={},cex={},directions={})
+        self.cycle_records[name]=dict(number=number,amount=amount,mode=mode,generation=generation,started=monotonic(),dex={},cex={},directions={})
 
     def market_price(self,name,side,value):
         record=self.cycle_records.get(name)
@@ -84,6 +96,12 @@ class Projection:
         record=self.cycle_records.get(name)
         if record is not None:
             record["dex"]={"buy":q.buy_price,"sell":q.sell_price}
+            if name=="ORBS/USDC.e" and type(q.buy) is int and type(q.sell) is int and type(q.amount) is int and q.amount>0:
+                from owner_pricing import QUICKSWAP_NETWORK_USDT
+                volume=Decimal(q.amount)/10**18
+                cost=Decimal(q.buy)/10**6+QUICKSWAP_NETWORK_USDT
+                proceeds=Decimal(q.sell)/10**6-QUICKSWAP_NETWORK_USDT
+                record["dex_final"]=dict(buy=cost/volume,sell=proceeds/volume,buy_total=cost,sell_total=proceeds)
             record["block"]=q.block
             if isinstance(q.block,str) and q.block.startswith("0x"):
                 try:record["block"]=int(q.block,16)
@@ -109,15 +127,30 @@ class Projection:
         sink=self.sink(name)
         if not sink:return
         self.market_status[symbol]=ok
+        if ok:
+            # Successful network read is not proof of a usable full-volume price.
+            self.market_issues.pop((symbol,None),None)
         sink.send("health",observation("KuCoin","success" if ok else "failed",at,
                   latency_ms=duration,reason=reason,source="price_producer"))
         _event(sink,"cex_ok" if ok else "cex_failed",route=symbol,stage=stage,duration_ms=duration,
                **({} if ok else {"detail":reason if reason in ("rate_limited","timeout") else "unavailable"}))
         notify.health("KuCoin","Read succeeded" if ok else "Read failed")
 
+    def market_failure(self,symbol,stage,reason,detail,amount,side):
+        # Both codes are fixed classifications from the public producer.
+        self.market_issues[symbol,amount]=reason
+        name="ORBS/USDC.e" if symbol=="ORBS-USDT" else "METIS"
+        sink=self.sink(name)
+        _event(sink,"cex_price_failed",route=symbol,stage=stage,detail=detail)
+        if name in self.loggers:
+            self.loggers[name][0].error("KuCoin %s: %s (%s; amount=%s, side=%s)",
+                symbol,reason,stage,amount if amount is not None else "all",
+                side if side is not None else "both")
+
     def market_publish_failed(self,symbol):
         sink=self.sink("ORBS/USDC.e" if symbol=="ORBS-USDT" else "METIS")
         if sink:sink.send("invalidate_quotes","KuCoin")
+        self.market_failure(symbol,"publish","cache_write_failed","storage",None,None)
         _event(sink,"cache_publish_failed",route=symbol,stage="publish",detail="storage")
 
     def market_frames(self,symbol,frames):
@@ -126,10 +159,11 @@ class Projection:
         if not sink:return
         sink.send("invalidate_quotes","KuCoin")
         if not frames:
-            if self.market_status.get(symbol):
+            if self.market_status.get(symbol) and not any(key[0]==symbol for key in self.market_issues):
                 _event(sink,"cex_price_failed",route=symbol,stage="kucoin_price",detail="no_usable_price")
             return
         for frame in frames:
+            self.market_issues.pop((symbol,frame.amount),None)
             row=dict(venue="KuCoin",base=frame.symbol.split("-")[0],quote="USDT",amount=str(frame.amount),
                 buy_price=str(frame.buy.gross/frame.amount),sell_price=str(frame.sell.gross/frame.amount),
                 buy_cost=str(frame.buy.gross),sell_revenue=str(frame.sell.gross),reserve_base=None,reserve_quote=None,
@@ -149,6 +183,9 @@ class Projection:
         if record is not None:
             record["directions"][side]=dict(estimate=profit,bounded=profit,threshold=policy.threshold,
                 funding="checked on admission",decision="candidate" if profit>policy.threshold else "below_threshold")
+            if name!="ORBS/USDC.e":
+                first,second=(dex,market_plan) if side=="buy" else (market_plan,dex)
+                record["directions"][side]["totals"]=(-first.cash_floor,second.cash_floor,profit)
         if not hasattr(self,"modes") or self.modes[NETSWAP]=="Normal":
             finance.normal(name,side,policy,dex,market_plan,profit,clock)
         self._notice(name,side,policy.amount,profit,policy.threshold)
@@ -160,6 +197,8 @@ class Projection:
             record["directions"][side]=dict(estimate=result.estimated_profit,bounded=result.bounded_profit,
                 threshold=threshold,funding=result.funding,decision="unavailable" if eligible is None else
                 "below_threshold" if eligible<=threshold else "candidate" if result.funding=="sufficient" else "not_funded")
+            if name!="ORBS/USDC.e" and result.estimated_profit is not None:
+                record["directions"][side]["totals"]=(buy.gross+buy.observed_cost,sell.gross-sell.observed_cost,result.estimated_profit)
         if not hasattr(self,"modes") or self.modes[NETSWAP]=="Dry-Run":
             finance.paper(name,side,buy,sell,result,threshold,clock)
         self._notice(name,side,buy.target,result.estimated_profit,threshold)
@@ -198,14 +237,28 @@ class Projection:
                 logger.warning("Cycle %s %s: %s (%s)",number,name,result,stage)
             elif result=="filled_dry_run":trades.info("Hypothetical fill recorded in paper journal")
             record=self.cycle_records.pop(name,None)
-            if record is not None:
+            if record is not None and name in ("METIS","METIS/m.USDC"):
+                record["outcome"]=result
+                stable="m.USDT" if name=="METIS" else "m.USDC"
+                self.metis_report.add(self.loggers["METIS"][0],stable,record)
+            elif record is not None:
                 def value(x):
                     # Only numeric engine observations, never raw endpoint or error strings.
                     return format(x,"f") if isinstance(x,Decimal) and x.is_finite() else str(x) if type(x) is int else "unavailable"
                 def prices(book):
                     return "buy="+value(book.get("buy"))+" sell="+value(book.get("sell"))
                 parts=[f"Cycle {number} {name} [{record['mode']}] amount={value(record['amount'])} block={value(record.get('block'))}",
-                       "DEX "+prices(record["dex"]),"KuCoin "+prices(record["cex"])]
+                       "DEX "+prices(record["dex"])]
+                final=record.get("dex_final")
+                if final is not None:
+                    parts.append("DEX final "+prices(final)+" USDT/ORBS (total buy="+value(final["buy_total"])+
+                                 " sell="+value(final["sell_total"])+" USDT; fixed network cost included)")
+                parts.append("KuCoin "+prices(record["cex"]))
+                if result=="SKIP" and stage=="kucoin_price":
+                    issues=getattr(self,"market_issues",{})
+                    symbol="ORBS-USDT" if name=="ORBS/USDC.e" else "METIS-USDT"
+                    issue=issues.get((symbol,None)) or issues.get((symbol,record["amount"]))
+                    parts.append("KuCoin status="+(issue or "no_current_valid_frame"))
                 for side in ("buy","sell"):
                     row=record["directions"].get(side)
                     label="Buy DEX / Sell KuCoin" if side=="buy" else "Sell DEX / Buy KuCoin"

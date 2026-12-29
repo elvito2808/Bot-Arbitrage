@@ -128,3 +128,27 @@ has been performed. The mixed-mode web financial summary remains
 single-mode and protected plan/RPC configuration still requires a stopped
 host. See [owner CLI](deploy/OPERATOR-CLI.md). The last observed runtime SHA
 above is unchanged until the owner supplies new status output.
+
+## Owner-observed live CLI regression (2026-12-29)
+
+The owner supplied live NetSwap and QuickSwap Dry-Run console excerpts.
+NetSwap's two DEX routes and METIS-USDT prices were observed and negative
+estimated profit calculated. The new flattened console format conflicts
+with the prior owner-approved METIS-LOG-FORMAT-001; this revision restores
+the exact established multiline labels, ordering and precision, including
+the combined report for contemporaneous route cycles. Neither route waits
+for the other to evaluate or trade. Unmatched cycles are displayed as
+incomplete rather than combining old price data. Tail suppresses recurring
+file headers. QuickSwap had valid router DEX buy/sell prices for 10,000 ORBS
+but repeatedly skipped at kucoin_price with no valid ORBS-USDT cache frame.
+The excerpt alone cannot distinguish REST, metadata, depth, time, pricing
+or cache rejection. No live VPS probe has been observed in this revision.
+The fixed 0.004471 USDT cost is now shown in the DEX-only final price and
+total even when the exchange frame is unavailable; pool fee is already
+included by the router. No trade or stale price fallback is introduced.
+Producer failures now retain bounded, fixed stage/reason diagnostics per
+symbol/amount. An actual VPS public ORBS metadata/depth/price test remains
+necessary to establish the underlying live cause. Exact active/previous
+slot SHA remains unverified by the provided console excerpts; do not infer
+it from main. The trial remains Dry-Run; no Normal activation or real
+trade authorized.

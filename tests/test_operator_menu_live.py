@@ -30,7 +30,7 @@ class OperatorConsoleTests(TestCase):
 
     def test_streams_only_new_records_and_interrupt_is_safe(self):
         args=command(NETSWAP,"console",shared=True,usdc=True,state=Path("/fixture"))
-        self.assertEqual(args[-5:-2],["-n","0","-F"])
+        self.assertEqual(args[-6:-2],["-q","-n","0","-F"])
         self.assertEqual(args[-2:],["/fixture/logs/METIS/arbitrage_bot.log","/fixture/logs/METIS_USDC/arbitrage_bot.log"])
         q=command(QUICKSWAP,"console",shared=True)
         self.assertTrue(q[-1].endswith("QUICKSWAP/arbitrage_bot.log"))
@@ -62,3 +62,69 @@ class OperatorConsoleTests(TestCase):
         self.assertIn("Sell DEX / Buy KuCoin: not evaluated",text)
         self.assertIn("filled_dry_run",text)
         self.assertNotIn("ORBS/USDC.e",p.cycle_records)
+
+
+    def test_quickswap_final_dex_totals_available_even_without_kucoin(self):
+        p=object.__new__(Projection)
+        logger,trades=Mock(),Mock()
+        p.loggers={"ORBS/USDC.e":(logger,trades)}
+        p.cycle_records={}
+        p.market_issues={("ORBS-USDT",None):"stale_or_future_snapshot"}
+        p.sink=lambda _:None
+        p.cycle_started("ORBS/USDC.e",7,D(10000),"Dry-Run")
+        p.quote("ORBS/USDC.e",Mock(buy_price=D("0.0054755340"),sell_price=D("0.0054387122"),block=17,
+                amount=10000*10**18,buy=54755340,sell=54387122),None,None,None)
+        p.cycle("ORBS/USDC.e","SKIP",7,20,"kucoin_price")
+        line=logger.info.call_args.args[0]
+        self.assertIn("DEX final buy=0.0054759811 sell=0.0054382651",line)
+        self.assertIn("total buy=54.759811 sell=54.382651 USDT",line)
+        self.assertIn("KuCoin buy=unavailable sell=unavailable",line)
+        self.assertIn("KuCoin status=stale_or_future_snapshot",line)
+        self.assertIn("Buy DEX / Sell KuCoin: not evaluated",line)
+
+    def test_shared_metis_preserves_exact_owner_cycle_order_and_totals(self):
+        from logging_utils import SharedMetisCycleLog
+        p=object.__new__(Projection)
+        logger,trades=Mock(),Mock()
+        p.loggers={"METIS":(logger,trades),"METIS/m.USDC":(Mock(),Mock())}
+        p.cycle_records={}
+        p.sink=lambda _:None
+        p.metis_report=SharedMetisCycleLog({"m.USDC":D(50),"m.USDT":D(50)},5)
+        for name,price,buy_total,sell_total in (("METIS","0.80280864","40.140432","39.860129"),
+                                                ("METIS/m.USDC","0.60210648","30.105324","29.895097")):
+            p.cycle_started(name,7,D(50),"Dry-Run","revision")
+            p.quote(name,Mock(buy_price=D(price),sell_price=D("0.79720258" if name=="METIS" else "0.59790194"),block=17),None,None,None)
+            p.market_price(name,"buy",D("1"));p.market_price(name,"sell",D("0.99"))
+            with patch("shared_projection.finance.paper"),patch.object(p,"_notice",create=True):
+                for side,cost,proceeds in (("buy",D(buy_total),D("49.450000")),("sell",D("50.050000"),D(sell_total))):
+                    b=Mock(target=D(50),gross=cost,observed_cost=D(0))
+                    s=Mock(gross=proceeds,observed_cost=D(0))
+                    p.paper(name,side,b,s,Mock(estimated_profit=proceeds-cost,bounded_profit=None,funding="sufficient"),D(25),lambda:1)
+            p.cycle(name,"OBSERVED",7,20,"pricing")
+            if name=="METIS":logger.info.assert_not_called()
+        self.assertEqual([x.args[0] for x in logger.info.call_args_list],[
+            "Starting arbitrage check cycle",
+            "Netswap Metis_m.USDC prices: Sell=0.59790194, Buy=0.60210648",
+            "Netswap Metis_m.USDT prices: Sell=0.79720258, Buy=0.80280864",
+            "KuCoin Metis/USDT prices: Sell=0.99000000, Buy=1.00000000",
+            "Sell Netswap, Buy KuCoin for Metis_m.USDC: Total Cost USDT=50.050000, m.USDC=29.895097, Profit=-20.154903",
+            "Buy Netswap, Sell KuCoin for Metis_m.USDC: Total Cost m.USDC=30.105324, USDT=49.450000, Profit=19.344676",
+            "Sell Netswap, Buy KuCoin for Metis_m.USDT: Total Cost USDT=50.050000, m.USDT=39.860129, Profit=-10.189871",
+            "Buy Netswap, Sell KuCoin for Metis_m.USDT: Total Cost m.USDT=40.140432, USDT=49.450000, Profit=9.309568",
+            "No Arbitrage",
+        ])
+
+    def test_different_generations_never_merge_and_timeout_reports_missing_route(self):
+        from logging_utils import SharedMetisCycleLog
+        now=[0]
+        report=SharedMetisCycleLog({"m.USDT":D(50),"m.USDC":D(50)},5,clock=lambda:now[0])
+        logger=Mock()
+        row=dict(number=7,mode="Dry-Run",started=0,generation="old",dex={},cex={},directions={},outcome="SKIP")
+        report.add(logger,"m.USDT",row)
+        report.add(logger,"m.USDC",row|{"generation":"new"})
+        self.assertEqual(sum(c.args[0]=="Starting arbitrage check cycle" for c in logger.info.call_args_list),1)
+        now[0]=5
+        report.flush(logger)
+        self.assertEqual(sum(c.args[0]=="Starting arbitrage check cycle" for c in logger.info.call_args_list),2)
+        self.assertEqual(sum(c.args[0]=="Arbitrage check incomplete" for c in logger.info.call_args_list),2)
+        self.assertNotIn("No Arbitrage",[c.args[0] for c in logger.info.call_args_list])

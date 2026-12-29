@@ -29,6 +29,40 @@ DEFAULT_VALIDITY = 15
 MAX_CACHE = 262144
 
 
+def quote_failure(error):
+    """Fixed diagnostic codes; never forward a provider response or endpoint."""
+    message = str(error).lower()
+    for phrase, reason, detail in (
+        ("rate limit", "rate_limited", "rate_limited"),
+        ("deadline", "read_timeout", "timeout"),
+        ("timeout", "read_timeout", "timeout"),
+        ("budget", "read_timeout", "timeout"),
+        ("out-of-order", "out_of_order_snapshot", "stale_quote"),
+        ("stale or future", "stale_or_future_snapshot", "stale_quote"),
+        ("stale or invalid", "stale_snapshot", "stale_quote"),
+        ("insufficient kucoin depth", "insufficient_full_volume_depth", "insufficient_depth"),
+        ("depth violates symbol", "depth_increment_mismatch", "invalid_data"),
+        ("size violates increments", "requested_size_outside_limits", "invalid_data"),
+        ("order value below minimum", "order_value_below_minimum", "invalid_data"),
+        ("symbol trading metadata", "symbol_metadata_unavailable", "invalid_response"),
+        ("symbol size bounds", "invalid_symbol_size_bounds", "invalid_response"),
+        ("snapshot timestamp", "invalid_snapshot_timestamp", "invalid_response"),
+        ("snapshot sequence", "invalid_snapshot_sequence", "invalid_response"),
+        ("crossed kucoin", "crossed_orderbook", "invalid_response"),
+        ("depth is out of price order", "invalid_depth_order", "invalid_response"),
+        ("invalid kucoin depth", "invalid_depth_rows", "invalid_response"),
+        ("invalid kucoin decimal", "invalid_decimal", "invalid_data"),
+        ("invalid kucoin precision", "invalid_precision", "invalid_data"),
+        ("kucoin rest request unavailable", "public_rest_failed", "unavailable"),
+        ("fee-adjusted", "invalid_fee_economics", "invalid_data"),
+    ):
+        if phrase in message:
+            return reason, detail
+    if isinstance(error, ArithmeticError):
+        return "arithmetic_error", "arithmetic"
+    return "validation_failed", "invalid_data"
+
+
 def _decimal(value):
     value = format(number(value, zero=True), "f")
     return value.rstrip("0").rstrip(".") if "." in value else value
@@ -310,19 +344,26 @@ class Manager:
             message=str(error).lower()
             reason="rate_limited" if "rate limit" in message else "timeout" if any(w in message for w in ("deadline","timeout","budget")) else "read_failed"
             self._report("market_read",symbol,False,reason,self.cache.wall(),(self.cache.clock()-started)*1000,stage)
+            specific,detail=quote_failure(error)
+            self._report("market_failure",symbol,stage,specific,detail,None,None)
             return {}
         self._report("market_read",symbol,True,"read_ok",self.cache.wall(),(self.cache.clock()-started)*1000,stage)
         frames = {}
         for request in requests:
+            side=None
             try:
                 settings = replace(self.client.settings, fee=request.fee, slippage=request.slippage)
-                buy, sell = (bounded_side(book, metadata, side, request.amount, policy, settings, self.client.clock)
-                             for side, policy in (("buy", request.buy_policy), ("sell", request.sell_policy)))
+                sides={}
+                for side, policy in (("buy", request.buy_policy), ("sell", request.sell_policy)):
+                    sides[side]=bounded_side(book,metadata,side,request.amount,policy,settings,self.client.clock)
+                side=None
+                buy,sell=sides["buy"],sides["sell"]
                 mono, now = self.client.clock(), self.cache.wall()
                 received = now - (mono - book.received)
                 expires = min(received + self.validity, book.exchange_ms / 1000 + self.validity,
                               now + min(buy[0].expires, sell[0].expires) - mono)
                 if not received <= now < expires or book.exchange_ms / 1000 > now + 1:
+                    self._report("market_failure",symbol,"kucoin_price","expired_or_future_frame","stale_quote",request.amount,None)
                     continue
                 published_mono = self.cache.clock()
                 frames[request.key] = Frame(symbol, request.amount, request.revision, book.exchange_ms,
@@ -330,7 +371,9 @@ class Manager:
                                             received, now, expires, published_mono,
                                             published_mono + expires - now,
                                             Side.from_quote(buy), Side.from_quote(sell))
-            except (Unavailable, ValueError, ArithmeticError):
+            except (Unavailable, ValueError, ArithmeticError) as error:
+                specific,detail=quote_failure(error)
+                self._report("market_failure",symbol,"kucoin_price",specific,detail,request.amount,side)
                 continue
         return frames
 
@@ -359,9 +402,14 @@ class Manager:
                     if self.observer is not None:
                         # Show only the same validated file frames the workers can consume.
                         # No added exchange request or worker-side wait.
-                        verified=tuple(frame for request in tasks[task]
-                                       if (frame:=self.cache.read(request,validity=self.validity)) is not None)
-                        self._report("market_frames",tasks[task][0].symbol,verified)
+                        verified=[]
+                        for request in tasks[task]:
+                            frame=self.cache.read(request,validity=self.validity)
+                            if frame is not None:
+                                verified.append(frame)
+                            elif request.key in observed:
+                                self._report("market_failure",request.symbol,"publish","cache_frame_rejected","no_usable_price",request.amount,None)
+                        self._report("market_frames",tasks[task][0].symbol,tuple(verified))
             return True
         finally:
             self._refresh_lock.release()

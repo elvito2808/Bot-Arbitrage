@@ -65,11 +65,16 @@ selected mode and worker routes. The two modes are not combined into
 a financial summary.
 
 Console (7) follows new lines continuously, not a 50-line snapshot.
-Each evaluated cycle emits amount, actual observed DEX and KuCoin
-buy/sell prices, both direction assessments where available, net
-estimate, threshold, funding, decision, stage and duration. Unavailable
-prices or directions not evaluated are explicitly labelled. Errors use
-fixed stage and failure classifications (no provider secrets).
+NetSwap uses the original owner-approved METIS-LOG-FORMAT-001 multiline
+cycle output: DEX pairs, KuCoin prices, the two directions with exact
+totals and profit, and the eligibility/incomplete result. Independent
+route observations are combined only for matching contemporaneous cycles;
+if one is absent the report is incomplete, without stalling either route.
+QuickSwap retains its cycle layout and additionally displays estimated DEX-only
+final totals and unit prices including the approved fixed network cost,
+even if the KuCoin frame is missing. Unavailable prices and directions
+are explicitly labelled. Producer errors use fixed stage and failure
+classifications (no provider secrets).
 Ctrl+C returns from the stream without stopping the Worker. Open
 separate SSH terminals for simultaneous consoles. For shared execution:
 ```bash

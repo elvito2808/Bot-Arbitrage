@@ -128,7 +128,7 @@ class NormalWorker:
             start=self.coordinator.clock()
             self.cycle_number+=1
             self.stage="cycle"
-            project(self,"cycle_started",self.route.name,self.cycle_number,self.route.policy.amount,"Normal")
+            project(self,"cycle_started",self.route.name,self.cycle_number,self.route.policy.amount,"Normal",previous)
             delay=self.route.interval
             try:
                 outcome=self.tick()
@@ -253,7 +253,7 @@ class PaperWorker:
             start=self.clock()
             self.cycle_number+=1
             self.stage="cycle"
-            project(self,"cycle_started",self.name,self.cycle_number,self.request.amount,"Dry-Run")
+            project(self,"cycle_started",self.name,self.cycle_number,self.request.amount,"Dry-Run",previous)
             delay=self.interval
             try:
                 with read_budget(self.read_seconds,stop):
