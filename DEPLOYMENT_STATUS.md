@@ -177,3 +177,24 @@ Offline regression fixtures use the observed metadata and synthetic
 fractional sizes/off-tick levels (not a replay of unprovided live depth).
 An exact post-update live Dry-Run result is still needed. Runtime pointer
 not observed in this probe; no activation or real trading authorized.
+
+## Owner QuickSwap console-format correction and live pricing observation (2026-12-29)
+
+The owner reports NetSwap running correctly and supplies QuickSwap
+Dry-Run console excerpts: cycle 10 failed at DEX quote with
+`transport_failed`; cycles 11 and 12 obtained both DEX and KuCoin
+full-volume ORBS quotes, evaluated both arbitrage directions below the
+configured 0.2 USDT threshold (negative estimated and bounded profit),
+and had OBSERVED outcome. This is live evidence of successful price
+calculation after the previous increment correction, not proof of
+uninterrupted RPC connectivity or successful trade. No exact runtime
+pointer or release status was supplied, so retain the previous recorded
+slot as the last verified pointer. The owner requests the five multiline
+QuickSwap entries corresponding to the existing NetSwap report. Preserve
+their labels and sell-first order; use the approved final DEX unit prices,
+observed KuCoin unit prices, and direction-specific engine cost/proceeds/
+profit. Report incomplete cycles and known execution outcomes separately;
+no stale values, no altered RPC retry policy, no pricing/admission changes,
+no real trading or Normal activation. Offline tests reproduce the supplied
+successful cycle's exact multiline price and profit values and cover missing
+cache, failed DEX, a simulated fill and Normal bounded display.

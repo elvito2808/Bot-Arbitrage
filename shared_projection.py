@@ -183,9 +183,8 @@ class Projection:
         if record is not None:
             record["directions"][side]=dict(estimate=profit,bounded=profit,threshold=policy.threshold,
                 funding="checked on admission",decision="candidate" if profit>policy.threshold else "below_threshold")
-            if name!="ORBS/USDC.e":
-                first,second=(dex,market_plan) if side=="buy" else (market_plan,dex)
-                record["directions"][side]["totals"]=(-first.cash_floor,second.cash_floor,profit)
+            first,second=(dex,market_plan) if side=="buy" else (market_plan,dex)
+            record["directions"][side]["totals"]=(-first.cash_floor,second.cash_floor,profit)
         if not hasattr(self,"modes") or self.modes[NETSWAP]=="Normal":
             finance.normal(name,side,policy,dex,market_plan,profit,clock)
         self._notice(name,side,policy.amount,profit,policy.threshold)
@@ -197,7 +196,7 @@ class Projection:
             record["directions"][side]=dict(estimate=result.estimated_profit,bounded=result.bounded_profit,
                 threshold=threshold,funding=result.funding,decision="unavailable" if eligible is None else
                 "below_threshold" if eligible<=threshold else "candidate" if result.funding=="sufficient" else "not_funded")
-            if name!="ORBS/USDC.e" and result.estimated_profit is not None:
+            if result.estimated_profit is not None:
                 record["directions"][side]["totals"]=(buy.gross+buy.observed_cost,sell.gross-sell.observed_cost,result.estimated_profit)
         if not hasattr(self,"modes") or self.modes[NETSWAP]=="Dry-Run":
             finance.paper(name,side,buy,sell,result,threshold,clock)
@@ -241,31 +240,14 @@ class Projection:
                 record["outcome"]=result
                 stable="m.USDT" if name=="METIS" else "m.USDC"
                 self.metis_report.add(self.loggers["METIS"][0],stable,record)
-            elif record is not None:
-                def value(x):
-                    # Only numeric engine observations, never raw endpoint or error strings.
-                    return format(x,"f") if isinstance(x,Decimal) and x.is_finite() else str(x) if type(x) is int else "unavailable"
-                def prices(book):
-                    return "buy="+value(book.get("buy"))+" sell="+value(book.get("sell"))
-                parts=[f"Cycle {number} {name} [{record['mode']}] amount={value(record['amount'])} block={value(record.get('block'))}",
-                       "DEX "+prices(record["dex"])]
-                final=record.get("dex_final")
-                if final is not None:
-                    parts.append("DEX final "+prices(final)+" USDT/ORBS (total buy="+value(final["buy_total"])+
-                                 " sell="+value(final["sell_total"])+" USDT; fixed network cost included)")
-                parts.append("KuCoin "+prices(record["cex"]))
+            elif record is not None and name=="ORBS/USDC.e":
+                from logging_utils import quickswap_cycle_log
+                issue=None
                 if result=="SKIP" and stage=="kucoin_price":
                     issues=getattr(self,"market_issues",{})
-                    symbol="ORBS-USDT" if name=="ORBS/USDC.e" else "METIS-USDT"
-                    issue=issues.get((symbol,None)) or issues.get((symbol,record["amount"]))
-                    parts.append("KuCoin status="+(issue or "no_current_valid_frame"))
-                for side in ("buy","sell"):
-                    row=record["directions"].get(side)
-                    label="Buy DEX / Sell KuCoin" if side=="buy" else "Sell DEX / Buy KuCoin"
-                    parts.append(label+": not evaluated" if row is None else
-                        label+f": net estimate={value(row['estimate'])} USDT bounded={value(row['bounded'])} USDT threshold={value(row['threshold'])} USDT funding={row['funding']} decision={row['decision']}")
-                parts.append(f"Outcome={outcome} stage={stage} duration={duration:.0f} ms")
-                logger.info(" | ".join(parts))
+                    issue=issues.get(("ORBS-USDT",None)) or issues.get(("ORBS-USDT",record["amount"]))
+                    issue=issue or "no_current_valid_frame"
+                quickswap_cycle_log(logger,record,outcome,stage,market_issue=issue)
             else:logger.info("Cycle %s %s: %s (%s, %.0f ms)",number,name,outcome,stage,duration)
         if result in ("SKIP","DISABLED","ERROR"):
             finance.clear(market(name))

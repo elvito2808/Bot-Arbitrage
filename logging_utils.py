@@ -1,5 +1,6 @@
 """Per-Worker adaptation of the Zilliqa bot's three-file logging."""
 
+from decimal import Decimal
 import logging
 from logging.handlers import RotatingFileHandler, TimedRotatingFileHandler
 from pathlib import Path
@@ -193,3 +194,66 @@ class SharedMetisCycleLog:
         if set(pending) != set(self.sizes):
             report.incomplete = True
         report.finish()
+
+def quickswap_cycle_log(logger, record, outcome, stage, *, market_issue=None):
+    """Owner-approved single-pair report, using only this cycle's observations."""
+    def value(number, places):
+        return f"{number:.{places}f}" if isinstance(number, Decimal) and number.is_finite() else "unavailable"
+
+    def prices(book):
+        return f"Sell={value(book.get('sell'), 10)}, Buy={value(book.get('buy'), 10)}"
+
+    final = record.get("dex_final", {})
+    market = record["cex"]
+    logger.info("Starting arbitrage check cycle")
+    # Use the final DEX unit prices including the approved fixed network cost.
+    # The CEX line retains the observed full-volume price, as in NetSwap;
+    # the directional totals below include the exchange fee.
+    logger.info("Quickswap Orbs_USDC.e prices: " + prices(final))
+    logger.info("KuCoin Orbs/USDT prices: " + prices(market))
+    complete = all(value(book.get(side), 10) != "unavailable"
+                   for book in (final, market) for side in ("buy", "sell"))
+    opportunities = []
+    for side, direction, paid, received in (
+            ("sell", "Sell Quickswap , Buy KuCoin", "USDT", "USDC.e"),
+            ("buy", "Buy Quickswap, Sell KuCoin", "USDC.e", "USDT")):
+        row = record["directions"].get(side, {})
+        totals = row.get("totals")
+        if totals is None:
+            # DEX-only amounts are still known when the cache is missing.
+            # Do not infer the other leg or profit from a partial evaluation.
+            totals = ((None, final.get("sell_total"), None) if side == "sell" else
+                      (final.get("buy_total"), None, None))
+            complete = False
+        cost, proceeds, profit = totals
+        logger.info(f"{direction} for Orbs_USDC.e: Total Cost {paid}={value(cost, 6)}, "
+                    f"{received}={value(proceeds, 6)}, Profit={value(profit, 6)}")
+        comparison = row.get("bounded")
+        if comparison is None:
+            comparison = row.get("estimate")
+        threshold = row.get("threshold")
+        if comparison is None or threshold is None or row.get("funding") == "unknown":
+            complete = False
+        if comparison is not None and threshold is not None and comparison > threshold:
+            opportunities.append((side, row))
+
+    if market_issue is not None:
+        logger.info("KuCoin status=" + market_issue)
+    for side, row in opportunities:
+        direction = side.capitalize() + " Quickswap"
+        decision = row["decision"]
+        if row["funding"] == "insufficient" or decision == "INSUFFICIENT":
+            logger.warning(f"Arbitrage skipped: Orbs_USDC.e, {direction}: Insufficient balance")
+        elif row["funding"] in ("sufficient", "checked on admission") and decision not in (
+                "BUSY", "STALE", "DISARMED", "BLOCKED", "PAUSED", "UNKNOWN", "BELOW_THRESHOLD"):
+            logger.info(f"Eligible opportunity: Orbs_USDC.e, {direction}")
+        else:
+            logger.warning(f"Arbitrage skipped: Orbs_USDC.e, {direction}: Opportunity not admitted")
+    if outcome in ("ERROR", "SKIP", "UNKNOWN", "INCOMPLETE") or (outcome == "OBSERVED" and not complete):
+        logger.info(f"Arbitrage check incomplete (Outcome={outcome}, stage={stage})")
+    elif outcome != "OBSERVED":
+        # A known execution/disabled/recovery outcome can legitimately leave
+        # the opposite direction unevaluated. Do not label a fill as an error.
+        logger.info(f"Arbitrage outcome: {outcome} (stage={stage})")
+    elif not opportunities:
+        logger.info("No Arbitrage")
