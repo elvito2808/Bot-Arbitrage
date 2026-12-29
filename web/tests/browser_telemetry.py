@@ -26,7 +26,7 @@ def fixture(state):
             if m["action"]=="live_logs":
                 return validate(m,dict(result="success",worker=w,available=True,page=m["page"],more=False,
                    events=[dict(id="b"*32,at=now-1,code="quote",block=123),
-                           dict(id="c"*32,at=now-2,code="quote_failed",block=None)]))
+                           dict(id="c"*32,at=now-2,code="quote_failed",block=None,cycle=3,stage="dex_quote",detail="timeout",duration_ms=5000)]))
             if m["action"] in ("connection_probe","connection_select"):return {"result":"success"}
             q=dict(venue="DEX",base="WCRO",quote="USDC",amount="500",buy_price="0.032615072",sell_price="0.032494834",
                    buy_cost="16.307536",sell_revenue="16.247417",reserve_base="3440439",reserve_quote="112003",fee_bps=17,
@@ -68,11 +68,13 @@ def test():
                 expect(page.get_by_text("0.032615072",exact=True)).to_be_visible(timeout=10000)
                 expect(page.get_by_text("Router matched (worker-reported)",exact=True)).to_be_visible()
                 offline[0]=True
-                expect(page.get_by_text("0.032615072",exact=True)).to_have_count(0,timeout=5000)
+                expect(page.get_by_text("Last known · not current",exact=True)).to_be_visible(timeout=5000)
+                expect(page.get_by_text("0.032615072",exact=True)).to_be_visible()
                 offline[0]=False
                 expect(page.get_by_text("0.032615072",exact=True)).to_be_visible(timeout=10000)
                 page.get_by_role("link",name="Live Logs").click()
                 expect(page.get_by_text("DEX quote unavailable",exact=True)).to_have_count(4)
+                expect(page.get_by_text("Timeout / read budget",exact=True)).to_have_count(4)
                 page.get_by_label("Severity").select_option("WARNING")
                 expect(page.get_by_text("DEX quote observed",exact=True)).to_have_count(0)
                 page.get_by_label("Search").fill("nothing matches")

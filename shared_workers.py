@@ -7,6 +7,30 @@ from arbitrage import BalanceSnapshot, Evidence, Leg, ZERO, evaluate, _money
 from network_read import read_budget
 from kucoin.transport import Unavailable
 from rpc import RpcError
+from network_read import TransportError
+
+
+def failure_detail(error):
+    """Fixed classifications only: never copy provider messages or secrets to the panel."""
+    message=str(error).lower()
+    if "429" in message or "rate limit" in message:return "rate_limited"
+    if "dns resolution" in message:return "dns"
+    if "tls verification" in message:return "tls"
+    if "timeout" in message or "deadline" in message or "budget" in message:return "timeout"
+    if isinstance(error,TransportError):return "transport_failed"
+    if isinstance(error,Unavailable):return "insufficient_depth" if "depth" in message else "no_usable_price"
+    if isinstance(error,RpcError):
+        for phrase,kind in (("wrong chain","wrong_chain"),("unexpected metis chain","wrong_chain"),
+                            ("reorganized","reorganized"),("stale","stale_quote"),("expired","stale_quote"),
+                            ("router price mismatch","router_mismatch"),("zero liquidity","zero_liquidity"),
+                            ("allowance","allowance"),("fee exceeds cap","fee_cap"),
+                            ("insufficient","insufficient_balance"),("simulation","simulation_failed")):
+            if phrase in message:return kind
+        return "invalid_response"
+    if isinstance(error,OSError):return "storage"
+    if isinstance(error,ArithmeticError):return "arithmetic"
+    if isinstance(error,(ValueError,TypeError)):return "invalid_data"
+    return "runtime"
 
 
 def project(worker,method,*args):
@@ -24,15 +48,19 @@ class NormalWorker:
         self.stop_requested=lambda:False
         self.read_seconds=None
         self.stop_event=None
+        self.cycle_number=0
+        self.stage="cycle"
 
     def tick(self):
         route=self.route
+        self.stage="recovery"
         if self.coordinator.pending(route):
             return self.coordinator.advance(route)
         if not route.enabled or self.stop_requested() or route.active() is not True:
             return "DISABLED"
         observations=[]
         self.last=()
+        self.stage="dex_quote"
         with read_budget(self.read_seconds,self.stop_event) if self.read_seconds else nullcontext():
             quote=route.dex.observe(None)
         self.coordinator.observe_liquidity(route,quote)
@@ -42,17 +70,20 @@ class NormalWorker:
             try:
                 # The DEX observation precedes cache access. No public exchange
                 # request is initiated here, even when the frame is absent.
+                self.stage="kucoin_price"
                 market=route.market.plan("sell" if side=="buy" else "buy",route.policy.amount)
                 # Even when an account cannot fund a trade, retain the two
                 # independently observed prices; only a verified bounded plan
                 # may enter the coordinator.
                 observations.append((side,quote.buy_price if side=="buy" else quote.sell_price,market.display_price,None))
                 with read_budget(self.read_seconds,self.stop_event) if self.read_seconds else nullcontext():
+                    self.stage="pricing"
                     dex=route.dex.plan(side,route.policy.amount,quote=quote)
                 profit=dex.cash_floor+market.cash_floor
                 observations[-1]=(side,dex.display_price,market.display_price,profit)
                 project(self,"normal",route.name,side,route.policy,dex,market,profit,self.coordinator.clock)
                 if profit>route.policy.threshold:
+                    self.stage="execution"
                     outcome=self.coordinator.start(route,side,dex,market)
                     self.last=tuple(observations)
                     project(self,"decision",route.name,side,outcome)
@@ -61,7 +92,8 @@ class NormalWorker:
                     if outcome=="BUSY":
                         # Still assess the other direction independently.
                         continue
-            except (Unavailable,RpcError,OSError,ArithmeticError,ValueError,TypeError):
+            except (Unavailable,RpcError,OSError,ArithmeticError,ValueError,TypeError) as error:
+                project(self,"failure",route.name,self.cycle_number,self.stage,failure_detail(error))
                 continue
         self.last=tuple(observations)
         return "OBSERVED" if observations else "SKIP"
@@ -71,15 +103,18 @@ class NormalWorker:
         self.stop_event=stop
         while not stop.is_set():
             start=self.coordinator.clock()
+            self.cycle_number+=1
+            self.stage="cycle"
             delay=self.route.interval
             try:
                 outcome=self.tick()
-                project(self,"cycle",self.route.name,outcome)
-            except (RuntimeError,OSError,ValueError,ArithmeticError,TypeError):
+                project(self,"cycle",self.route.name,outcome,self.cycle_number,(self.coordinator.clock()-start)*1000,self.stage)
+            except (RuntimeError,OSError,ValueError,ArithmeticError,TypeError) as error:
                 delay=self.route.retry
                 self.last=()
                 self.coordinator.observe_liquidity(self.route,None)
-                project(self,"cycle",self.route.name,"ERROR")
+                project(self,"failure",self.route.name,self.cycle_number,self.stage,failure_detail(error))
+                project(self,"cycle",self.route.name,"ERROR",self.cycle_number,(self.coordinator.clock()-start)*1000,self.stage)
             # This refresh is centralized, nonblocking on concurrent financial
             # execution, and never a prerequisite for observing the other DEX.
             if not stop.is_set():
@@ -129,30 +164,38 @@ class PaperWorker:
         self.last=()
         self.read_seconds=interval
         self.retry=interval
+        self.cycle_number=0
+        self.stage="cycle"
 
     def tick(self):
         if self.enabled() is not True:
             return "DISABLED"
+        self.stage="dex_quote"
         q=self.observe()
         project(self,"quote",self.name,q,self.request,self.cache,self.validity)
+        self.stage="kucoin_price"
         frame=self.cache.read(self.request,validity=self.validity)
         if frame is None:
             self.last=()
             return "SKIP"
         records=[]
         for side in ("buy","sell"):
+            self.stage="pricing"
             dex=self.dex_leg(q,side)
             market=paper_market(frame,"sell" if side=="buy" else "buy",self.clock)
             # All paper routes share one atomic inventory, never actual balances.
             now=self.clock()
+            self.stage="balance"
             snapshots={venue:BalanceSnapshot(values,now,min(dex.expires,market.expires))
                        for venue,values in self.ledger.inventory().items()}
             buy,sell=(dex,market) if side=="buy" else (market,dex)
+            self.stage="pricing"
             result=evaluate(buy,sell,snapshots,self.threshold,clock=self.clock)
             records.append((side,result))
             project(self,"paper",self.name,side,buy,sell,result,self.threshold,self.clock)
             eligible=(result.bounded_profit if result.bounded_profit is not None else result.estimated_profit)
             if eligible is not None and eligible>self.threshold and result.funding=="sufficient":
+                self.stage="execution"
                 outcome=self.ledger.trade(self.name,side,buy,sell,result,self.threshold,self.clock,
                                           admitted=self.enabled,allow_reset=False)
                 project(self,"decision",self.name,side,outcome)
@@ -165,13 +208,16 @@ class PaperWorker:
     def run(self,stop):
         while not stop.is_set():
             start=self.clock()
+            self.cycle_number+=1
+            self.stage="cycle"
             delay=self.interval
             try:
                 with read_budget(self.read_seconds,stop):
                     outcome=self.tick()
-                    project(self,"cycle",self.name,outcome)
-            except (RuntimeError,OSError,ValueError,ArithmeticError,TypeError):
+                    project(self,"cycle",self.name,outcome,self.cycle_number,(self.clock()-start)*1000,self.stage)
+            except (RuntimeError,OSError,ValueError,ArithmeticError,TypeError) as error:
                 delay=self.retry
                 self.last=()
-                project(self,"cycle",self.name,"ERROR")
+                project(self,"failure",self.name,self.cycle_number,self.stage,failure_detail(error))
+                project(self,"cycle",self.name,"ERROR",self.cycle_number,(self.clock()-start)*1000,self.stage)
             stop.wait(max(0,delay-(self.clock()-start)))

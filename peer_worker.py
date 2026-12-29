@@ -133,17 +133,23 @@ def run(worker, directory, stop, *, read=None, clock=time.time, interval=5, retr
     invocation = os.getenv("INVOCATION_ID", "")
     invocation = invocation if re.fullmatch(r"[a-f0-9]{32}", invocation) else None
     sequence = 0
+    last_quote = None
     config_version = (hashlib.sha256(json.dumps(dict(scope=worker,schema=1,values=settings),
                       sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
                       if settings is not None else None)
 
-    def snapshot(status, quote=None, reason=None, latency_ms=None):
-        nonlocal sequence
+    def snapshot(status, quote=None, reason=None, latency_ms=None, detail=None):
+        nonlocal sequence,last_quote
         sequence += 1
+        if quote is not None:last_quote=quote
+        if status=="stopped" or reason=="disabled":last_quote=None
         publish(directory, dict(schema_version=1, worker_id=worker, mode="Read-only",
             run_id=run_id, invocation_id=invocation, sequence=sequence, published_at=clock(),
-            status=status, quote=quote, reason=reason, configuration_version=config_version, latency_ms=latency_ms))
-        telemetry.log("quote" if status=="quote" else "quote_failed" if reason=="rate_limited" else reason or status, quote.get("block") if quote else None)
+            status=status, quote=quote, last_quote=last_quote, reason=reason, configuration_version=config_version, latency_ms=latency_ms))
+        code="cycle_ok" if status=="quote" else "quote_failed" if reason=="rate_limited" else reason or status
+        details=dict(cycle=sequence,stage="dex_quote",duration_ms=latency_ms) if latency_ms is not None else {}
+        if detail:details["detail"]=detail
+        telemetry.log(code,quote.get("block") if quote else None,**details)
 
     with worker_lock(directory):
         if publish_telemetry:telemetry.start(directory,worker)
@@ -173,7 +179,9 @@ def run(worker, directory, stop, *, read=None, clock=time.time, interval=5, retr
                 except Exception as error:
                     if stop.is_set():
                         break
-                    snapshot("unavailable", reason="rate_limited" if str(error).endswith("HTTP 429") else "quote_failed",latency_ms=(time.monotonic()-started)*1000)
+                    msg=str(error).lower()
+                    detail="rate_limited" if "429" in msg or "rate limit" in msg else "dns" if "dns resolution" in msg else "tls" if "tls verification" in msg else "timeout" if any(w in msg for w in ("timeout","deadline","budget")) else "invalid_response"
+                    snapshot("unavailable", reason="rate_limited" if detail=="rate_limited" else "quote_failed",latency_ms=(time.monotonic()-started)*1000,detail=detail)
                     LOG.warning("Peer %s quote unavailable", worker)
                     wait(retry)
                     continue

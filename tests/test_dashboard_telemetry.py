@@ -65,6 +65,30 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual(live["price_state"],"expired")
         self.assertEqual(live["quotes"],[])
 
+    def test_expired_or_invalidated_price_retained_only_as_last_known(self):
+        previous=test_quote()|{"expires_at":NOW}
+        self.data.update(quotes=[],last_quotes=[previous])
+        live=self.reader.live(NET)
+        self.assertEqual(live["quotes"],[])
+        self.assertEqual(live["last_quotes"],[with_deviation(previous)])
+        self.assertEqual(live["price_state"],"expired")
+        self.data["invocation_id"]="e"*32
+        self.assertEqual(self.reader.live(NET)["last_quotes"],[])
+
+    def test_publication_during_status_read_is_not_rejected_as_future(self):
+        # Read clock must be sampled after the snapshot, not before systemd/file I/O.
+        self.data["published_at"]=NOW+0.1
+        self.broker.clock.side_effect=[NOW,NOW+0.2,NOW+0.3]
+        self.assertEqual(self.reader.live(NET)["quotes"],[with_deviation(test_quote())])
+
+    def test_read_only_snapshot_does_not_contend_with_mutations(self):
+        from worker_broker import Broker
+        broker=Broker(locks=Mock(side_effect=BlockingIOError),clock=lambda:NOW)
+        with patch.object(broker,"_snapshot",side_effect=status):
+            reader=Reader(broker,read=lambda *a:self.data,probe_read=Mock(side_effect=OSError),telegram_read=Mock(side_effect=OSError),identity=lambda w:APPLIED)
+            self.assertEqual(reader.live(NET)["price_state"],"fresh")
+        broker.locks.assert_not_called()
+
     def test_wrong_invocation_configuration_and_future_never_live(self):
         for key,value in (("invocation_id","e"*32),("configuration_version","e"*64),("published_at",NOW+1),("mode","Normal")):
             with self.subTest(key=key):
@@ -133,6 +157,7 @@ class PublisherTests(unittest.TestCase):
             p.send("health",observation("RPC","failed",NOW,reason="quote_failed"))
             p.q.join()
             self.assertEqual(safe_read(path,os.geteuid())["quotes"],[])
+            self.assertEqual(safe_read(path,os.geteuid())["last_quotes"],[test_quote()])
             p.close()
             self.assertFalse(p.thread.is_alive())
 

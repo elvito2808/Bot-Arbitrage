@@ -12,7 +12,11 @@ EVENTS={
     "quote_failed":("WARNING","DEX quote unavailable"),"disabled":("INFO","Quote collection disabled"),
     "rpc_ok":("INFO","RPC read completed"),"rpc_failed":("WARNING","RPC read unavailable"),
     "cex_ok":("INFO","KuCoin engine read completed"),"cex_failed":("WARNING","KuCoin engine read unavailable"),
-    "cycle_ok":("INFO","Quote cycle completed"),"cycle_failed":("WARNING","Quote cycle unavailable"),
+    "cycle_ok":("INFO","Quote cycle completed"),"cycle_failed":("ERROR","Cycle stage failed"),
+    "cycle_skipped":("INFO","Cycle skipped"),"cycle_disabled":("INFO","Cycle disabled"),
+    "cache_publish_failed":("ERROR","KuCoin price cache publication failed"),
+    "cache_unavailable":("WARNING","KuCoin price frame unavailable or expired"),
+    "cex_price_failed":("WARNING","KuCoin market read succeeded but usable depth price unavailable"),
     "startup_failed":("ERROR","Service startup failed"),"service_failed":("ERROR","Service error reported"),
     "balance_ok":("INFO","Balance refresh completed"),"balance_failed":("WARNING","Balance refresh unavailable"),
     "execution_ok":("INFO","Execution outcome reported"),"execution_failed":("ERROR","Execution requires attention"),
@@ -23,6 +27,7 @@ EVENTS={
     "configuration_ok":("INFO","Configuration reload completed"),"configuration_failed":("WARNING","Configuration reload unavailable"),
 }
 STATUSES=("success","failed","disabled","unknown","stale")
+PROJECTION_REASONS=("observed","worker_stopped","missing_snapshot","snapshot_access","invalid_snapshot","invocation_mismatch","configuration_mismatch","snapshot_time","state_changed")
 HEX32=re.compile(r"[a-f0-9]{32}")
 HEX64=re.compile(r"[a-f0-9]{64}")
 BLOCK_HASH=re.compile(r"0x[a-fA-F0-9]{64}")
@@ -32,8 +37,8 @@ QUOTE_KEYS={"venue","base","quote","amount","buy_price","sell_price","buy_cost",
             "reserve_base","reserve_quote","fee_bps","block","block_hash","observed_at","expires_at",
             "latency_ms","router"}
 HEALTH_KEYS={"venue","status","at","latency_ms","chain_id","block","reason","source"}
-REASONS=("read_ok","read_failed","quote_failed","disabled","wrong_chain","probe_failed","rate_limited","unknown")
-SOURCES=("engine_read","quote_cycle","provider_probe","telegram_poll")
+REASONS=("read_ok","read_failed","quote_failed","disabled","wrong_chain","probe_failed","rate_limited","timeout","transport_failed","invalid_response","pricing_failed","unknown")
+SOURCES=("engine_read","quote_cycle","provider_probe","telegram_poll","price_producer")
 ROUTERS=("matched","reserve_calculation","not_applicable")
 
 
@@ -76,10 +81,20 @@ def quote(row):
     return dict(row)
 
 
+EVENT_DETAIL={"route":("METIS","METIS/m.USDC","ORBS/USDC.e","METIS-USDT","ORBS-USDT","WCRO/USDC","CELO/mcUSD"),
+              "stage":("dex_quote","kucoin_price","kucoin_read","kucoin_metadata","kucoin_depth","pricing","balance","execution","recovery","cycle","configuration","publish"),
+              "detail":("timeout","rate_limited","dns","tls","transport_failed","invalid_response","no_usable_price","insufficient_depth","insufficient_balance","allowance","fee_cap","stale_quote","wrong_chain","router_mismatch","zero_liquidity","reorganized","simulation_failed","invalid_data","arithmetic","storage","unavailable","runtime","unknown"),
+              "outcome":("OBSERVED","SKIP","DISABLED","ERROR","PENDING","RETRY_WAIT","UNKNOWN","INCOMPLETE","filled_dry_run","COMPLETE","FIRST_FAILED","ABORTED","FAILED","INCOMPLETE_FINAL","BUSY","INSUFFICIENT","STALE","DISARMED","BELOW_THRESHOLD","BLOCKED","PAUSED")}
+
+
 def event(row):
-    if not isinstance(row,dict) or set(row)!={"id","at","code","block"} or not isinstance(row["id"],str) or not HEX32.fullmatch(row["id"]) or not finite(row["at"]) or row["code"] not in EVENTS:
+    if not isinstance(row,dict) or not {"id","at","code","block"}<=set(row)<={"id","at","code","block","cycle","duration_ms",*EVENT_DETAIL} or not isinstance(row["id"],str) or not HEX32.fullmatch(row["id"]) or not finite(row["at"]) or row["code"] not in EVENTS:
         raise ValueError("Invalid event")
     if row["block"] is not None and not integer(row["block"]):raise ValueError("Invalid event block")
+    for k,allowed in EVENT_DETAIL.items():
+        if k in row and row[k] not in allowed:raise ValueError("Invalid event detail")
+    if "cycle" in row and not integer(row["cycle"]):raise ValueError("Invalid cycle")
+    if "duration_ms" in row and not finite(row["duration_ms"],3600000):raise ValueError("Invalid event duration")
     return dict(row)
 
 

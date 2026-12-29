@@ -52,7 +52,7 @@ class Publisher:
         raw=os.getenv("INVOCATION_ID","")
         self.invocation=raw if HEX32.fullmatch(raw) else None
         self.data=dict(schema_version=1,worker_id=worker,invocation_id=self.invocation,
-                       published_at=time.time(),mode=None,configuration_version=None,quotes=[],health=[],events=[],permissions="unknown",balance=None,balance_history=[],opportunities=[])
+                       published_at=time.time(),mode=None,configuration_version=None,quotes=[],last_quotes=[],health=[],events=[],permissions="unknown",balance=None,balance_history=[],opportunities=[])
         try:
             old=safe_read(self.path,os.geteuid())
             if old["worker_id"]==worker:
@@ -73,7 +73,7 @@ class Publisher:
         if kind=="event":
             row=event(value)
             last=self.data["events"][-1] if self.data["events"] else None
-            if last and row["code"]==last["code"] and row["block"]==last["block"] and row["at"]-last["at"]<1:return
+            if last and {k:v for k,v in row.items() if k not in ("id","at")}=={k:v for k,v in last.items() if k not in ("id","at")} and row["at"]-last["at"]<1:return
             self.data["events"]=(self.data["events"]+[row])[-MAX_EVENTS:]
         elif kind=="health":
             row=health(value)
@@ -86,11 +86,14 @@ class Publisher:
             row=quote(value)
             key=lambda q:(q["venue"],q["base"],q["quote"],q["amount"] if q["venue"]=="KuCoin" else "",
                           q["buy_price"] is not None,q["sell_price"] is not None)
-            self.data["quotes"]=([q for q in self.data["quotes"] if key(q)!=key(row)]+[row])[-8:]
+            for field in ("quotes","last_quotes"):
+                self.data[field]=([q for q in self.data[field] if key(q)!=key(row)]+[row])[-8:]
+        elif kind=="invalidate_quotes":
+            if value in ("DEX","KuCoin"):self.data["quotes"]=[q for q in self.data["quotes"] if q["venue"]!=value]
         elif kind=="config":
             mode,version=value
             if mode not in ("Normal","Dry-Run","Read-only") or not HEX64.fullmatch(version):return
-            self.data.update(mode=mode,configuration_version=version,quotes=[],balance=None,opportunities=[])
+            self.data.update(mode=mode,configuration_version=version,quotes=[],last_quotes=[],balance=None,opportunities=[])
         elif kind=="balance":
             from finance_schema import balance_frame,MAX_BALANCE_HISTORY
             row=balance_frame(value)
@@ -119,6 +122,7 @@ class Publisher:
             if value in ("verified","failed"):self.data["permissions"]=value
         elif kind=="clear":
             self.data["quotes"]=[]
+            self.data["last_quotes"]=[]
             self.data["opportunities"]=[]
             self.data["balance"]=None
 
@@ -132,7 +136,7 @@ class Publisher:
                 except queue.Empty:break
             for kind,value in batch:
                 try:
-                    if kind=="close":stopping=True;self.data.update(quotes=[],opportunities=[],balance=None)
+                    if kind=="close":stopping=True;self.data.update(quotes=[],last_quotes=[],opportunities=[],balance=None)
                     else:self._apply(kind,value)
                 except Exception:pass
             try:
@@ -170,9 +174,9 @@ def send(kind,value):
         except Exception:pass
 
 
-def log(code,block=None):
+def log(code,block=None,**details):
     if _sink:
-        send("event",dict(id=uuid4().hex,at=time.time(),code=code,block=block))
+        send("event",dict(id=uuid4().hex,at=time.time(),code=code,block=block,**details))
 
 
 def note(venue,ok,duration=None,*,chain=None,block=None,source="engine_read",reason=None):

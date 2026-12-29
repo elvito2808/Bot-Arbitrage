@@ -11,7 +11,7 @@ Last owner observation: 2026-12-29 (owner supplied session-verification release 
 | F10 public URL | https://bot.elvito.site — owner confirmed post-F11 login; post-QS07 and post-session-correction desktop panel observed (owner screenshots); mobile login pending |
 | Security | Password + TOTP, TLS on loopback, Cloudflare origin key/firewall, no extra Access login; trial Dry-Run verified at switch |
 | Runtime deployment | QS07 release gates/backup/switch/health observed PASS; session-verification candidate active confirmed from pointer/catalog (full latest activation transcript not supplied) |
-| Workers | Desktop shows Dry-Run/shared, all four inactive, no boot intent. Owner confirmed metis-bot ActiveState=inactive, SubState=dead, MainPID=0, Result=success, ExecMainStatus=0, NRestarts=0; shared-balances.json exists. Start audit requested/unverified; shared preflight and approval configuration fail with FileNotFoundError before systemd execution. Missing saved QuickSwap profile is indicated by the reviewed read path; owner save and acceptance pending. No real orders authorized. |
+| Workers | Desktop shows Dry-Run/shared, all four inactive, no boot intent. Owner confirmed metis-bot ActiveState=inactive, SubState=dead, MainPID=0, Result=success, ExecMainStatus=0, NRestarts=0; shared-balances.json exists. Start audit requested/unverified; shared preflight and approval configuration fail with FileNotFoundError before systemd execution. Later owner screenshots show active NetSwap Dry-Run and recent DEX quote events from NetSwap and QuickSwap. Live Prices empty, QuickSwap status unknown and Connections stale; full acceptance pending. No real orders authorized. |
 | Maintenance | Catalog active matches pointer; previous recorded; upstream unknown; no pending/running maintenance |
 | F09-B / QS07 | Full panel/worker acceptance pending; shared NetSwap/QuickSwap Dry-Run trial and read-only peer checks pending |
 | TLS expiry | 2027-03-24, manual DNS-01 renewal needed before expiration |
@@ -70,6 +70,22 @@ change to security or execution guards is needed for this configuration
 correction.
 See [session policy](deploy/HTTPS-TRIAL.md#owner-approved-session-policy-2026-12-29).
 The full shared Dry-Run acceptance remains pending.
+
+## Shared observability correction (2026-12-29)
+
+Owner screenshots after the configuration correction show NetSwap active in
+Dry-Run, recent NetSwap and QuickSwap DEX quote events, but no displayed
+prices, QuickSwap unknown status and stale connection observations. This is
+observed panel behavior, not proof of actual successful transactions or an
+exact new runtime SHA. The last confirmed runtime pointer remains the
+session-verification release above. The observability correction separates
+read-only status sampling from exclusive lifecycle mutation locks, timestamps
+snapshot validation after file reads, and retains last-known quotes as
+explicitly non-current display data. Cycle logs include bounded route, cycle,
+stage, outcome, duration and safe failure classifications. The existing
+shared KuCoin producer reports public read health independently of cache
+freshness; panel refresh never initiates provider requests. No trade decision,
+quote expiry, fee or authorization changes. Live VPS acceptance pending.
 
 ## Historical QS07 failed VPS test gate (2026-12-29)
 

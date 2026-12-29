@@ -1,6 +1,6 @@
 """Validate the complete broker projection before exposing it over HTTP."""
 from control_protocol import STATES, RESULTS, NETSWAP, QUICKSWAP
-from telemetry_schema import health, event, finite, HEX64, HEX32, integer, EVENTS, QUOTE_KEYS, with_deviation
+from telemetry_schema import health, event, finite, HEX64, HEX32, integer, EVENTS, QUOTE_KEYS, with_deviation, PROJECTION_REASONS
 
 def validate(message,data):
     if not isinstance(data,dict) or data.get("result") not in RESULTS:raise ValueError()
@@ -12,7 +12,7 @@ def validate(message,data):
     if action=="live_logs":
         if set(data)!={"result","worker","available","page","more","events"} or type(data["available"]) is not bool or type(data["more"]) is not bool or data["page"]!=message["page"] or not isinstance(data["events"],list) or len(data["events"])>40:raise ValueError()
         return data|{"events":[event(e)|{"level":EVENTS[e["code"]][0],"message":EVENTS[e["code"]][1]} for e in data["events"]]}
-    if set(data)!={"result","worker","server_time","state","mode","price_state","quotes","last_at","applied","health","slot","backup_available","selection_revision","can_select","revision","probe","permissions"}:raise ValueError()
+    if set(data)-{"last_quotes","diagnostic"}!={"result","worker","server_time","state","mode","price_state","quotes","last_at","applied","health","slot","backup_available","selection_revision","can_select","revision","probe","permissions"}:raise ValueError()
     if (data["permissions"] not in ("unknown","verified","failed") or (worker not in (NETSWAP,QUICKSWAP) or data["mode"]!="Normal") and data["permissions"]!="unknown" or not finite(data["server_time"]) or data["state"] not in STATES or data["mode"] not in (None,"Normal","Dry-Run","Read-only")
         or data["price_state"] not in ("unknown","fresh","expired","unavailable") or data["slot"] not in (None,"primary","backup")
         or any(type(data[k]) is not bool for k in ("backup_available","can_select"))
@@ -27,6 +27,11 @@ def validate(message,data):
         if expected!=q:raise ValueError()
         rows.append(expected)
     if rows and (data["state"]!="active" or data["price_state"]!="fresh" or any(not q["observed_at"]<=data["server_time"]<q["expires_at"] for q in rows)):raise ValueError()
+    if "diagnostic" in data and data["diagnostic"] not in PROJECTION_REASONS:raise ValueError()
+    historical=data.get("last_quotes",[])
+    if not isinstance(historical,list) or len(historical)>8 or historical and data["state"]!="active":raise ValueError()
+    for q in historical:
+        if set(q)!=QUOTE_KEYS|{"buy_deviation_pct","sell_deviation_pct"} or with_deviation({k:q[k] for k in QUOTE_KEYS})!=q or q["observed_at"]>data["server_time"]:raise ValueError()
     hs=[health(h) for h in data["health"]]
     p=data["probe"]
     if p is not None:

@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from kucoin.client import FeePolicy, KuCoin
 from kucoin.config import Settings, SYMBOLS
@@ -92,6 +92,19 @@ class PriceTests(unittest.TestCase):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
         with self.assertRaises(FrozenInstanceError):
             o.buy.gross = 1
+
+    def test_producer_observes_each_symbol_without_extra_requests(self):
+        observer=Mock()
+        self.manager.observer=observer
+        self.rest.failure.add(("depth",ORBS))
+        self.assertTrue(self.manager.refresh())
+        reads={call.args[0]:call.args[1] for call in observer.market_read.call_args_list}
+        self.assertEqual(reads,{ORBS:False,METIS:True})
+        frames={call.args[0]:call.args[1] for call in observer.market_frames.call_args_list}
+        self.assertEqual(frames[ORBS],())
+        self.assertEqual({f.amount for f in frames[METIS]},{D(30),D(50)})
+        self.assertEqual(len(self.rest.calls),4)
+        self.assertIsNone(self.cache.read(self.orbs))
 
     def test_cache_rejects_mutated_derived_fee_and_debit(self):
         self.manager.refresh()

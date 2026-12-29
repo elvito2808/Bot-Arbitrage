@@ -259,6 +259,16 @@ class Broker:
                            actions=actions, reason=reason, invocation=invocation,
                            configuration_revision=config_revision, configured_markets=markets))
 
+    def observation_status(self, worker):
+        """Read-only telemetry snapshot; polling must not contend with lifecycle locks.
+
+        Reader.live verifies the invocation and revision again after reading state.
+        Mutations continue to acquire _lifecycle and revalidate the revision.
+        """
+        if worker not in UNITS:
+            raise ValueError("Unknown worker")
+        return self._snapshot(worker)
+
     def status(self, worker):
         if worker not in UNITS:
             raise ValueError("Unknown worker")
