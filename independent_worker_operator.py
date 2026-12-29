@@ -18,6 +18,25 @@ def directory():
     return owner.cli.CONFIG.parent
 
 
+TRIAL_DROPIN="/etc/systemd/system/metis-bot.service.d/99-trial-safety.conf"
+
+
+def normal_web_ready():
+    """Saved Normal authority only; never grant it from the web broker."""
+    from pathlib import Path
+    from shared_control import approved
+    try:
+        # lstat fails closed on an inaccessible path; do not bypass the trial.
+        try:
+            Path(TRIAL_DROPIN).lstat()
+            return False
+        except FileNotFoundError:pass
+        if config_mode()!="Normal":return False
+        if owner.shared_selected():return approved(directory(),"Normal")
+        return (directory()/"approved-mode").read_text().strip()=="Normal"
+    except Exception:return False
+
+
 def persist(data):
     path=directory()/FILE
     save(path,json.dumps(data),group=owner.cli.CONFIG.stat().st_gid)
@@ -72,8 +91,11 @@ def _command(worker,action,mode,*,web):
         if config_mode()=="Normal" and active=="active" and not (directory()/FILE).exists():
             raise SetupError("Safely stop the legacy shared Normal host once before adopting independent control.")
         plan=load(directory(),default=active=="active")
-        if web and action in ("start","restart") and (plan[worker]["mode"]!="Dry-Run" or config_mode()=="Normal" and active!="active"):
-            raise SetupError("Normal-capable host authorization requires the local CLI.")
+        if web and action in ("start","restart") and config_mode()=="Normal" and not normal_web_ready():
+            raise SetupError("Provision and approve Normal locally once; no command sent.")
+        if web and action in ("start","restart") and active!="active":
+            # Never revive another Worker's stale run intent on host start.
+            plan={w:(r if w==worker else r|{"run":False}) for w,r in plan.items()}
         if action=="mode" and active!="active":
             plan=plan|{worker:plan[worker]|{"run":False}}
         if action in ("start","restart") and plan[worker]["mode"]=="Normal" and config_mode()!="Normal":
@@ -103,14 +125,17 @@ def _command(worker,action,mode,*,web):
         # Owner start revalidates the normal existing group approval and paper
         # inventory, preserving the explicit independent plan.
         if web:
-            # Reuse the fixed existing Dry-Run start path; no interactive
-            # credentials or Telegram setup from a web process.
+            # Reuse the fixed start path; no interactive credentials or
+            # Telegram setup from a web process.
             with owner.cli.operator_lock():
                 owner.require_stopped()
                 from execution_journal import service_ownership
                 with service_ownership(owner.STATE):
-                    owner.prepare_dry_run()
-                    owner.approve("Dry-Run")
+                    if config_mode()=="Normal":
+                        if not normal_web_ready():raise SetupError("Normal approval unavailable.")
+                    else:
+                        owner.prepare_dry_run()
+                        owner.approve("Dry-Run")
             owner.telegram.control("start_bot",request=owner.REQUEST)
         else:owner.action("start",preserve_dry_workers=True)
     if action=="mode":

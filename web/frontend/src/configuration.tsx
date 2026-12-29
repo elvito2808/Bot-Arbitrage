@@ -116,7 +116,7 @@ export function Configuration({request,csrf,expire}:{request:Requester;csrf:stri
         <div className="config-header"><div><h2>{scopes.find(s=>s[0]===scope)?.[1]} configuration</h2>
           <p className="muted">{scope==="general"?"Shared KuCoin price validity, execution group selection, and inherited peer timing. Save while services are safely stopped.":"Saved operational settings. No order or service start is sent by this panel."}</p></div>
           <button className="secondary" disabled={disabled} onClick={()=>{if(!dirty||window.confirm("Discard unsaved changes?")){setNotice("");setReload(n=>n+1);}}}>Reload</button></div>
-        {scope==="general"&&draft.shared_execution===true&&<p className="notice">NetSwap and QuickSwap share one service and KuCoin account. Group lifecycle controls affect both; route switches remain independent. Normal remains outside the Dry-Run trial and requires explicit local approval, protected credentials and operational safety checks.</p>}
+        {scope==="general"&&draft.shared_execution===true&&<p className="notice">NetSwap and QuickSwap share one service and KuCoin account. Each Worker has independent mode and Start/Stop/Restart controls. Normal requires existing local protected credentials and operational approval; the Dry-Run trial remains unchanged.</p>}
         {scope==="polygon_quickswap_v2"&&<p className="muted">Shared execution uses fixed ORBS/USDC.e (10,000 ORBS). Configure minimum profit, POL fee cap and protected POL reserve before starting. The owner-fixed network expense in profit calculations is 0.004471 USDT per attempted swap.</p>}
         {notice&&<p role="status" className="notice">{notice}</p>}
         {error&&<p role="alert" className="error">{error}</p>}

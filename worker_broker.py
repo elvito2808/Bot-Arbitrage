@@ -87,6 +87,12 @@ class NetSwapControl:
         except OSError:
             return None
 
+    def normal_ready(self):
+        # The broker has no access to credentials. A previously provisioned
+        # root-owned approval must still match the exact shared plan.
+        from independent_worker_operator import normal_web_ready
+        return normal_web_ready()
+
     def intent(self):
         from service_setup import STATE
         return (STATE/"running").is_file()
@@ -140,8 +146,16 @@ class NetSwapControl:
                 owner_cli.require_stopped()
                 owner_cli.commit_stopped_mode(mode, "Dry-Run")
             return True
-        # Never arm or begin/restart Normal from the dashboard.
-        if mode != "Dry-Run" or self.mode() != "Dry-Run":
+        # Owner-requested web lifecycle uses the configured mode, but never
+        # writes a Normal approval or reads credentials from the broker.
+        if mode not in ("Dry-Run","Normal") or self.mode()!=mode:
+            return False
+        if mode=="Normal":
+            if not self.normal_ready():return False
+            if action=="restart" and current=="active":
+                return telegram.control("restart_bot",request=owner_cli.REQUEST)=="Restarted"
+            if action=="start" and current in ("inactive","failed"):
+                return telegram.control("start_bot",request=owner_cli.REQUEST)=="Started"
             return False
         if action == "restart" and current == "active":
             if self.approved() != "Dry-Run":
@@ -197,6 +211,10 @@ class Broker:
             return self.netswap.independent_plan()
         return None
 
+    def _normal_ready(self):
+        try:return self.netswap.normal_ready() is True
+        except Exception:return False
+
     def _worker_row(self,row):
         try:plan=self._independent()
         except (ValueError,OSError,TypeError):return finish(unknown(row["id"],"shared_conflict"))
@@ -209,14 +227,18 @@ class Broker:
         intent=desired["run"] and row["reboot_intent"] is True
         actions=[]
         if state in ("active","activating","deactivating") or intent:actions.append("stop")
-        if state in ("inactive","failed","active") and desired["mode"]=="Dry-Run" and (row["mode"]=="Dry-Run" or host_state=="active"):
+        normal_host=row["mode"]=="Normal"
+        normal_ready=self._normal_ready() if normal_host else False
+        can_start=(desired["mode"]=="Dry-Run" and (row["mode"]=="Dry-Run" or normal_ready)
+                   or desired["mode"]=="Normal" and normal_host and normal_ready)
+        if state in ("inactive","failed","active") and can_start:
             actions.append("restart" if state=="active" else "start")
         if state in ("inactive","failed") and desired["mode"]=="Normal":
             actions.append("select_dry_run")
         if state=="unknown":actions=[]
         row.update(state=state,mode=desired["mode"],reboot_intent=intent,
                    pid=row["pid"] if state in ("active","activating","deactivating") else None,
-                   uptime_seconds=None,actions=actions,reason="shared_service" if desired["mode"]=="Dry-Run" else "normal_cli_required")
+                   uptime_seconds=None,actions=actions,reason="shared_service" if can_start else "normal_cli_required")
         return finish(row,desired["revision"])
 
     def _snapshot(self, worker, *, host_only=False):
@@ -282,7 +304,9 @@ class Broker:
                     else:
                         reason = "mode_unknown"
                 elif mode == "Normal":
-                    reason = "normal_cli_required"
+                    if self._normal_ready():
+                        actions.append("restart" if state=="active" else "start")
+                    else:reason="normal_cli_required"
                     if state != "active":
                         actions.append("select_dry_run")
                 else:
@@ -299,6 +323,9 @@ class Broker:
         else:
             reason = "transitioning"
         if shared and worker==NETSWAP:
+            if mode=="Normal" and self._independent() is None:
+                actions=[a for a in actions if a not in ("start","restart")]
+                reason="normal_cli_required"
             if not self._peer_stopped():
                 actions=[a for a in actions if a=="stop"]
                 reason="shared_conflict"
@@ -367,7 +394,7 @@ class Broker:
         if action in ("start","restart"):
             return (after["state"] == "active" and after["invocation"] is not None
                     and after["invocation"] != before["invocation"]
-                    and (after["mode"] == "Dry-Run" and after["reboot_intent"] is True
+                    and (after["mode"] == before["mode"] and after["reboot_intent"] is True
                          if managed else after["reboot_intent"] is before["reboot_intent"]))
         if action == "stop":
             if after["state"] not in ("inactive","failed") or after["pid"] is not None or after["reboot_intent"] is not False:
@@ -404,7 +431,7 @@ class Broker:
                         called=self.netswap.independent_action(worker,action)
                         after=self._snapshot(worker)
                         expected="active" if action in ("start","restart") else "inactive"
-                        verified=called and after["state"]==expected and (action!="select_dry_run" or after["mode"]=="Dry-Run")
+                        verified=called and after["state"]==expected and after["mode"]==("Dry-Run" if action=="select_dry_run" else before["mode"])
                     else:
                         called = (self.netswap.action(action,before) if managed
                                   else self._peer_action(worker,action,before))

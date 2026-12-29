@@ -35,6 +35,19 @@ class FinanceAPI(unittest.TestCase):
         self.control.finance.return_value=dict(result="success",mode="Normal",records=[],next=None)
         self.assertEqual(self.client.get(url).status_code,200)
         self.control.finance.assert_called_with(dict(action="trade_history",mode="Normal",route="all",state="all",before=None,since=None,until=None))
+    def test_latest_balance_and_completed_summary_api(self):
+        url="/api/v1/finance/latest-balance?mode=Normal"
+        self.assertEqual(self.client.get(url).status_code,401)
+        self.signin()
+        row=dict(id="a"*32,mode="Normal",at=1799999990,expires_at=1800000001,rows=[dict(venue="KuCoin",asset="USDT",available="100",held=None,protected=None,reserve_low=None)])
+        self.control.finance.return_value=dict(result="success",mode="Normal",frame=row,sampled_at=1800000000)
+        self.assertEqual(self.client.get(url).json()["frame"],row)
+        self.control.finance.assert_called_with(dict(action="latest_balance",mode="Normal"))
+        self.control.finance.return_value["frame"]["mode"]="Dry-Run"
+        self.assertEqual(self.client.get(url).status_code,503)
+        self.client.get("/api/v1/finance/summary?mode=Normal&completed=true")
+        self.control.finance.assert_called_with(dict(action="completed_trade_summary",mode="Normal"))
+
     def test_quickswap_history_route_filter(self):
         self.signin()
         self.control.finance.return_value=dict(result="success",mode="Normal",records=[],next=None)

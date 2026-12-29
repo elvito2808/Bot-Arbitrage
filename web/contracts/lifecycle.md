@@ -24,11 +24,13 @@ web is authorized in F02. The examples are deliberately uninstalled.
 - Peers: start, safe stop (clear boot enablement and stop), restart (only
   start after clean stop), enable/disable on boot. Enable/disable does not
   start/stop a unit. Independent per-unit locks and states.
-- NetSwap: safe stop even in Normal, start and restart only in Dry-Run;
-  select Dry-Run only after stopped and existing reconciliation check.
-  Reuse CLI preflight and cooperative Telegram stop/restart. No force-kill,
-  new approvals for Normal, credential access, or network readiness probe.
-  Normal start/selection is still exclusively a local CLI operation.
+- NetSwap and managed QuickSwap: cooperative safe stop and selected-Worker
+  start/restart in configured mode after owner sign-in; Normal requires the
+  existing matching local host approval and is unavailable on Trial.
+  Select Normal locally; select Dry-Run only after stopped/reconciled.
+  Reuse CLI preflight and cooperative control. No force-kill, new Normal
+  approvals from the broker, credential access, or network readiness probe.
+  See [owner panel policy](../../project/OWNER_PANEL_POLICY.md).
   The boot helper preserves only existing matching authorization plus intent.
 - Lifecycle lock files are fixed root-owned inodes provisioned by tmpfiles.
   Installed CLI, Telegram, resume and broker serialize NetSwap operations,

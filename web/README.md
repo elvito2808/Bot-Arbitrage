@@ -71,9 +71,12 @@ requires no live RPC or exchange.
   See [lifecycle contract](contracts/lifecycle.md). Install and systemd acceptance
   on the actual Ubuntu host are deferred to F09. Do not expose this development
   dashboard publicly.
-- Start/Restart of NetSwap from the web requires Dry-Run; Stop is cooperative
-  even for a running Normal instance. Normal selection/start remains local CLI.
-  Service state is not trading readiness. Live observations are integrated; balances, trades and updates are pending.
+- The authenticated web owner can Start/Restart the selected managed Worker in
+  its configured mode without additional verification, when a Normal host has
+  already been locally provisioned and approved. Trial stays Dry-Run only.
+  Stop is cooperative. Service state is not trading readiness.
+  See [owner panel policy](../project/OWNER_PANEL_POLICY.md) for all refresh schedules
+  and the last-known price, stored balance and completed trade display contracts.
 - All pages are accessible after owner authentication; Dashboard, Workers,
   Configuration, Live Prices, Live Logs, Connections and Security are connected to the restricted APIs.
   See [telemetry contract](contracts/telemetry.md) for limitations and F09 probe/backup provisioning.

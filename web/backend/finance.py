@@ -38,10 +38,19 @@ def validate(message,data):
                 if k[0] not in ASSETS or k[1] not in ASSETS[k[0]] or k in seen or row["held"] is not None or row["protected"] is not None or row["reserve_low"] is not None:raise ValueError()
                 seen.add(k);number(row["available"])
         return data
-    if action=="trade_summary":
+    if action=="latest_balance":
+        row_shape(data,"result mode frame sampled_at")
+        frame=balance_frame(data["frame"]) if data["frame"] is not None else None
+        if frame is None:
+            if data["sampled_at"] is not None:raise ValueError()
+        elif frame["mode"]!=mode or not finite(data["sampled_at"]) or frame["at"]>data["sampled_at"]:raise ValueError()
+        return data
+    if action in ("trade_summary","completed_trade_summary"):
         row_shape(data,"result mode day summary")
         if not isinstance(data["day"],str) or date.fromisoformat(data["day"]).isoformat()!=data["day"]:raise ValueError()
-        summary(data["summary"]);return data
+        summary(data["summary"])
+        if action=="completed_trade_summary" and (data["summary"]["count"]!=data["summary"]["complete"] or data["summary"]["active"]):raise ValueError()
+        return data
     if action=="trade_history":
         row_shape(data,"result mode records next")
         if not isinstance(data["records"],list) or len(data["records"])>TRADE_PAGE:raise ValueError()

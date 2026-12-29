@@ -5,7 +5,7 @@ from control_protocol import UNITS
 PANELS = (
     ("dashboard", "Dashboard"), ("workers", "Workers"),
     ("configuration", "Configuration"), ("prices", "Live Prices"),
-    ("opportunities", "Opportunities"), ("logs", "Live Logs"),
+    ("logs", "Live Logs"),
     ("balances", "Balances"), ("trades", "Trade History"),
     ("connections", "Connections"), ("notifications", "Notifications"),
     ("system", "System Monitor"), ("updates", "Updates & Backup"),

@@ -29,6 +29,8 @@
   CLI/log contracts and regression checklist; use chain-specific settings
   and the latest explicit owner decisions. Do not silently change approved
   behaviors or treat the standard as authorization to deploy or trade.
+- For panel changes apply the latest [owner panel policy](project/OWNER_PANEL_POLICY.md),
+  which supersedes historical web-specific descriptions without modifying execution or Trial gates.
 - Preserve independent Worker trees under `dex/`: netswap, mmfinance,
   quickswap, ubeswap. Change only affected code and shared interfaces. Keep
   peer Workers read-only unless actual execution engineering and owner

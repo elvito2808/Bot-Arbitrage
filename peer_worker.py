@@ -142,7 +142,6 @@ def run(worker, directory, stop, *, read=None, clock=time.time, interval=5, retr
         nonlocal sequence,last_quote
         sequence += 1
         if quote is not None:last_quote=quote
-        if status=="stopped" or reason=="disabled":last_quote=None
         publish(directory, dict(schema_version=1, worker_id=worker, mode="Read-only",
             run_id=run_id, invocation_id=invocation, sequence=sequence, published_at=clock(),
             status=status, quote=quote, last_quote=last_quote, reason=reason, configuration_version=config_version, latency_ms=latency_ms))

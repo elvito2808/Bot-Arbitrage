@@ -36,12 +36,42 @@ def worker_logging(worker, directory="logs", level="INFO", *, chain_id="N/A"):
             logging.LoggerAdapter(trades, {"worker": worker}))
 
 
+class CycleCapture:
+    """Forward approved messages unchanged to the original console/file logger.
+    Capture only the formatter's allowlisted INFO/WARNING messages for the
+    dashboard; reject arbitrary logger text rather than reading raw log files.
+    """
+    def __init__(self,logger,emit):
+        self.logger,self.emit,self.lines=logger,emit,[]
+
+    def _write(self,level,message,*args):
+        getattr(self.logger,level)(message,*args)
+        if level!="debug":
+            try:self.lines.append(message%args if args else message)
+            except Exception:pass
+
+    def info(self,message,*args):self._write("info",message,*args)
+    def warning(self,message,*args):self._write("warning",message,*args)
+    def debug(self,message,*args):self._write("debug",message,*args)
+
+    def finish(self):
+        try:
+            from telemetry_schema import cycle_lines
+            self.emit(cycle_lines(self.lines))
+        except Exception:pass
+
+
+def publish_metis_cycle(lines):
+    from telemetry_writer import log
+    log("cycle_report",lines=lines)
+
+
 class MetisCycleLog:
     """Display only observations the current cycle already made."""
     routes = ("m.USDC", "m.USDT")
 
     def __init__(self, logger, sizes):
-        self.logger = logger
+        self.logger = CycleCapture(logger,publish_metis_cycle)
         self.sizes = sizes
         self.dex = {}
         self.market = {}
@@ -49,7 +79,7 @@ class MetisCycleLog:
         self.eligible = set()
         self.opportunities = set()
         self.incomplete = False
-        logger.info("Starting arbitrage check cycle")
+        self.logger.info("Starting arbitrage check cycle")
 
     def normal(self, worker, side, first, second, eligible):
         stable = "m.USDC" if worker == "METIS/m.USDC" else "m.USDT"
@@ -118,6 +148,7 @@ class MetisCycleLog:
             info("Arbitrage check incomplete")
         elif not self.eligible and not self.opportunities:
             info("No Arbitrage")
+        self.logger.finish()
 
 
 class SharedMetisCycleLog:

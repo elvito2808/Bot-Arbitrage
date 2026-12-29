@@ -157,6 +157,39 @@ class IndependentControlTests(TestCase):
             self.assertEqual(self.plan()[NETSWAP],original)
             host.assert_not_called()
 
+    def test_web_normal_readiness_and_independent_restart(self):
+        from contextlib import nullcontext
+        import independent_worker_operator as operator
+        self.change(NETSWAP,"start")
+        self.change(QUICKSWAP,"mode","Normal")
+        self.change(QUICKSWAP,"start")
+        original=self.plan()[NETSWAP]
+        requests=[]
+        def wait(worker,revision):
+            requests.append(self.plan()[worker]["run"])
+            return True
+        with patch.object(operator,"directory",return_value=self.directory),patch.object(operator,"load",side_effect=lambda *a,**k:self.plan()),patch.object(operator,"config_mode",return_value="Normal"),patch.object(operator,"persist",side_effect=self.set),patch.object(operator,"wait",side_effect=wait),patch.object(operator.owner.cli,"operator_lock",side_effect=nullcontext),patch.object(operator.owner.cli,"service_state",return_value="active"),patch.object(operator.owner,"action") as host,patch.object(operator,"normal_web_ready",return_value=False) as ready:
+            from service_setup import SetupError
+            with self.assertRaises(SetupError):operator._command(QUICKSWAP,"restart",None,web=True)
+            self.assertEqual(requests,[])
+            ready.return_value=True
+            self.assertTrue(operator._command(QUICKSWAP,"restart",None,web=True))
+            self.assertEqual(requests,[False,True])
+            self.assertEqual(self.plan()[NETSWAP],original)
+            host.assert_not_called()
+
+    def test_trial_guard_and_normal_approval_checked(self):
+        import independent_worker_operator as operator
+        trial=self.directory/"trial.conf"
+        with patch.object(operator,"TRIAL_DROPIN",str(trial)),patch.object(operator,"config_mode",return_value="Normal"),patch.object(operator,"directory",return_value=self.directory),patch.object(operator.owner,"shared_selected",return_value=True),patch("shared_control.approved",return_value=True) as approved:
+            trial.touch()
+            self.assertFalse(operator.normal_web_ready())
+            approved.assert_not_called()
+            trial.unlink()
+            self.assertTrue(operator.normal_web_ready())
+            approved.return_value=False
+            self.assertFalse(operator.normal_web_ready())
+
     def test_failed_loop_recovers_only_on_new_generation(self):
         from shared_workers import supervise
         self.change(QUICKSWAP,"start")

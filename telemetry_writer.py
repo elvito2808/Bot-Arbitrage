@@ -15,7 +15,8 @@ from telemetry_schema import event, health, quote, observation, HEX32, HEX64
 
 FILE="dashboard-telemetry.json"
 MAX_EVENTS=160
-MAX_FILE=131072
+MAX_FILE=524288
+BALANCE_DISPLAY_INTERVAL=1800
 _sink=None
 
 
@@ -52,14 +53,25 @@ class Publisher:
         raw=os.getenv("INVOCATION_ID","")
         self.invocation=raw if HEX32.fullmatch(raw) else None
         self.data=dict(schema_version=1,worker_id=worker,invocation_id=self.invocation,
-                       published_at=time.time(),mode=None,configuration_version=None,quotes=[],last_quotes=[],health=[],events=[],permissions="unknown",balance=None,balance_history=[],opportunities=[])
+                       published_at=time.time(),mode=None,configuration_version=None,quotes=[],last_quotes=[],health=[],events=[],permissions="unknown",balance=None,balance_history=[],stored_balances={},balance_sampled_at={},opportunities=[])
         try:
             old=safe_read(self.path,os.geteuid())
             if old["worker_id"]==worker:
                 self.data["events"]=[event(x) for x in old["events"][-MAX_EVENTS:]]
+                self.data["last_quotes"]=[quote(x) for x in old.get("last_quotes",old.get("quotes",[]))[-8:]]
                 from finance_schema import balance_frame,MAX_BALANCE_HISTORY
                 self.data["balance_history"]=[balance_frame(x) for x in old.get("balance_history",[])[-MAX_BALANCE_HISTORY*2:]]
+                # Carry only validated display snapshots across restarts. The
+                # current/fresh lease is never restored from these.
+                from telemetry_schema import finite
+                for mode in ("Normal","Dry-Run"):
+                    row=old.get("stored_balances",{}).get(mode)
+                    stamp=old.get("balance_sampled_at",{}).get(mode)
+                    if row is not None and balance_frame(row)["mode"]==mode and finite(stamp) and stamp<=time.time():
+                        self.data["stored_balances"][mode]=balance_frame(row)
+                        self.data["balance_sampled_at"][mode]=stamp
         except Exception:pass
+        self.pending_balances={}
         self.q=queue.Queue(128)
         self.thread=threading.Thread(target=self._run,daemon=True)
         self.thread.start()
@@ -93,12 +105,19 @@ class Publisher:
         elif kind=="config":
             mode,version=value
             if mode not in ("Normal","Dry-Run","Read-only") or not HEX64.fullmatch(version):return
-            self.data.update(mode=mode,configuration_version=version,quotes=[],last_quotes=[],balance=None,opportunities=[])
+            self.data.update(mode=mode,configuration_version=version,quotes=[],balance=None,opportunities=[])
         elif kind=="balance":
             from finance_schema import balance_frame,MAX_BALANCE_HISTORY
             row=balance_frame(value)
-            if row["mode"]!=self.data["mode"]:return
-            self.data["balance"]=row
+            mode=row["mode"]
+            # A separate slow display snapshot; retain the newest candidate
+            # until its 30-minute sample slot opens, without new network I/O.
+            old_candidate=self.pending_balances.get(mode)
+            if old_candidate is None or row["at"]>=old_candidate["at"]:
+                self.pending_balances[mode]=row
+            self._sample_balances(time.time())
+            if row["mode"]==self.data["mode"]:
+                self.data["balance"]=row
             old=self.data["balance_history"]
             same=[x for x in old if x["mode"]==row["mode"]]
             # Keep recent samples and changes; unchanged rapid refreshes need not consume retention.
@@ -122,13 +141,34 @@ class Publisher:
             if value in ("verified","failed"):self.data["permissions"]=value
         elif kind=="clear":
             self.data["quotes"]=[]
-            self.data["last_quotes"]=[]
             self.data["opportunities"]=[]
             self.data["balance"]=None
 
+    def _sample_balances(self,now):
+        changed=False
+        for mode,row in list(self.pending_balances.items()):
+            previous=self.data["stored_balances"].get(mode)
+            if not row["at"]<=now<row["expires_at"] or previous and row["at"]<=previous["at"]:
+                self.pending_balances.pop(mode,None)
+                continue
+            stamp=self.data["balance_sampled_at"].get(mode)
+            if stamp is None or now-stamp>=BALANCE_DISPLAY_INTERVAL:
+                self.data["stored_balances"][mode]=row
+                self.data["balance_sampled_at"][mode]=now
+                self.pending_balances.pop(mode,None)
+                changed=True
+        return changed
+
     def _run(self):
         while True:
-            item=self.q.get()
+            try:item=self.q.get(timeout=1 if self.pending_balances else None)
+            except queue.Empty:
+                try:
+                    if self._sample_balances(time.time()):
+                        self.data["published_at"]=time.time()
+                        atomic(self.path,self.data)
+                except Exception:pass
+                continue
             stopping=False
             batch=[item]
             while len(batch)<64:
@@ -136,10 +176,11 @@ class Publisher:
                 except queue.Empty:break
             for kind,value in batch:
                 try:
-                    if kind=="close":stopping=True;self.data.update(quotes=[],last_quotes=[],opportunities=[],balance=None)
+                    if kind=="close":stopping=True;self.data.update(quotes=[],opportunities=[],balance=None)
                     else:self._apply(kind,value)
                 except Exception:pass
             try:
+                if not stopping:self._sample_balances(time.time())
                 self.data["published_at"]=time.time()
                 atomic(self.path,self.data)
             except Exception:
@@ -211,6 +252,18 @@ def atomic_text(value,decimals):
         return format(Decimal(value).scaleb(-decimals),"f")
 
 
+def final_prices(row,basis,*,buy=None,sell=None):
+    """Display-only final unit prices from the engine's exact cost policy.
+    Keep gross and final separate; never apply fees to the trading quote.
+    """
+    volume=Decimal(row["amount"])
+    def side(value):
+        if value is None or value<0:return None,None
+        return str(value/volume),str(value)
+    bp,bc=side(buy);sp,sc=side(sell)
+    return row|{"final":dict(basis=basis,buy_price=bp,sell_price=sp,buy_cost=bc,sell_revenue=sc)}
+
+
 def net_quote(q,latency):
     if not _sink:return
     try:
@@ -224,6 +277,8 @@ def net_quote(q,latency):
                  reserve_quote=atomic_text(q.stable_reserve,6),fee_bps=q.fee_rate*10,block=int(q.block,16),
                  block_hash=q.block_hash,observed_at=observed,expires_at=expires,latency_ms=latency,
                  router="reserve_calculation")
+        row=final_prices(row,"netswap_owner_cost",buy=Decimal(row["buy_cost"])+q.owner_cost("buy"),
+                         sell=Decimal(row["sell_revenue"])-q.owner_cost("sell"))
         send("quote",quote(row));log("quote",row["block"])
     except Exception:pass
 
@@ -239,6 +294,10 @@ def cex_quote(side,net,priced,book):
                  buy_cost=str(priced.gross) if side=="buy" else None,sell_revenue=str(priced.gross) if side=="sell" else None,
                  reserve_base=None,reserve_quote=None,fee_bps=None,block=None,block_hash=None,
                  observed_at=observed,expires_at=expires,latency_ms=None,router="not_applicable")
+        net_total=getattr(priced,"net_total",None)
+        if isinstance(net_total,Decimal):
+            row=final_prices(row,"kucoin_fee",buy=net_total if side=="buy" else None,
+                             sell=net_total if side=="sell" else None)
         send("quote",quote(row))
     except Exception:pass
 
