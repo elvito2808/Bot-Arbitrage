@@ -197,6 +197,10 @@ def serve(settings_path,state,settings,stop,ownership,*,peer_dir=None,config_own
     dexes=build_dexes(settings,quick,qs)
     draining=Event()
     coordinator=None
+    from independent_worker_control import Runtime,FILE
+    independent=settings.mode=="Dry-Run" or (config_dir/FILE).exists()
+    control=Runtime(config_dir,state,[row[0] for row in dexes],owner=config_owner,
+                    normal_capable=settings.mode=="Normal") if independent else None
     def unchanged():
         try:
             now=load_plan(settings_path,settings,peer_dir=peer_dir,config_owner=config_owner)[3]
@@ -204,10 +208,9 @@ def serve(settings_path,state,settings,stop,ownership,*,peer_dir=None,config_own
         except Exception:return False
     def read_mode():
         return settings.mode if not stop.is_set() and unchanged() else None
-    if settings.mode=="Dry-Run":
+    def paper_workers(manager,req):
         initial=read_config(config_dir/"shared-balances.json",private=True,owner=config_owner)
         initial=migrate_paper(state/"paper.sqlite3",initial,ownership)
-        manager,req=create_manager(state,settings,general,versions,dexes,KUCOIN_SPOT_FEE)
         specs=[PaperSpec(name,dex,req[name],policy,
                 D(quick["qs_profit_threshold"]) if name=="ORBS/USDC.e" else policy.profit_threshold,
                 None,lambda enabled=enabled:enabled and not draining.is_set() and unchanged(),
@@ -215,7 +218,16 @@ def serve(settings_path,state,settings,stop,ownership,*,peer_dir=None,config_own
                 read_budget=quick["budget"] if name=="ORBS/USDC.e" else 30,
                 owner_fixed=name=="ORBS/USDC.e")
                 for name,dex,policy,enabled in dexes]
-        workers=bind_dry_run(manager,specs,state/"paper.sqlite3",initial)
+        result=bind_dry_run(manager,specs,state/"paper.sqlite3",initial)
+        if control is not None:
+            for worker in result:
+                worker.control=control
+                enabled=worker.enabled
+                worker.enabled=lambda worker=worker,enabled=enabled:enabled() is True and control.enabled(worker.name)
+        return result
+    if settings.mode=="Dry-Run":
+        manager,req=create_manager(state,settings,general,versions,dexes,KUCOIN_SPOT_FEE)
+        workers=paper_workers(manager,req)
     else:
         # Private keys only from systemd credentials; explicit local approval
         # binds both wallet identities and the authenticated shared account.
@@ -238,6 +250,7 @@ def serve(settings_path,state,settings,stop,ownership,*,peer_dir=None,config_own
         pending=bool(observed.open())
         journal=SharedJournal(paths,uid,ownership)
         coordinator=SharedCoordinator(journal,ownership,read_mode)
+        if control is not None:control.recovery_pending=lambda name:journal.trade(name) is not None
         # Reboot with pending history is recovery-only until explicit restart;
         # never reconstruct a lost in-memory hedge or retry authorization.
         coordinator.admit_new=lambda:not pending and not draining.is_set()
@@ -257,19 +270,28 @@ def serve(settings_path,state,settings,stop,ownership,*,peer_dir=None,config_own
                 token_evidence=token_policy if polygon else None,
                 token_current=token_policy if polygon else None,enabled=enabled,active=active,
                 owner_fixed=polygon,
-                retry_interval=settings.retry_interval,read_budget=quick["budget"] if polygon else 30))
+                retry_interval=settings.retry_interval,read_budget=quick["budget"] if polygon else 30,
+                admit=(lambda name=name:control.enabled(name,"Normal")) if control else (lambda:True)))
         workers=bind_normal(coordinator,manager,client,credentials,specs,stop)
+        if control is not None:
+            for worker in workers:worker.control=control
+            workers=(*workers,*paper_workers(manager,req))
         telemetry.send("permissions","verified")
     from shared_projection import Projection
     projection=Projection(state,settings,quick,versions,manager,coordinator)
     from logging_utils import worker_logging
     for worker in workers:
-        name=worker.name if settings.mode=="Dry-Run" else worker.route.name
+        name=worker.name if hasattr(worker,"name") else worker.route.name
         symbol={"ORBS/USDC.e":"QUICKSWAP","METIS":"METIS","METIS/m.USDC":"METIS_USDC"}[name]
-        log,trades=worker_logging(symbol,state/"logs",level=quick["log_level"] if symbol=="QUICKSWAP" else settings.log_level,chain_id=137 if symbol=="QUICKSWAP" else 1088)
+        if name in projection.loggers:log,trades=projection.loggers[name]
+        else:log,trades=worker_logging(symbol,state/"logs",level=quick["log_level"] if symbol=="QUICKSWAP" else settings.log_level,chain_id=137 if symbol=="QUICKSWAP" else 1088)
         worker.logger=log
         projection.loggers[name]=(log,trades)
         worker.observer=projection
+        if control is not None:
+            from shared_workers import supervise
+            run=worker.run
+            worker.run=lambda stop,worker=worker,run=run:supervise(worker,stop,control,run)
     def auxiliary():
         while not stop.is_set():
             try:

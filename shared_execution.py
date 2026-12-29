@@ -41,13 +41,14 @@ class Route:
     active: object = lambda: True
     balance_interval: int = 1800
     liquidity_interval: int = 300
+    admit: object = lambda: True
 
     def __post_init__(self):
         if (self.name not in ROUTES or (self.dex.name, self.market.symbol) != ROUTES[self.name]
                 or self.market.name != "KuCoin" or not isinstance(self.policy, Policy)
                 or type(self.attempts) is not int or self.attempts not in (1, 2)
                 or any(type(n) is not int or n <= 0 for n in (self.retry, self.interval,self.balance_interval,self.liquidity_interval))
-                or type(self.enabled) is not bool or not callable(self.active)):
+                or type(self.enabled) is not bool or not callable(self.active) or not callable(self.admit)):
             raise ValueError("invalid shared execution route")
 
 
@@ -212,7 +213,7 @@ class SharedCoordinator:
         try:
             with localcontext() as ctx:
                 ctx.prec = 100
-                if self.admit_new() is not True or not self._armed(route):
+                if self.admit_new() is not True or not self._guard(route.admit) or not self._armed(route):
                     return "DISARMED"
                 if self.journal.open():
                     return "BUSY"
@@ -241,7 +242,7 @@ class SharedCoordinator:
                     return "INSUFFICIENT"
                 try:
                     completion = second.prepare()  # freeze clientOid + limit; no order submission
-                    if not isinstance(completion, PreparedAction) or not self._armed(route):
+                    if not isinstance(completion, PreparedAction) or not self._guard(route.admit) or not self._armed(route):
                         return "BLOCKED"
                     if not self._valid(first, route, "swap") or not self._valid(second, route, "fok"):
                         return "STALE"

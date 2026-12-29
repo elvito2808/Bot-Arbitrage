@@ -135,10 +135,10 @@ class SetupTests(unittest.TestCase):
     def test_installed_menu_and_nested_dispatch(self):
         install.install(self.root)
         with patch.object(metis_cli, "INSTALLED_MARKER", self.bot/"installed"), patch("os.geteuid", return_value=0), \
-                patch("builtins.input", return_value="0") as prompt:
+                patch("builtins.input", return_value="9") as prompt:
             metis_cli.menu()
-        for title in ("Select Mode", "Start", "Stop", "Restart", "Status", "Configuration",
-                      "Balances", "Logs", "Telegram Settings", "Exit"):
+        for title in ("Start", "Stop", "Restart", "Status", "Workers", "KuCoin",
+                      "Balances", "Telegram Settings", "Exit"):
             self.assertIn(title, prompt.call_args.args[0])
         with patch.object(owner, "action") as action, patch.object(owner, "select_mode") as select:
             cli.action("restart")

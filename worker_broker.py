@@ -24,16 +24,18 @@ PROPERTIES = ("LoadState", "ActiveState", "MainPID", "InvocationID",
               "ActiveEnterTimestampMonotonic", "UnitFileState", "Result")
 
 
-def revision(row):
+def revision(row,worker_generation=None):
     # A stale UI (or duplicate click after successful restart) cannot mutate
     # a different invocation or change a newly selected mode/boot intent.
     values = [row[key] for key in ("id", "state", "mode", "reboot_intent", "invocation", "actions", "configuration_revision")]
     from telemetry_reader import selection_revision
-    return hashlib.sha256(packet(values+[selection_revision(row["id"])] )).hexdigest()
+    values.append(selection_revision(row["id"]))
+    if worker_generation is not None:values.append(worker_generation)
+    return hashlib.sha256(packet(values)).hexdigest()
 
 
-def finish(row):
-    return row | {"revision": revision(row)}
+def finish(row,worker_generation=None):
+    return row | {"revision": revision(row,worker_generation)}
 
 
 class Systemd:
@@ -88,6 +90,28 @@ class NetSwapControl:
     def intent(self):
         from service_setup import STATE
         return (STATE/"running").is_file()
+
+    def independent_plan(self):
+        from independent_worker_control import FILE,load
+        from dex.netswap import cli
+        directory=cli.CONFIG.parent
+        if not (directory/FILE).exists():return None
+        return load(directory)
+
+    def independent_state(self,worker,host,plan):
+        from independent_worker_control import observed
+        from independent_worker_operator import routes,directory
+        from service_setup import STATE
+        if host["state"]!="active":return host["state"]
+        try:return observed(directory(),STATE,worker,host["invocation"],
+                            state_owner=pwd.getpwnam("metis-bot").pw_uid,routes=routes(worker),require_intent=False)
+        except (OSError,ValueError,TypeError,KeyError):
+            return "activating" if plan[worker]["run"] else "deactivating"
+
+    def independent_action(self,worker,action):
+        from independent_worker_operator import command
+        if action=="select_dry_run":return command(worker,"mode","Dry-Run",web=True)
+        return command(worker,action,web=True)
 
     def action(self, action, before):
         # Import only on the fixed NetSwap path. Reentrant shared lock covers
@@ -168,18 +192,45 @@ class Broker:
                 stack.enter_context(self.locks(LOCK_DIR/(w+".lock")))
             yield
 
-    def _snapshot(self, worker):
+    def _independent(self):
+        if callable(getattr(type(self.netswap),"independent_plan",None)):
+            return self.netswap.independent_plan()
+        return None
+
+    def _worker_row(self,row):
+        try:plan=self._independent()
+        except (ValueError,OSError,TypeError):return finish(unknown(row["id"],"shared_conflict"))
+        if plan is None or row["reason"] in ("shared_conflict","unavailable","not_installed","mode_unknown"):
+            return finish(row)
+        worker=row["id"]
+        desired=plan[worker]
+        host_state=row["state"]
+        state=self.netswap.independent_state(worker,row,plan)
+        intent=desired["run"] and row["reboot_intent"] is True
+        actions=[]
+        if state in ("active","activating","deactivating") or intent:actions.append("stop")
+        if state in ("inactive","failed","active") and desired["mode"]=="Dry-Run" and (row["mode"]=="Dry-Run" or host_state=="active"):
+            actions.append("restart" if state=="active" else "start")
+        if state in ("inactive","failed") and desired["mode"]=="Normal":
+            actions.append("select_dry_run")
+        if state=="unknown":actions=[]
+        row.update(state=state,mode=desired["mode"],reboot_intent=intent,
+                   pid=row["pid"] if state in ("active","activating","deactivating") else None,
+                   uptime_seconds=None,actions=actions,reason="shared_service" if desired["mode"]=="Dry-Run" else "normal_cli_required")
+        return finish(row,desired["revision"])
+
+    def _snapshot(self, worker, *, host_only=False):
         try:
             shared=worker in (NETSWAP,QUICKSWAP) and self._shared()
         except Exception:return finish(unknown(worker,"shared_conflict"))
         if shared and worker==QUICKSWAP:
             if not self._peer_stopped():return finish(unknown(worker,"shared_conflict"))
-            group=self._snapshot(NETSWAP)
+            group=self._snapshot(NETSWAP,host_only=True)
             revision,markets=self.metadata(worker)
             row={k:v for k,v in group.items() if k!="revision"}
             row.update(id=worker,configuration_revision=revision,configured_markets=markets,
                        reason="shared_service" if group["reason"]=="available" else group["reason"])
-            return finish(row)
+            return self._worker_row(row)
         try:
             data = self.system.show(worker)
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -254,10 +305,12 @@ class Broker:
             elif reason=="available":
                 reason="shared_service"
         config_revision,markets=self.metadata(worker)
-        return finish(dict(id=worker, state=state, mode=mode, observed_at=int(self.clock()),
-                           pid=pid or None, uptime_seconds=uptime, reboot_intent=intent,
-                           actions=actions, reason=reason, invocation=invocation,
-                           configuration_revision=config_revision, configured_markets=markets))
+        row=dict(id=worker, state=state, mode=mode, observed_at=int(self.clock()),
+                 pid=pid or None, uptime_seconds=uptime, reboot_intent=intent,
+                 actions=actions, reason=reason, invocation=invocation,
+                 configuration_revision=config_revision, configured_markets=markets)
+        if shared and not host_only and reason!="shared_conflict":return self._worker_row(row)
+        return finish(row)
 
     def observation_status(self, worker):
         """Read-only telemetry snapshot; polling must not contend with lifecycle locks.
@@ -344,10 +397,19 @@ class Broker:
                     return outcome("denied", before)
                 try:
                     managed=worker==NETSWAP or worker==QUICKSWAP and before["mode"] in ("Normal","Dry-Run")
-                    called = (self.netswap.action(action,before) if managed
-                              else self._peer_action(worker,action,before))
-                    after = self._snapshot(worker)
-                    verified = called and self._verified(worker,action,before,after)
+                    if managed and self._shared() and (self._independent() is not None or (
+                            before["mode"]=="Dry-Run" and callable(getattr(type(self.netswap),"independent_action",None)))):
+                        # First operation on an existing Dry-Run installation
+                        # creates the per-worker intent instead of starting both.
+                        called=self.netswap.independent_action(worker,action)
+                        after=self._snapshot(worker)
+                        expected="active" if action in ("start","restart") else "inactive"
+                        verified=called and after["state"]==expected and (action!="select_dry_run" or after["mode"]=="Dry-Run")
+                    else:
+                        called = (self.netswap.action(action,before) if managed
+                                  else self._peer_action(worker,action,before))
+                        after = self._snapshot(worker)
+                        verified = called and self._verified(worker,action,before,after)
                 except Exception:
                     # No exception, command stdout, config or credentials are returned.
                     return outcome("unverified", self._snapshot(worker))

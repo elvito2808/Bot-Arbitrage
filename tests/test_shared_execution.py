@@ -288,6 +288,24 @@ class SharedTests(TestCase):
         self.assertEqual(len(self.journal.actions(self.journal.trade(self.qroute.name)["id"])),2)
         self.assertTrue(self.journal.open())
 
+    def test_worker_stop_disarms_new_admission_not_pending_reconciliation(self):
+        from dataclasses import replace
+        allow=[True]
+        self.qroute=replace(self.qroute,admit=lambda:allow[0])
+        self.coordinator._routes[self.qroute.name]=self.qroute
+        allow[0]=False
+        self.assertEqual(self.start_q(),"DISARMED")
+        self.assertFalse(self.journal.open())
+        self.assertEqual(len(self.signed),0)
+        allow[0]=True
+        self.assertEqual(self.start_q(),"PENDING")
+        allow[0]=False
+        self.success()
+        self.assertEqual(self.coordinator.advance(self.qroute),"PENDING")
+        self.market_settlement(self.qmarket)
+        self.assertEqual(self.coordinator.advance(self.qroute),"COMPLETE")
+        self.assertFalse(self.journal.open())
+
     def test_quickswap_complete_then_metis_admitted(self):
         self.assertEqual(self.start_q(),"PENDING")
         self.assertEqual(len(self.signed),1)

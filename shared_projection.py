@@ -25,6 +25,11 @@ class Projection:
         self.last_balance=None
         self.next_balance=0
         self.last_opportunity={}
+        self.versions=versions
+        self.modes={NETSWAP:settings.mode,QUICKSWAP:settings.mode}
+        from threading import Lock
+        self.mode_lock=Lock()
+        self.cycle_records={}
         self.market_status={}
         self.manager.observer=self
         directory=Path(state)/"shared-quickswap"
@@ -51,7 +56,38 @@ class Projection:
                     adapter.logger.removeHandler(handler)
                     handler.close()
 
+    def cycle_started(self,name,number,amount,mode):
+        worker=QUICKSWAP if name=="ORBS/USDC.e" else NETSWAP
+        # The same publisher reflects the actual selected Worker mode, not the
+        # shared host's Normal capability.
+        if hasattr(self,"modes"):
+            with self.mode_lock:
+                if self.modes[worker]!=mode:
+                    self.modes[worker]=mode
+                    # Do not keep a financial opportunity evaluated in the previous mode.
+                    if worker==NETSWAP:
+                        finance.clear()
+                    else:finance.clear(market(name))
+                    sink=self.sink(name)
+                    if sink:sink.send("config",(mode,self.versions[worker]))
+        self.cycle_records[name]=dict(number=number,amount=amount,mode=mode,dex={},cex={},directions={})
+
+    def market_price(self,name,side,value):
+        record=self.cycle_records.get(name)
+        if record is not None:record["cex"][side]=value
+
+    def market_frame(self,name,frame):
+        self.market_price(name,"buy",frame.buy.gross/frame.amount)
+        self.market_price(name,"sell",frame.sell.gross/frame.amount)
+
     def quote(self,name,q,request,cache,validity):
+        record=self.cycle_records.get(name)
+        if record is not None:
+            record["dex"]={"buy":q.buy_price,"sell":q.sell_price}
+            record["block"]=q.block
+            if isinstance(q.block,str) and q.block.startswith("0x"):
+                try:record["block"]=int(q.block,16)
+                except ValueError:pass
         sink=self.sink(name)
         if not sink:return
         polygon=name=="ORBS/USDC.e"
@@ -109,25 +145,40 @@ class Projection:
             notify.emit("opportunity",text=f"{name} {side} amount={amount} estimate={profit} USDT")
 
     def normal(self,name,side,policy,dex,market_plan,profit,clock):
-        finance.normal(name,side,policy,dex,market_plan,profit,clock)
+        record=self.cycle_records.get(name)
+        if record is not None:
+            record["directions"][side]=dict(estimate=profit,bounded=profit,threshold=policy.threshold,
+                funding="checked on admission",decision="candidate" if profit>policy.threshold else "below_threshold")
+        if not hasattr(self,"modes") or self.modes[NETSWAP]=="Normal":
+            finance.normal(name,side,policy,dex,market_plan,profit,clock)
         self._notice(name,side,policy.amount,profit,policy.threshold)
 
     def paper(self,name,side,buy,sell,result,threshold,clock):
-        finance.paper(name,side,buy,sell,result,threshold,clock)
+        record=self.cycle_records.get(name)
+        if record is not None:
+            eligible=result.bounded_profit if result.bounded_profit is not None else result.estimated_profit
+            record["directions"][side]=dict(estimate=result.estimated_profit,bounded=result.bounded_profit,
+                threshold=threshold,funding=result.funding,decision="unavailable" if eligible is None else
+                "below_threshold" if eligible<=threshold else "candidate" if result.funding=="sufficient" else "not_funded")
+        if not hasattr(self,"modes") or self.modes[NETSWAP]=="Dry-Run":
+            finance.paper(name,side,buy,sell,result,threshold,clock)
         self._notice(name,side,buy.target,result.estimated_profit,threshold)
 
     def decision(self,name,side,state):
+        record=self.cycle_records.get(name)
+        if record is not None and side in record["directions"]:record["directions"][side]["decision"]=state
         decisions={"PENDING":"admitted","BUSY":"blocked","INSUFFICIENT":"insufficient_funds",
                    "STALE":"expired","DISARMED":"blocked","BELOW_THRESHOLD":"below_threshold",
                    "BLOCKED":"preflight_blocked","UNKNOWN":"blocked","PAUSED":"blocked"}
         value=decisions.get(state,state)
         from finance_schema import DECISIONS
-        if value in DECISIONS:finance.update(name,side,value,"insufficient" if state=="INSUFFICIENT" else None)
+        if value in DECISIONS and (not hasattr(self,"modes") or self.modes[NETSWAP]==self.modes[QUICKSWAP if name=="ORBS/USDC.e" else NETSWAP]):
+            finance.update(name,side,value,"insufficient" if state=="INSUFFICIENT" else None)
 
     def failure(self,name,number,stage,detail):
         sink=self.sink(name)
         _event(sink,"cycle_failed",route=name,cycle=number,stage=stage,detail=detail,outcome="ERROR")
-        if name in self.loggers:self.loggers[name][0].warning("Cycle %s %s: %s (%s)",number,name,stage,detail)
+        if name in self.loggers:self.loggers[name][0].error("Cycle %s %s: %s (%s)",number,name,stage,detail)
         if stage=="dex_quote":
             reason=detail if detail in ("rate_limited","timeout","transport_failed","invalid_response","wrong_chain") else "quote_failed"
             if sink:sink.send("health",observation("RPC","failed",time(),reason=reason,source="quote_cycle"))
@@ -146,7 +197,23 @@ class Projection:
             if result in ("ERROR","UNKNOWN","INCOMPLETE"):
                 logger.warning("Cycle %s %s: %s (%s)",number,name,result,stage)
             elif result=="filled_dry_run":trades.info("Hypothetical fill recorded in paper journal")
-            else:logger.debug("Cycle %s %s: %s (%.0f ms)",number,name,result,duration)
+            record=self.cycle_records.pop(name,None)
+            if record is not None:
+                def value(x):
+                    # Only numeric engine observations, never raw endpoint or error strings.
+                    return format(x,"f") if isinstance(x,Decimal) and x.is_finite() else str(x) if type(x) is int else "unavailable"
+                def prices(book):
+                    return "buy="+value(book.get("buy"))+" sell="+value(book.get("sell"))
+                parts=[f"Cycle {number} {name} [{record['mode']}] amount={value(record['amount'])} block={value(record.get('block'))}",
+                       "DEX "+prices(record["dex"]),"KuCoin "+prices(record["cex"])]
+                for side in ("buy","sell"):
+                    row=record["directions"].get(side)
+                    label="Buy DEX / Sell KuCoin" if side=="buy" else "Sell DEX / Buy KuCoin"
+                    parts.append(label+": not evaluated" if row is None else
+                        label+f": net estimate={value(row['estimate'])} USDT bounded={value(row['bounded'])} USDT threshold={value(row['threshold'])} USDT funding={row['funding']} decision={row['decision']}")
+                parts.append(f"Outcome={outcome} stage={stage} duration={duration:.0f} ms")
+                logger.info(" | ".join(parts))
+            else:logger.info("Cycle %s %s: %s (%s, %.0f ms)",number,name,outcome,stage,duration)
         if result in ("SKIP","DISABLED","ERROR"):
             finance.clear(market(name))
         if result=="DISABLED" and name=="ORBS/USDC.e" and sink:
@@ -169,7 +236,8 @@ class Projection:
         # never perform extra provider queries from the publisher.
         now=monotonic()
         interval=min(self.settings.balance_interval,self.quick["qs_balance_interval"])
-        if self.coordinator:
+        mode=self.modes[NETSWAP]
+        if self.coordinator and mode=="Normal":
             c=self.coordinator
             if not c._gate.acquire(blocking=False):return
             try:values,stamps=dict(c.last_available),dict(c.observed_at)
@@ -194,7 +262,9 @@ class Projection:
             if signature==self.last_balance:return
             ttl=expiry-now
         else:
-            data=workers[0].ledger.inventory()
+            paper=next((w for w in workers if hasattr(w,"ledger")),None)
+            if paper is None:return
+            data=paper.ledger.inventory()
             signature=data
             if signature==self.last_balance and now<self.next_balance:return
             observed=now;ttl=interval
@@ -209,7 +279,7 @@ class Projection:
                                  reserve_low=None if reserve is None else Decimal(value)<reserve))
         if not rows:return
         wall=time()
-        row=balance_frame(dict(id=uuid4().hex,mode=self.settings.mode,at=wall-(now-observed),
+        row=balance_frame(dict(id=uuid4().hex,mode=mode,at=wall-(now-observed),
                                expires_at=wall+ttl,rows=rows))
         telemetry.send("balance",row)
         self.last_balance=signature;self.next_balance=now+interval

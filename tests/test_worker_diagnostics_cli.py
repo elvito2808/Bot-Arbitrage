@@ -52,15 +52,15 @@ class WorkerDiagnosticsTests(unittest.TestCase):
             imported.return_value.menu.assert_called_once_with()
 
 
-    def test_installed_owner_menu_exposes_diagnostics_without_start(self):
+    def test_installed_owner_menu_exposes_worker_console_without_start(self):
         with patch.object(metis_cli, "INSTALLED_MARKER") as installed, \
                 patch("os.geteuid", return_value=0), \
-                patch("builtins.input", side_effect=["11", "0"]), \
-                patch("worker_diagnostics.menu") as diagnostic, \
+                patch("builtins.input", side_effect=["5","2","7","0","0","9"]), \
+                patch("operator_menu.console") as console, \
                 patch("owner_cli.action") as service:
             installed.is_file.return_value = True
             metis_cli.menu()
-            diagnostic.assert_called_once_with()
+            console.assert_called_once_with("polygon_quickswap_v2","console")
             service.assert_not_called()
 
     def test_peer_menu_and_diagnostics_have_distinct_choices(self):
@@ -84,13 +84,13 @@ class WorkerDiagnosticsTests(unittest.TestCase):
     def test_installed_status_does_not_load_cross_dex_diagnostics(self):
         with patch.object(metis_cli, "INSTALLED_MARKER") as installed, \
                 patch("os.geteuid", return_value=0), \
-                patch("builtins.input", side_effect=["5", "0"]), \
-                patch("owner_cli.action") as action, \
+                patch("builtins.input", side_effect=["4","9"]), \
+                patch("operator_menu.global_action") as action, \
                 patch.object(metis_cli, "import_module", wraps=import_module) as imported:
             installed.is_file.return_value = True
             metis_cli.menu()
         action.assert_called_once_with("status")
-        imported.assert_called_once_with("owner_cli")
+        imported.assert_called_once_with("operator_menu")
 
 
 if __name__ == "__main__":

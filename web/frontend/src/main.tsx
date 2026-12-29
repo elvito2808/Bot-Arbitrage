@@ -228,13 +228,13 @@ function Workspace({ session, expire }: { session: Session; expire: () => void }
           <FinanceDashboard request={request} expire={expire}/>
         </>}
         {active === "workers" && <Section title="Registered workers">
-          <div className="notice"><p>When shared execution is selected, NetSwap and QuickSwap share cooperative Safe Stop and service lifecycle. Their route switches remain independent. Web Start/Restart is Dry-Run only; MMFinance and Ubeswap remain read-only. Active service status is not trading readiness.</p>
+          <div className="notice"><p>When shared execution is selected, NetSwap and QuickSwap use one coordinator with independent cycle controls. Web Start/Restart is Dry-Run only; MMFinance and Ubeswap remain read-only. Active status is not trading readiness.</p>
             {!overview?.control_connected && <p>Control channel unavailable. No action can be sent.</p>}</div>
           {notice && <p className="notice" role="status">{notice}</p>}
           {operationBusy && <p role="status" className="notice">Waiting for verified service outcome. Do not repeat the operation.</p>}
           {confirmation && <div className="confirm-box" role="alertdialog" aria-label="Confirm worker operation">
             <h2>{actionLabels[confirmation.action]} {confirmation.worker.name}?</h2>
-            <p className="muted">{confirmation.action==="stop"?"This requests a safe stop and clears reboot intent. For shared execution both trading workers stop together, after reconciliation. No force-kill.":confirmation.action==="select_dry_run"?"Requires stopped, reconciled trading history. This does not start the service.":"When shared execution is selected, this changes the common NetSwap / QuickSwap service. Otherwise only the selected worker is affected. The observed state will be rechecked before execution."}</p>
+            <p className="muted">{confirmation.action==="stop"?"This requests a safe stop for the selected worker after its current cycle and any required reconciliation. The shared host stops after its last worker stops. No force-kill.":confirmation.action==="select_dry_run"?"Requires stopped, reconciled trading history. This does not start the service.":"This requests the selected worker only. The shared host may start if stopped. The observed state will be rechecked before execution."}</p>
             <div className="worker-actions"><button className="secondary" onClick={()=>setConfirmation(null)}>Cancel</button><button className="primary" onClick={execute}>Confirm {actionLabels[confirmation.action]}</button></div>
           </div>}
           {overview ? <WorkersTable workers={overview.workers} controls busy={busy || operationBusy || !!confirmation}

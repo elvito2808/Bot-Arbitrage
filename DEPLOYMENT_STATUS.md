@@ -113,3 +113,18 @@ See [QS07 gate correction](project/evidence/quickswap/QS07_GATE_CORRECTION.md).
 - A documentation-only record update to main does not require redeploying the runtime.
 
 Use `deploy/status.sh` (sanitized, read-only) on the VPS when a fresh observation is needed. Compare actual pointer with catalog, and record confirmation. Never record credentials, private header keys, OTPs, wallet identifiers or private state.
+
+## Owner CLI and independent Worker control (2026-12-29)
+
+The owner rejected the previous flat CLI and last-50-line log view, and
+explicitly approved distinct per-worker Start, Stop, Restart and
+Normal/Dry-Run selections. This source revision implements the main and
+four worker submenus, live cycle console and separate trading/error
+streams, worker-filtered profit, per-worker generation/acknowledgement,
+cooperative drain and restart, common account/price coordinator and
+separate paper/real cycle scheduling for a Normal-capable host.
+The existing VPS trial remains Dry-Run; no live trade or Normal activation
+has been performed. The mixed-mode web financial summary remains
+single-mode and protected plan/RPC configuration still requires a stopped
+host. See [owner CLI](deploy/OPERATOR-CLI.md). The last observed runtime SHA
+above is unchanged until the owner supplies new status output.
