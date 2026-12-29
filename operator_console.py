@@ -12,7 +12,7 @@ def command(worker, kind, *, shared, usdc=False, state=Path("/var/lib/metis-bot"
     if managed:
         names=("METIS","METIS_USDC") if worker==NETSWAP and usdc else ("METIS",) if worker==NETSWAP else ("QUICKSWAP",)
         filename={"console":"arbitrage_bot.log","trades":"trades.log","errors":"errors.log"}[kind]
-        return ["/usr/sbin/runuser","-u","metis-bot","--","/usr/bin/tail","-n","0","-F",
+        return ["/usr/sbin/runuser","-u","metis-bot","--","/usr/bin/tail","-q","-n","0","-F",
                 *(str(state/"logs"/name/filename) for name in names)]
     if kind=="trades":
         return None  # read-only peer does not trade

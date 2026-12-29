@@ -305,6 +305,8 @@ def serve(settings_path,state,settings,stop,ownership,*,peer_dir=None,config_own
                 projection.balance(workers)
             except Exception:
                 draining.set()
+            try:projection.flush_logs()
+            except Exception:pass  # console projection must not affect execution
             stop.wait(0.25)
     running(state,True)
     notify.configure(settings)

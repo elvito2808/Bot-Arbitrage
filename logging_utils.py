@@ -117,3 +117,79 @@ class MetisCycleLog:
             info("Arbitrage check incomplete")
         elif not self.eligible and not self.opportunities:
             info("No Arbitrage")
+
+
+class SharedMetisCycleLog:
+    """Restore the owner-approved METIS-LOG-FORMAT-001 report.
+
+    The two routes have independent execution loops. Pair only matching
+    contemporaneous cycle observations, never a previous price or result.
+    An unmatched report is flushed at the next cycle/timeout as incomplete.
+    This is display-only: no worker waits for the other or queries a provider.
+    """
+
+    def __init__(self, sizes, interval, *, clock=None):
+        from threading import Lock
+        from time import monotonic
+        self.sizes = dict(sizes)
+        self.interval = interval
+        self.clock = clock or monotonic
+        self.lock = Lock()
+        self.pending = {}
+
+    def add(self, logger, stable, record):
+        if stable not in self.sizes:
+            return  # statically disabled route; identified in the other report
+        with self.lock:
+            self._flush_due(logger)
+            now = self.clock()
+            # A second cycle on the same route, or a differently numbered /
+            # noncontemporaneous cycle, cannot complete the pending report.
+            if self.pending and (stable in self.pending or any(
+                    old["number"] != record["number"] or old["mode"] != record["mode"]
+                    or old.get("generation") != record.get("generation") or abs(old["started"] - record["started"]) >= self.interval
+                    for _, old in self.pending.values())):
+                self._emit(logger)
+            self.pending[stable] = (now, record)
+            if set(self.pending) == set(self.sizes):
+                self._emit(logger)
+
+    def flush(self, logger, *, force=False):
+        with self.lock:
+            if force and self.pending:
+                self._emit(logger)
+            else:
+                self._flush_due(logger)
+
+    def _flush_due(self, logger):
+        if self.pending and self.clock() - min(t for t, _ in self.pending.values()) >= self.interval:
+            self._emit(logger)
+
+    def _emit(self, logger):
+        pending, self.pending = self.pending, {}
+        report = MetisCycleLog(logger, self.sizes)
+        for stable, (_, row) in pending.items():
+            report.dex[stable] = row["dex"]
+            report.market[stable] = row["cex"]
+            if row["outcome"] in ("ERROR", "SKIP", "DISABLED", "UNKNOWN", "INCOMPLETE"):
+                report.incomplete = True
+            for side, direction in row["directions"].items():
+                totals = direction.get("totals")
+                if totals is not None:
+                    report.totals[stable, side] = totals
+                if direction["funding"] == "unknown":
+                    report.incomplete = True
+                threshold = direction["threshold"]
+                comparison = direction["bounded"] if direction["bounded"] is not None else direction["estimate"]
+                if comparison is not None and comparison > threshold:
+                    report.opportunities.add((stable, side))
+                    if direction["funding"] in ("sufficient", "checked on admission") and direction["decision"] not in (
+                            "INSUFFICIENT", "STALE", "DISARMED", "BLOCKED", "PAUSED"):
+                        report.eligible.add((stable, side))
+                    elif direction["funding"] == "insufficient" or direction["decision"] == "INSUFFICIENT":
+                        report.skipped(stable, side, "Insufficient balance")
+                    else:
+                        report.skipped(stable, side, "Opportunity not admitted")
+        if set(pending) != set(self.sizes):
+            report.incomplete = True
+        report.finish()

@@ -106,6 +106,29 @@ class PriceTests(unittest.TestCase):
         self.assertEqual(len(self.rest.calls),4)
         self.assertIsNone(self.cache.read(self.orbs))
 
+    def test_orbs_rejection_records_exact_stage_and_does_not_affect_metis(self):
+        self.manager.observer=Mock()
+        self.rest.overrides[ORBS]={"asks":[["1.000","2000"]],"bids":[["0.990","2000"]]}
+        self.assertTrue(self.manager.refresh())
+        self.manager.observer.market_failure.assert_called_with(
+            ORBS,"kucoin_price","insufficient_full_volume_depth","insufficient_depth",D(10000),"buy")
+        self.assertIsNone(self.cache.read(self.orbs))
+        self.assertIsNotNone(self.cache.read(self.metis))
+        self.clock.now+=20
+        self.rest.stamp[ORBS]=int((self.clock.now-16)*1000)
+        self.manager.refresh()
+        self.manager.observer.market_failure.assert_called_with(
+            ORBS,"kucoin_depth","stale_or_future_snapshot","stale_quote",None,None)
+
+    def test_orbs_low_price_exact_amount_fee_and_cache_validation(self):
+        self.rest.overrides[ORBS]={"asks":[["0.006","6000"],["0.007","6000"]],
+                                  "bids":[["0.005","12000"]]}
+        self.assertTrue(self.manager.refresh())
+        frame=self.cache.read(self.orbs)
+        self.assertIsNotNone(frame)
+        self.assertEqual((frame.buy.gross,frame.sell.gross),(D(64),D(50)))
+        self.assertEqual((frame.buy.net_total,frame.sell.net_total),(D("64.064"),D("49.950")))
+
     def test_cache_rejects_mutated_derived_fee_and_debit(self):
         self.manager.refresh()
         raw=json.loads(self.path.read_text())
