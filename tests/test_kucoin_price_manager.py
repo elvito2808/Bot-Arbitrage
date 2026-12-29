@@ -37,6 +37,7 @@ class Rest:
         self.failure = set()
         self.stamp = {}
         self.overrides = {}
+        self.metadata_overrides = {}
 
     def request(self, route, symbol):
         self.calls.append((route, symbol))
@@ -46,7 +47,7 @@ class Rest:
             return {"symbol": symbol, "baseCurrency": symbol.split("-")[0], "quoteCurrency": "USDT",
                     "baseIncrement": "0.001", "quoteIncrement": "0.001", "priceIncrement": "0.001",
                     "baseMinSize": "0.001", "baseMaxSize": "100000", "minFunds": "0.1",
-                    "enableTrading": True}
+                    "enableTrading": True} | self.metadata_overrides.get(symbol, {})
         if route == "depth":
             stamp = self.stamp.get(symbol, int(self.clock()*1000))
             asks = [["1.000", "4000"], ["1.010", "8000"]] if symbol == ORBS else [
@@ -128,6 +129,88 @@ class PriceTests(unittest.TestCase):
         self.assertIsNotNone(frame)
         self.assertEqual((frame.buy.gross,frame.sell.gross),(D(64),D(50)))
         self.assertEqual((frame.buy.net_total,frame.sell.net_total),(D("64.064"),D("49.950")))
+
+    def orbs_metadata(self):
+        # Actual increments observed in the owner's public VPS diagnostic.
+        self.rest.metadata_overrides[ORBS] = {
+            "baseIncrement": "1", "quoteIncrement": "0.00001",
+            "priceIncrement": "0.000001", "baseMinSize": "1",
+        }
+
+    def test_orbs_fractional_depth_sizes_preserve_exact_volume_and_fee(self):
+        self.orbs_metadata()
+        # Synthetic remaining sizes, not new orders. Even rows beyond the
+        # required volume may be fractional and must not veto an exact quote.
+        self.rest.overrides[ORBS] = {
+            "asks": [["0.005500", "4000.25"], ["0.005501", "6000.5"],
+                     ["0.006002", "50.125"]],
+            "bids": [["0.005300", "6000.75"], ["0.005299", "5000.5"],
+                     ["0.004999", "80.25"]],
+        }
+        self.assertTrue(self.manager.refresh())
+        frame = self.cache.read(self.orbs)
+        self.assertIsNotNone(frame)
+        self.assertEqual((frame.buy.size, frame.sell.size), (D(10000), D(10000)))
+        self.assertEqual((frame.buy.gross, frame.sell.gross),
+                         (D("55.00599975"), D("52.99600075")))
+        self.assertEqual((frame.buy.fee, frame.sell.fee), (D("0.05501"), D("0.05300")))
+        self.assertEqual((frame.buy.net_total, frame.sell.net_total),
+                         (D("55.06100975"), D("52.94300075")))
+        self.assertEqual((frame.buy.limit, frame.sell.limit), (D("0.005501"), D("0.005299")))
+        self.assertIsNotNone(self.cache.read(self.metis))
+        self.assertEqual(len(self.rest.calls), 4)
+
+    def test_orbs_off_tick_market_prices_keep_order_limit_on_tick(self):
+        self.orbs_metadata()
+        self.rest.overrides[ORBS] = {
+            "asks": [["0.005500", "4000.25"], ["0.0055009", "6000"]],
+            "bids": [["0.005300", "6000.75"], ["0.0052991", "5000.5"]],
+        }
+        self.assertTrue(self.manager.refresh())
+        frame = self.cache.read(self.orbs)
+        self.assertIsNotNone(frame)
+        self.assertEqual((frame.buy.gross, frame.sell.gross),
+                         (D("55.005399775"), D("52.996400675")))
+        self.assertEqual((frame.buy.limit, frame.sell.limit), (D("0.005501"), D("0.005299")))
+        self.assertEqual((frame.buy.bound, frame.sell.bound), (D("55.010000"), D("52.990000")))
+        self.assertEqual((frame.buy.net_total, frame.sell.net_total),
+                         (D("55.060409775"), D("52.943400675")))
+        self.assertEqual((frame.buy.limit % frame.price_step, frame.sell.limit % frame.price_step),
+                         (0, 0))
+
+    def test_orbs_fractional_depth_does_not_relax_requested_size_or_limit(self):
+        self.orbs_metadata()
+        self.rest.overrides[ORBS] = {
+            "asks": [["0.0055001", "13000.25"]],
+            "bids": [["0.005300", "13000.75"]],
+        }
+        # Valid observed prices, but a zero-slippage order cannot be filled
+        # at a permitted price tick: the FOK depth recheck must still reject.
+        strict = replace(self.orbs, slippage=D(0))
+        invalid_size = replace(self.orbs, amount=D("10000.25"))
+        self.manager = Manager(self.cache, [strict, invalid_size, self.metis], client=self.client)
+        observer = self.manager.observer = Mock()
+        self.assertTrue(self.manager.refresh())
+        self.assertIsNone(self.cache.read(strict))
+        self.assertIsNone(self.cache.read(invalid_size))
+        observer.market_failure.assert_any_call(
+            ORBS, "kucoin_price", "insufficient_depth_at_limit", "insufficient_depth", D(10000), "buy")
+        observer.market_failure.assert_any_call(
+            ORBS, "kucoin_price", "requested_size_outside_limits", "invalid_data", D("10000.25"), "buy")
+        self.assertIsNotNone(self.cache.read(self.metis))
+
+    def test_orbs_fractional_depth_total_below_full_volume_still_rejected(self):
+        self.orbs_metadata()
+        self.rest.overrides[ORBS] = {
+            "asks": [["0.005500", "9999.99"]],
+            "bids": [["0.005300", "13000.75"]],
+        }
+        self.manager.observer = Mock()
+        self.assertTrue(self.manager.refresh())
+        self.assertIsNone(self.cache.read(self.orbs))
+        self.manager.observer.market_failure.assert_called_with(
+            ORBS, "kucoin_price", "insufficient_full_volume_depth", "insufficient_depth", D(10000), "buy")
+        self.assertIsNotNone(self.cache.read(self.metis))
 
     def test_cache_rejects_mutated_derived_fee_and_debit(self):
         self.manager.refresh()

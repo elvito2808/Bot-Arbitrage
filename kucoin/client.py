@@ -150,12 +150,17 @@ def price_side(book, metadata, side, target, policy, rate, now, limit=None):
             raise Unavailable("KuCoin size violates increments or limits")
         rows = book.asks if side == "buy" else book.bids
         eligible = [(p, q) for p, q in rows if limit is None or (p <= limit if side == "buy" else p >= limit)]
-        if any(p % metadata.price_step or q % metadata.base_step for p, q in eligible):
-            raise Unavailable("depth violates symbol price or size increments")
+        # Get Symbol increments constrain NEW orders, not aggregated L2
+        # observations (e.g. fractional remaining size or an older price tick).
+        # Preserve the exchange's exact prices and sizes: rounding individual
+        # levels would invent or discard liquidity. levels() and _accept() already
+        # validate the snapshot; gross_size above and the tick-aligned limit
+        # plus full-depth recheck in bounded_side still constrain new orders.
         available = sum((size for _, size in eligible), Decimal(0))
         left, gross = gross_size, Decimal(0)
         if available < left:
-            raise Unavailable("insufficient KuCoin depth for full size")
+            raise Unavailable("insufficient KuCoin depth for full size" if limit is None else
+                              "insufficient KuCoin depth at permitted limit")
         for price, size in eligible:
             taken = min(left, size)
             gross += price * taken
