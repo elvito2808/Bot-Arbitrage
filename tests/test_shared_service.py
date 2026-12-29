@@ -17,9 +17,9 @@ from configuration_schema import GENERAL, GENERAL_DEFAULT, upgrade_public
 from control_protocol import NETSWAP, QUICKSWAP
 from peer_configuration import default_profile
 from shared_control import approval_fingerprint, approved, paper_bound
-from shared_service import migrate_paper, load_plan, serve, create_manager, bootstrap_polygon, check_history, drain_once
+from shared_service import restore_paper_defaults, migrate_paper, load_plan, serve, create_manager, bootstrap_polygon, check_history, drain_once
 from shared_qualification import Qualification
-from paper_trading import PaperLedger
+from paper_trading import PaperLedger, default_shared_balances
 from dex.netswap.service import config
 from dex.quickswap.config import PAIR, ROUTER, CHAIN_ID
 from dex.quickswap.client import QuickSwap
@@ -97,6 +97,52 @@ class InstalledSharedTests(TestCase):
             self.assertEqual(db.execute("SELECT observation FROM paper_trades").fetchone()[0],"legacy")
         migrate_paper(path,INVENTORY|{"QuickSwap":{"ORBS":"0","USDC.e":"0","POL":"0"}},lambda:True)
         self.assertEqual(ledger.inventory()["QuickSwap"]["ORBS"],D(100000))
+
+    def test_explicit_restore_defaults_keeps_history_and_normal_snapshot(self):
+        path=self.state/"paper.sqlite3"
+        old={"NetSwap":{"METIS":"0","m.USDT":"0","m.USDC":"0"},
+             "KuCoin":{"METIS":"0","USDT":"0","ORBS":"100000"},
+             "QuickSwap":{"ORBS":"100000","USDC.e":"5000","POL":"20"}}
+        ledger=PaperLedger(path,old);path.chmod(0o600)
+        with sqlite3.connect(path) as db:
+            db.execute("INSERT INTO paper_trades VALUES ('legacy','2026-01-01','METIS','1','{}')")
+        values=default_shared_balances()
+        self.write(self.bot/"shared-balances.json",values)
+        self.write(self.state/"dashboard-telemetry.json",dict(worker_id=NETSWAP,schema_version=1,
+            stored_balances={"Dry-Run":{"sample":"old"},"Normal":{"sample":"real"}},
+            balance_sampled_at={"Dry-Run":1,"Normal":2},events=["preserved"]))
+        with self.assertRaises(Exception):
+            restore_paper_defaults(self.bot,self.state,lambda:False,config_owner=os.geteuid())
+        self.assertEqual(ledger.inventory()["NetSwap"]["METIS"],D(0))
+        restore_paper_defaults(self.bot,self.state,lambda:True,config_owner=os.geteuid())
+        self.assertEqual(ledger.inventory(),{v:{a:D(n) for a,n in b.items()} for v,b in values.items()})
+        with sqlite3.connect(path) as db:
+            self.assertEqual(json.loads(db.execute("SELECT balances FROM paper_initial_inventory").fetchone()[0]),values)
+            self.assertEqual(db.execute("SELECT observation FROM paper_trades").fetchone()[0],"legacy")
+            before,restored=db.execute("SELECT before,restored FROM paper_reallocations").fetchone()
+            self.assertEqual(json.loads(before)["paper_inventory"],old)
+            self.assertEqual(json.loads(restored)["paper_inventory"],values)
+            changed=values|{"NetSwap":values["NetSwap"]|{"METIS":"2990"}}
+            db.execute("UPDATE paper_inventory SET balances=? WHERE id=1",(json.dumps(changed),))
+        # Ordinary restart must NOT restore defaults over existing fills.
+        PaperLedger(path,values)
+        self.assertEqual(ledger.inventory()["NetSwap"]["METIS"],D(2990))
+        display=json.loads((self.state/"dashboard-telemetry.json").read_text())
+        self.assertEqual(display["stored_balances"],{"Normal":{"sample":"real"}})
+        self.assertEqual(display["balance_sampled_at"],{"Normal":2})
+        self.assertEqual(display["events"],["preserved"])
+        self.write(self.bot/"service.json",{"mode":"Normal"})
+        with self.assertRaises(Exception):
+            restore_paper_defaults(self.bot,self.state,lambda:True,config_owner=os.geteuid())
+        self.assertEqual(ledger.inventory()["NetSwap"]["METIS"],D(2990))
+
+    def test_restore_defaults_fresh_ledger_and_seed_example(self):
+        values=default_shared_balances()
+        self.write(self.bot/"shared-balances.json",values)
+        restore_paper_defaults(self.bot,self.state,lambda:True,config_owner=os.geteuid())
+        self.assertEqual(PaperLedger(self.state/"paper.sqlite3",values).inventory()["KuCoin"]["USDT"],D(15000))
+        self.assertEqual(json.loads((Path(__file__).resolve().parents[1]/"examples/paper-balances.json").read_text()),
+                         {"NetSwap":values["NetSwap"],"KuCoin":{k:v for k,v in values["KuCoin"].items() if k!="ORBS"}})
 
     def test_group_lifecycle_one_service_and_peer_conflict(self):
         system=FakeSystem();owner=Mock()

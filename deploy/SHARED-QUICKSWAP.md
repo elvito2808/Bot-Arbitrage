@@ -26,11 +26,21 @@ without waiting. Change the maximum age in General > Shared execution
    the configured POL cap; USD profit uses the owner-fixed 0.004471 USDT
    per attempted swap, without a POL market price.
    Zero fee cap or profit threshold means **not configured**, not a safe default.
-3. In the local owner CLI select Dry-Run. Use the Shared QuickSwap settings
-   > Paper allocation to specify new hypothetical ORBS/USDC.e/POL and KuCoin
-   ORBS allocations. Existing persisted NetSwap and KuCoin paper inventory,
-   initial allocations and trade history are preserved. Insufficient paper
-   funds block the hypothetical fill; they do not reset the shared ledger.
+3. In the local owner CLI select Dry-Run. In the current CLI, use
+   Balances (7) > Paper allocation (2) to configure all hypothetical assets.
+   New allocations default to NetSwap METIS 3000, m.USDT 5000, m.USDC 5000;
+   QuickSwap ORBS 100000, USDC.e 5000, POL 20; KuCoin METIS 3000,
+   USDT 15000, ORBS 100000. Existing explicitly configured amounts and
+   persisted assets are preserved, not silently replaced.
+   To apply these defaults to an existing shared ledger explicitly:
+   stop the bot, verify stopped/no boot intent, select shared Dry-Run,
+   open Balances (7) > Restore default Dry-Run inventory (3), and confirm y.
+   This changes the listed current and initial paper amounts, preserves
+   existing trade records and logs the reallocation in paper_reallocations.
+   It does not update Normal balances or reserve settings. Use the CLI main
+   Start (1) after the change; the first projected Dry-Run balance replaces
+   the old snapshot, then the 30-minute schedule resumes. Ordinary
+   restarts and insufficient paper funds do not reset the shared ledger.
 4. Save General > Shared NetSwap / QuickSwap service. This is opt-in and does
    not start or arm the service, and legacy mode remains unchanged until
    selection. After configuration and paper allocation, use the local owner CLI `sudo metis-bot` > 2 Start in Dry-Run to bind the new approval fingerprint. After future settings changes, use the local CLI to approve the changed plan again. Both worker status rows represent

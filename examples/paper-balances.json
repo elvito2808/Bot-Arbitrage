@@ -1,4 +1,4 @@
 {
-  "NetSwap": {"METIS": "0", "m.USDT": "0", "m.USDC": "0"},
-  "KuCoin": {"METIS": "0", "USDT": "0"}
+  "NetSwap": {"METIS": "3000", "m.USDT": "5000", "m.USDC": "5000"},
+  "KuCoin": {"METIS": "3000", "USDT": "15000"}
 }
