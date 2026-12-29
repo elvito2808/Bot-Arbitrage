@@ -41,6 +41,19 @@ digest live in owner-only SQLite; backup copies are root-only but not
 encrypted at rest. Do not share or export this state. MFA is time-based,
 not phishing-resistant. The server and authenticator clocks must agree.
 
+## Owner-approved session policy (2026-12-29)
+
+Successful password + authenticator login authorizes protected dashboard
+operations for that valid authenticated session. There is no separate
+five-minute verification window and no Verify form. Existing idle and
+absolute session expiry, logout/revocation, MFA enrollment/recovery,
+TOTP replay prevention, login rate limits, secure cookies, Origin and
+CSRF checks remain unchanged. The older /auth/reauth endpoint remains
+compatible with the installed F10 proxy, but no operation requires it.
+All broker action restrictions, explicit confirmations, revision checks,
+audit, local-only Normal authorization and the hard Dry-Run guard remain.
+
+
 ## HTTPS
 On Ubuntu install Certbot from the package manager:
  

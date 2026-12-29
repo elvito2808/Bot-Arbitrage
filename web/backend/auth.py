@@ -12,7 +12,6 @@ import time
 OWNER = "admin"
 MAX_ATTEMPTS = 8
 WINDOW = 300
-FRESH = 300
 MFA_SCHEMA = """
 CREATE TABLE IF NOT EXISTS mfa (id INTEGER PRIMARY KEY CHECK(id=1), secret BLOB NOT NULL, counter INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS session_security (token_hash TEXT PRIMARY KEY REFERENCES sessions(token_hash) ON DELETE CASCADE, fresh_at INTEGER NOT NULL);
@@ -195,6 +194,8 @@ class AuthStore:
         if row is None or now < row["created"] or now < row["last_seen"] or (
             now-row["created"] >= self.absolute or now-row["last_seen"] >= self.idle):
             return None
+        # Keep the existing persisted MFA proof for upgrade/rollback compatibility.
+        # It proves login with MFA for this session; it is not a second expiry.
         if (enabled or self.require_mfa) and (not enabled or row["fresh_at"] is None):
             return None
         return row,enabled
@@ -211,14 +212,14 @@ class AuthStore:
             if now-seen>=30:
                 db.execute("UPDATE sessions SET last_seen=? WHERE token_hash=?",(now,token_hash(token)))
                 seen=now
-            fresh=row["fresh_at"]
             return {"username":OWNER,"created_at":row["created"],
                     "absolute_expires_at":row["created"]+self.absolute,
                     "idle_expires_at":seen+self.idle,"mfa_enabled":enabled,
-                    "fresh_until":fresh+FRESH if fresh is not None and fresh<=now else None,
                     "csrf_token":csrf(token)}
 
     def reauth(self, token, password, otp):
+        # Compatibility for older clients and the installed F10 proxy.
+        # No privileged-action timer is created or renewed.
         now=int(self.clock())
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")

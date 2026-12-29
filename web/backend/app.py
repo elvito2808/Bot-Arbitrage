@@ -157,13 +157,11 @@ def create_app(settings=None, *, clock=None, control=None):
             raise HTTPException(401, "Authentication required")
         return token, session
 
-    def require_csrf(request, sensitive=True):
+    def require_csrf(request):
         token, session = require_session(request)
         supplied = request.headers.get("x-csrf-token", "")
         if not valid_token(token) or not hmac.compare_digest(supplied.encode(), csrf(token).encode()):
             raise HTTPException(403, "CSRF token denied")
-        if sensitive and session["mfa_enabled"] and (session["fresh_until"] is None or session["fresh_until"] <= int(store.clock())):
-            raise HTTPException(428, "Fresh owner verification required")
         return token, session
 
     @app.get(API + "/health")
@@ -189,15 +187,16 @@ def create_app(settings=None, *, clock=None, control=None):
 
     @app.post(API + "/auth/logout")
     def logout(request: Request, response: Response):
-        token, _ = require_csrf(request, sensitive=False)
+        token, _ = require_csrf(request)
         store.logout(token)
         response.delete_cookie(settings.cookie, path="/", secure=settings.secure,
                                httponly=True, samesite="strict")
         return {"status": "signed_out"}
 
+    # Compatibility endpoint; operations no longer require a separate re-verification.
     @app.post(API + "/auth/reauth")
     def reauth(data: Reauth, request: Request):
-        token, _ = require_csrf(request, sensitive=False)
+        token, _ = require_csrf(request)
         result = store.reauth(token,data.password,data.otp)
         if result == "limited":
             raise HTTPException(429,"Too many verification attempts",headers={"Retry-After":"300"})
@@ -212,14 +211,14 @@ def create_app(settings=None, *, clock=None, control=None):
 
     @app.post(API + "/auth/sessions/revoke-others")
     def revoke_others(request: Request):
-        token,_=require_csrf(request,sensitive=False)
+        token,_=require_csrf(request)
         if not store.revoke(token):
             raise HTTPException(401,"Authentication required")
         return {"status":"revoked"}
 
     @app.post(API + "/auth/sessions/{session_id}/revoke")
     def revoke_session(session_id: str,request: Request):
-        token,_=require_csrf(request,sensitive=False)
+        token,_=require_csrf(request)
         if len(session_id)!=64 or any(c not in "0123456789abcdef" for c in session_id):
             raise HTTPException(404,"Unknown session")
         if not store.revoke(token,session_id):
@@ -260,7 +259,7 @@ def create_app(settings=None, *, clock=None, control=None):
 
     @app.post(API + "/workers/{worker_id}/actions")
     def worker_action(worker_id: str, data: WorkerAction, request: Request):
-        require_csrf(request, sensitive=data.action not in ("stop","disable_boot"))
+        require_csrf(request)
         if worker_id not in UNITS:
             raise HTTPException(404, "Unknown worker")
         if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
