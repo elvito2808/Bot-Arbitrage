@@ -70,11 +70,18 @@ cycle output: DEX pairs, KuCoin prices, the two directions with exact
 totals and profit, and the eligibility/incomplete result. Independent
 route observations are combined only for matching contemporaneous cycles;
 if one is absent the report is incomplete, without stalling either route.
-QuickSwap retains its cycle layout and additionally displays estimated DEX-only
-final totals and unit prices including the approved fixed network cost,
-even if the KuCoin frame is missing. Unavailable prices and directions
-are explicitly labelled. Producer errors use fixed stage and failure
-classifications (no provider secrets).
+QuickSwap uses the owner's analogous multiline single-pair cycle layout:
+Starting, Quickswap Orbs_USDC.e prices, KuCoin Orbs/USDT prices, Sell
+Quickswap / Buy KuCoin, Buy Quickswap / Sell KuCoin, and the cycle result.
+The displayed DEX unit prices and DEX-only totals include the approved
+fixed network cost; KuCoin observed unit prices precede its fee, as for
+NetSwap. The directional cost, proceeds and profit include costs/fees
+from the actual engine evaluation (estimated in Dry-Run, bounded in
+Normal). Even if the KuCoin frame is missing, display the available DEX
+final prices/totals; missing data are labelled unavailable and a skipped
+or failed cycle is never reported as No Arbitrage. Both unit prices use
+ten decimal places for ORBS, totals/profit six. Producer errors use fixed
+stage and failure classifications (no provider secrets).
 Ctrl+C returns from the stream without stopping the Worker. Open
 separate SSH terminals for simultaneous consoles. For shared execution:
 ```bash

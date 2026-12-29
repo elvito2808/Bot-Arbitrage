@@ -41,46 +41,113 @@ class OperatorConsoleTests(TestCase):
         runner.assert_called_once()
         self.assertIn("Returned",out.getvalue())
 
-    def test_cycle_console_contains_actual_prices_and_missing_direction(self):
+    def quick_projection(self):
         p=object.__new__(Projection)
         logger,trades=Mock(),Mock()
         p.loggers={"ORBS/USDC.e":(logger,trades)}
         p.cycle_records={}
         p.sink=lambda _:None
-        p.cycle_started("ORBS/USDC.e",7,D(10000),"Dry-Run")
-        p.quote("ORBS/USDC.e",Mock(buy_price=D("0.0058"),sell_price=D("0.0056"),block=17),None,None,None)
-        p.market_price("ORBS/USDC.e","sell",D("0.0059"))
-        with patch("shared_projection.finance.paper"),patch.object(p,"_notice",create=True):
-            p.paper("ORBS/USDC.e","buy",Mock(target=D(10000)),Mock(),Mock(estimated_profit=D("0.4"),bounded_profit=D("0.3"),funding="sufficient"),D("0.2"),lambda:1)
-        p.decision("ORBS/USDC.e","buy","filled_dry_run")
-        p.cycle("ORBS/USDC.e","filled_dry_run",7,20,"execution")
-        text=logger.info.call_args.args[0]
-        self.assertIn("Cycle 7",text)
-        self.assertIn("DEX buy=0.0058 sell=0.0056",text)
-        self.assertIn("KuCoin buy=unavailable sell=0.0059",text)
-        self.assertIn("net estimate=0.4 USDT",text)
-        self.assertIn("Sell DEX / Buy KuCoin: not evaluated",text)
-        self.assertIn("filled_dry_run",text)
-        self.assertNotIn("ORBS/USDC.e",p.cycle_records)
+        return p,logger,trades
 
-
-    def test_quickswap_final_dex_totals_available_even_without_kucoin(self):
-        p=object.__new__(Projection)
-        logger,trades=Mock(),Mock()
-        p.loggers={"ORBS/USDC.e":(logger,trades)}
-        p.cycle_records={}
-        p.market_issues={("ORBS-USDT",None):"stale_or_future_snapshot"}
-        p.sink=lambda _:None
-        p.cycle_started("ORBS/USDC.e",7,D(10000),"Dry-Run")
+    def quick_quote(self,p,number=7,mode="Dry-Run"):
+        p.cycle_started("ORBS/USDC.e",number,D(10000),mode)
         p.quote("ORBS/USDC.e",Mock(buy_price=D("0.0054755340"),sell_price=D("0.0054387122"),block=17,
                 amount=10000*10**18,buy=54755340,sell=54387122),None,None,None)
+
+    def test_quickswap_exact_owner_multiline_report_from_observed_cycle(self):
+        p,logger,trades=self.quick_projection()
+        self.quick_quote(p)
+        p.market_price("ORBS/USDC.e","buy",D("0.0054676824"))
+        p.market_price("ORBS/USDC.e","sell",D("0.005432"))
+        with patch("shared_projection.finance.paper"),patch.object(p,"_notice",create=True):
+            for side,buy_gross,buy_cost,sell_gross,sell_cost,estimate,bound,funding in (
+                    ("buy","54.755340","0.004471","54.320000","0.054320","-0.494131","-0.499616","sufficient"),
+                    ("sell","54.676824","0.054680","54.387122","0.004471","-0.348853","-0.467577","insufficient")):
+                buy=Mock(target=D(10000),gross=D(buy_gross),observed_cost=D(buy_cost))
+                sell=Mock(gross=D(sell_gross),observed_cost=D(sell_cost))
+                p.paper("ORBS/USDC.e",side,buy,sell,Mock(estimated_profit=D(estimate),
+                    bounded_profit=D(bound),funding=funding),D("0.2"),lambda:1)
+        p.cycle("ORBS/USDC.e","OBSERVED",7,20,"pricing")
+        self.assertEqual([x.args[0] for x in logger.info.call_args_list],[
+            "Starting arbitrage check cycle",
+            "Quickswap Orbs_USDC.e prices: Sell=0.0054382651, Buy=0.0054759811",
+            "KuCoin Orbs/USDT prices: Sell=0.0054320000, Buy=0.0054676824",
+            "Sell Quickswap , Buy KuCoin for Orbs_USDC.e: Total Cost USDT=54.731504, USDC.e=54.382651, Profit=-0.348853",
+            "Buy Quickswap, Sell KuCoin for Orbs_USDC.e: Total Cost USDC.e=54.759811, USDT=54.265680, Profit=-0.494131",
+            "No Arbitrage",
+        ])
+        self.assertNotIn("ORBS/USDC.e",p.cycle_records)
+        trades.info.assert_not_called()
+
+    def test_cycle_console_contains_actual_prices_and_missing_direction(self):
+        p,logger,trades=self.quick_projection()
+        self.quick_quote(p)
+        p.market_price("ORBS/USDC.e","sell",D("0.0059"))
+        with patch("shared_projection.finance.paper"),patch.object(p,"_notice",create=True):
+            p.paper("ORBS/USDC.e","buy",Mock(target=D(10000),gross=D("54.755340"),observed_cost=D("0.004471")),
+                Mock(gross=D("55.215026"),observed_cost=D("0.055215")),
+                Mock(estimated_profit=D("0.4"),bounded_profit=D("0.3"),funding="sufficient"),D("0.2"),lambda:1)
+        p.decision("ORBS/USDC.e","buy","filled_dry_run")
+        p.cycle("ORBS/USDC.e","filled_dry_run",7,20,"execution")
+        lines=[x.args[0] for x in logger.info.call_args_list]
+        self.assertEqual(lines[:5],[
+            "Starting arbitrage check cycle",
+            "Quickswap Orbs_USDC.e prices: Sell=0.0054382651, Buy=0.0054759811",
+            "KuCoin Orbs/USDT prices: Sell=0.0059000000, Buy=unavailable",
+            "Sell Quickswap , Buy KuCoin for Orbs_USDC.e: Total Cost USDT=unavailable, USDC.e=54.382651, Profit=unavailable",
+            "Buy Quickswap, Sell KuCoin for Orbs_USDC.e: Total Cost USDC.e=54.759811, USDT=55.159811, Profit=0.400000",
+        ])
+        self.assertIn("Eligible opportunity: Orbs_USDC.e, Buy Quickswap",lines)
+        self.assertIn("Arbitrage outcome: filled_dry_run (stage=execution)",lines)
+        self.assertNotIn("No Arbitrage",lines)
+        trades.info.assert_called_once_with("Hypothetical fill recorded in paper journal")
+        self.assertNotIn("ORBS/USDC.e",p.cycle_records)
+
+    def test_quickswap_final_dex_totals_available_even_without_kucoin(self):
+        p,logger,_=self.quick_projection()
+        p.market_issues={("ORBS-USDT",None):"stale_or_future_snapshot"}
+        self.quick_quote(p)
         p.cycle("ORBS/USDC.e","SKIP",7,20,"kucoin_price")
-        line=logger.info.call_args.args[0]
-        self.assertIn("DEX final buy=0.0054759811 sell=0.0054382651",line)
-        self.assertIn("total buy=54.759811 sell=54.382651 USDT",line)
-        self.assertIn("KuCoin buy=unavailable sell=unavailable",line)
-        self.assertIn("KuCoin status=stale_or_future_snapshot",line)
-        self.assertIn("Buy DEX / Sell KuCoin: not evaluated",line)
+        self.assertEqual([x.args[0] for x in logger.info.call_args_list],[
+            "Starting arbitrage check cycle",
+            "Quickswap Orbs_USDC.e prices: Sell=0.0054382651, Buy=0.0054759811",
+            "KuCoin Orbs/USDT prices: Sell=unavailable, Buy=unavailable",
+            "Sell Quickswap , Buy KuCoin for Orbs_USDC.e: Total Cost USDT=unavailable, USDC.e=54.382651, Profit=unavailable",
+            "Buy Quickswap, Sell KuCoin for Orbs_USDC.e: Total Cost USDC.e=54.759811, USDT=unavailable, Profit=unavailable",
+            "KuCoin status=stale_or_future_snapshot",
+            "Arbitrage check incomplete (Outcome=SKIP, stage=kucoin_price)",
+        ])
+        logger.reset_mock()
+        p.cycle_started("ORBS/USDC.e",8,D(10000),"Dry-Run")
+        p.failure("ORBS/USDC.e",8,"dex_quote","transport_failed")
+        p.cycle("ORBS/USDC.e","ERROR",8,251,"dex_quote")
+        logger.error.assert_called_once_with("Cycle %s %s: %s (%s)",8,"ORBS/USDC.e","dex_quote","transport_failed")
+        self.assertEqual([x.args[0] for x in logger.info.call_args_list],[
+            "Starting arbitrage check cycle",
+            "Quickswap Orbs_USDC.e prices: Sell=unavailable, Buy=unavailable",
+            "KuCoin Orbs/USDT prices: Sell=unavailable, Buy=unavailable",
+            "Sell Quickswap , Buy KuCoin for Orbs_USDC.e: Total Cost USDT=unavailable, USDC.e=unavailable, Profit=unavailable",
+            "Buy Quickswap, Sell KuCoin for Orbs_USDC.e: Total Cost USDC.e=unavailable, USDT=unavailable, Profit=unavailable",
+            "Arbitrage check incomplete (Outcome=ERROR, stage=dex_quote)",
+        ])
+
+    def test_quickswap_normal_uses_existing_cash_bounds_and_does_not_claim_fill(self):
+        p,logger,trades=self.quick_projection()
+        self.quick_quote(p,mode="Normal")
+        p.market_price("ORBS/USDC.e","buy",D("0.0054676824"))
+        p.market_price("ORBS/USDC.e","sell",D("0.005432"))
+        policy=Mock(threshold=D("0.2"),amount=D(10000))
+        with patch("shared_projection.finance.normal"),patch.object(p,"_notice",create=True):
+            p.normal("ORBS/USDC.e","buy",policy,Mock(cash_floor=D("-54.9")),Mock(cash_floor=D("54.2")),D("-0.7"),lambda:1)
+            p.normal("ORBS/USDC.e","sell",policy,Mock(cash_floor=D("54.2")),Mock(cash_floor=D("-54.8")),D("-0.6"),lambda:1)
+        p.cycle("ORBS/USDC.e","OBSERVED",7,20,"pricing")
+        lines=[x.args[0] for x in logger.info.call_args_list]
+        self.assertEqual(lines[3:6],[
+            "Sell Quickswap , Buy KuCoin for Orbs_USDC.e: Total Cost USDT=54.800000, USDC.e=54.200000, Profit=-0.600000",
+            "Buy Quickswap, Sell KuCoin for Orbs_USDC.e: Total Cost USDC.e=54.900000, USDT=54.200000, Profit=-0.700000",
+            "No Arbitrage",
+        ])
+        trades.info.assert_not_called()
 
     def test_shared_metis_preserves_exact_owner_cycle_order_and_totals(self):
         from logging_utils import SharedMetisCycleLog
