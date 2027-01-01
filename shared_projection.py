@@ -114,15 +114,24 @@ class Projection:
                 buy_price=str(q.buy_price),sell_price=str(q.sell_price),buy_cost=atomic_text(q.buy,6),
                 sell_revenue=atomic_text(q.sell,6),reserve_base=atomic_text(q.reserve_base,18),
                 reserve_quote=atomic_text(q.reserve_quote,6),fee_bps=30,block=q.block,block_hash=q.anchor,
-                observed_at=q.timestamp,expires_at=q.expires,latency_ms=None,router="matched")
+                observed_at=q.timestamp,expires_at=q.expires,latency_ms=None,router="matched" if q.router_matched else "reserve_calculation")
             from owner_pricing import QUICKSWAP_NETWORK_USDT
             row=telemetry.final_prices(row,"quickswap_fixed_network",
                      buy=Decimal(row["buy_cost"])+QUICKSWAP_NETWORK_USDT,
                      sell=Decimal(row["sell_revenue"])-QUICKSWAP_NETWORK_USDT)
             sink.send("quote",quote(row))
-            sink.send("health",observation("RPC","success",time(),chain_id=137,block=q.block,source="quote_cycle"))
-            _event(sink,"quote",q.block)
-            notify.health("QuickSwap","Read succeeded")
+            if q.cached_fallback:
+                # The original observation time/expiry above is unchanged.
+                # A usable cached price is not a successful live RPC read.
+                sink.send("health",observation("RPC","failed",time(),reason="transport_failed",source="quote_cycle"))
+                _event(sink,"rpc_failed",q.block,route=name,stage="dex_quote",detail="transport_failed")
+                if name in self.loggers:
+                    self.loggers[name][0].warning("RPC transport_failed; using unexpired cached DEX quote (block=%s)",q.block)
+                notify.health("QuickSwap","Read failed")
+            else:
+                sink.send("health",observation("RPC","success",time(),chain_id=137,block=q.block,source="quote_cycle"))
+                _event(sink,"quote",q.block)
+                notify.health("QuickSwap","Read succeeded")
 
     def market_read(self,symbol,ok,reason,at,duration,stage):
         # Shared producer reports actual public reads, not cache expiry or

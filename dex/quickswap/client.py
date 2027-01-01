@@ -1,5 +1,5 @@
 """Direct V2 quotes, wallet reads and unsigned swap preflight."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -12,6 +12,7 @@ from web3 import Web3
 
 from config import address
 from rpc import ReadOnlyRpc, RpcError, quantity, rpc_reads
+from network_read import TransportError
 from .config import (
     CHAIN_ID, DEADLINE, FACTORY, INIT_HASH, PAIR, PRAGUE_BLOCK, ROUTER, RPC_URL,
     SLIPPAGE_BPS, VALIDITY, WORKER_ID, Pair,
@@ -85,6 +86,8 @@ class Quote:
     sell_price: Decimal
     reserve_base: int
     reserve_quote: int
+    router_matched: bool = True
+    cached_fallback: bool = False
 
 
 def minimum_gas(data, block):
@@ -104,6 +107,10 @@ class QuickSwap:
         self.pair, self.validity = pair, validity
         self.rpc = ReadOnlyRpc(RPC_URL) if rpc is None else rpc
         self.clock = clock
+        self.validated = False
+        self.disconnected = False
+        self.cached = None
+        self._validated_pair = None
 
     def _calls(self, block, calls):
         requests = (("eth_call", {"to": target, "data": calldata(name, *args, target=target)}, block)
@@ -122,8 +129,11 @@ class QuickSwap:
 
     def _check(self, q):
         self._block(hex(q.block), q.anchor)
+        self._require_fresh(q)
+
+    def _require_fresh(self, q):
         if not q.timestamp <= self.clock() < q.expires:
-            raise RpcError("reorganized or expired quote")
+            raise RpcError("expired QuickSwap quote")
 
     def connect(self):
         if quantity(self.rpc("eth_chainId")) != CHAIN_ID:
@@ -158,28 +168,74 @@ class QuickSwap:
         return (a, b) if first == p.base else (b, a)
 
     def quote(self):
+        """Full independent qualification for diagnostics and standalone execution."""
         p = self.pair
         if pair_for(p.base, p.quote) != p.pool:
             raise RpcError("CREATE2 pool mismatch")
-        head = self.connect()
+        return self._quote_head(self.connect(), qualify=True)
+
+    def _quote_head(self, head, *, qualify):
+        p = self.pair
         block = head["number"]
         number = quantity(block)
         stamp = int(self.clock())
         block_time = quantity(head.get("timestamp"))
         if not 0 <= stamp - block_time < self.validity:
             raise RpcError("invalid or stale head")
-        base, quote = self.validate(block)
+        if qualify:
+            base, quote = self.validate(block)
+        else:
+            a, b, _ = self._calls(block, ((p.pool, "getReserves"),))[0]
+            base, quote = (a, b) if p.base < p.quote else (b, a)
+        if not base or not quote:
+            raise RpcError("zero liquidity")
         buy, sell = prices(base, quote, p.amount)
-        paths = self._calls(block, (
-            (ROUTER, "getAmountsIn", p.amount, [p.quote, p.base]),
-            (ROUTER, "getAmountsOut", p.amount, [p.base, p.quote]),
-        ))
-        if paths != ((buy, p.amount), (p.amount, sell)):
-            raise RpcError("Router price mismatch")
+        if qualify:
+            paths = self._calls(block, (
+                (ROUTER, "getAmountsIn", p.amount, [p.quote, p.base]),
+                (ROUTER, "getAmountsOut", p.amount, [p.base, p.quote]),
+            ))
+            if paths != ((buy, p.amount), (p.amount, sell)):
+                raise RpcError("Router price mismatch")
         unit = Decimal(10**p.base_decimals) / (p.amount * 10**p.quote_decimals)
         q = Quote(number, head["hash"], stamp, block_time + self.validity, p.amount,
-                  buy, sell, buy * unit, sell * unit, base, quote)
+                  buy, sell, buy * unit, sell * unit, base, quote, router_matched=qualify)
         self._check(q)
+        return q
+
+    def observe_market(self):
+        """Managed cycle: qualify once, read reserves at an anchored fresh block.
+
+        Like NetSwap, reconnect only after transport failure and retain only an
+        unexpired last successful observation. Invalid identity, changed block,
+        bad reserves or other non-transport errors never authorize fallback.
+        Standalone quote()/prepare() keep full qualification.
+        """
+        if self._validated_pair != self.pair:
+            self.validated = False
+            self.cached = None
+        try:
+            if not self.validated:
+                q = self.quote()
+                self.validated = True
+                self._validated_pair = self.pair
+            else:
+                head = self.connect() if self.disconnected else self._block("latest")
+                q = self._quote_head(head, qualify=False)
+        except TransportError:
+            self.disconnected = True
+            if (self.validated and self.cached is not None
+                    and self._validated_pair == self.pair
+                    and self.cached.amount == self.pair.amount
+                    and self.cached.timestamp <= self.clock() < self.cached.expires):
+                return replace(self.cached, cached_fallback=True)
+            raise
+        except (RpcError, ValueError):
+            self.cached = None
+            self.validated = False
+            raise
+        self.disconnected = False
+        self.cached = q
         return q
 
     def prepare(self, side, wallet, *, bps=SLIPPAGE_BPS, ttl=DEADLINE):

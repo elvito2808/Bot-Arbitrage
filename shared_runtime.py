@@ -198,7 +198,7 @@ def bind_dry_run(manager, specs, path, initial):
                            notes=("owner 0.3% aggregate cost",),source_timestamp=q.block_hash,
                            bound_available=False,asset_costs=((stable,cost),))
             interval=spec.settings.interval
-        observe=spec.dex.quote if spec.name=="ORBS/USDC.e" else lambda spec=spec:metis_observe(spec.dex)
+        observe=spec.dex.observe_market if spec.name=="ORBS/USDC.e" else lambda spec=spec:metis_observe(spec.dex)
         worker=PaperWorker(spec.name,observe,leg,spec.request,manager.cache,ledger,
                                    spec.threshold,interval=interval,validity=manager.validity,
                                    clock=manager.cache.clock,enabled=spec.enabled)

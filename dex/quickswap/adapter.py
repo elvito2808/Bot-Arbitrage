@@ -38,7 +38,7 @@ class QuickSwapExecution:
         self.native=Resource(self.name,self.wallet,"POLYGON-137","POL")
 
     def observe(self,frame=None):
-        return self.dex.quote()
+        return self.dex.observe_market()
 
     def available(self):
         b=balances(self.dex,self.wallet)

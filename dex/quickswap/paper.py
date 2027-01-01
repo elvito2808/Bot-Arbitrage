@@ -17,7 +17,9 @@ def paper_leg(dex,settings,valuation,quote,side,*,clock=monotonic,owner_fixed=Fa
             or (valuation is not None if owner_fixed else (not isinstance(valuation,FeeValue)
                 or valuation.asset!="POL" or not _fresh(valuation.observed,valuation.expires,clock())))):
         raise RpcError("explicit paper POL fee cap and valuation required")
-    dex._check(quote)
+    # The managed observation already checked its block. Like NetSwap paper,
+    # use a local freshness check without a second RPC for each direction.
+    dex._require_fresh(quote)
     buy=side=="buy"
     volume=Decimal(quote.amount)/10**PAIR.base_decimals
     gross=Decimal(quote.buy if buy else quote.sell)/10**PAIR.quote_decimals
@@ -34,4 +36,4 @@ def paper_leg(dex,settings,valuation,quote,side,*,clock=monotonic,owner_fixed=Fa
                "QuickSwap V2 reserves",now,expires,Evidence.INDICATIVE,
                notes=("paper POL fee cap, not actual gas",)+(
                    ("owner-fixed network cost 0.004471 USDT; not actual gas valuation",) if owner_fixed else ()),embedded=("pool fee and price impact",),
-               source_timestamp=quote.anchor,asset_costs=(("POL",fee),))
+               source_timestamp=quote.anchor,bound_available=False,asset_costs=(("POL",fee),))
